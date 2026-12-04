@@ -1022,6 +1022,25 @@ class TestDispatchAssistantReply:
         )
         assert "some reply" in reply_text
 
+    def test_live_data_reply_carries_the_antenna_after_the_globe(
+        self, plugin_env, mocker: MockerFixture
+    ):
+        """A reply built on a live data feed is marked 📡, after 🌐 when both apply."""
+        plugin, mock_irc, mock_msg = plugin_env
+        plugin.llm_service.detect_images.return_value = []
+        plugin.llm_service.assistant_completion.side_effect = None
+        plugin.llm_service.assistant_completion.return_value = AssistantResult(
+            content="freezing level 11,500 ft",
+            spend=Spend.ZERO,
+            grounding_used=True,
+            live_data_used=True,
+            model="anthropic/claude-haiku-5-5",
+        )
+
+        plugin.ask(mock_irc, mock_msg, ["freezing level at KBOS?"])
+
+        assert mock_irc.reply.call_args[0][0].startswith("\U0001f310 \U0001f4e1 freezing level")
+
     def test_advised_grounded_reply_shows_both_icons_advisor_first(
         self, plugin_env, mocker: MockerFixture
     ):

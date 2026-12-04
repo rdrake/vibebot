@@ -538,6 +538,13 @@ def _strip_verse_denials(
 # answer instead, which is a worse failure than the refusal.
 _MAX_SAFETY_REFUSAL_RETRIES = 1
 
+# Tools that answer from an official or model data feed read directly: NOAA
+# and Open-Meteo for aurora, Open-Meteo plus NWS / Environment Canada for
+# weather, aviationweather.gov plus Open-Meteo for aviation_weather. A reply
+# that used one gets the live-data icon, so a reader can tell sourced numbers
+# from the model's own guesses.
+LIVE_DATA_TOOLS = frozenset({"weather", "aviation_weather", "aurora"})
+
 # Tools a refusal fallback may safely run a second time: they only read. Any
 # other tool that worked this turn rules the fallback out, since the re-run
 # would repeat it (a second reminder, image, verse event or memory write).
@@ -1873,6 +1880,9 @@ class AssistantResult(NamedTuple):
     timed_out: bool = False
     # A stronger model was consulted this turn (LLM.advisorModel).
     advisor_used: bool = False
+    # The answer drew on a tool that reads an official or model data feed
+    # directly (LIVE_DATA_TOOLS), not on the model's memory or a web page.
+    live_data_used: bool = False
 
     # Read-only views for consumers that take any result type and read the
     # three spend fields by name (_store_context_and_log_usage).
@@ -5500,6 +5510,7 @@ Examples (echo → action_prompt: ""):
                             spend=spent(),
                             model=model,
                             grounding_used=executor.grounding_used,
+                            live_data_used=executor.live_data_used,
                             image_reworded=executor.image_reworded,
                             advisor_used=advisor_used,
                             error="Model echoed the prompt instead of replying.",
@@ -5519,6 +5530,7 @@ Examples (echo → action_prompt: ""):
                         spend=spent(),
                         model=model,
                         grounding_used=executor.grounding_used,
+                        live_data_used=executor.live_data_used,
                         image_reworded=executor.image_reworded,
                         advisor_used=advisor_used,
                         last_successful_tool=last_successful_tool,
@@ -5633,6 +5645,8 @@ Examples (echo → action_prompt: ""):
                     ):
                         fallback_model = ""
                     if isinstance(parsed, dict) and "error" not in parsed:
+                        if tc.name in LIVE_DATA_TOOLS:
+                            executor.live_data_used = True
                         last_successful_tool = tc.name
                         last_tool_message = str(parsed.get("message", "")).strip()
                         if tc.name == "verse_storybook" and parsed.get("status") == "ok":
@@ -5680,6 +5694,7 @@ Examples (echo → action_prompt: ""):
                         spend=spent(),
                         model=model,
                         grounding_used=executor.grounding_used,
+                        live_data_used=executor.live_data_used,
                         image_reworded=executor.image_reworded,
                         advisor_used=advisor_used,
                         last_successful_tool="verse_storybook",
@@ -5703,6 +5718,7 @@ Examples (echo → action_prompt: ""):
                         spend=spent(),
                         model=model,
                         grounding_used=executor.grounding_used,
+                        live_data_used=executor.live_data_used,
                         image_reworded=executor.image_reworded,
                         advisor_used=advisor_used,
                         last_successful_tool=last_successful_tool,
@@ -5752,6 +5768,7 @@ Examples (echo → action_prompt: ""):
                         spend=spent(),
                         model=model,
                         grounding_used=executor.grounding_used,
+                        live_data_used=executor.live_data_used,
                         image_reworded=executor.image_reworded,
                         advisor_used=advisor_used,
                         last_successful_tool=reply.tool_calls[-1].name,
@@ -5770,6 +5787,7 @@ Examples (echo → action_prompt: ""):
                 spend=spent(),
                 model=model,
                 grounding_used=executor.grounding_used,
+                live_data_used=executor.live_data_used,
                 image_reworded=executor.image_reworded,
                 advisor_used=advisor_used,
                 error="Assistant exceeded maximum tool-call steps.",

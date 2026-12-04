@@ -10,19 +10,23 @@ Ask in plain language. There is no command.
 
 ```irc
 <you>     VibeBot, will it rain in Toronto this afternoon?
-<VibeBot> Yes, from about 3 pm: 49% at 3, 85% by 4, light drizzle turning to
+<VibeBot> 📡 Yes, from about 3 pm: 49% at 3, 85% by 4, light drizzle turning to
           rain, about 5 mm by tonight. 8°C now, feels like 3, east wind 26
           gusting 47 km/h.
 ```
 
 ```irc
 <you>     VibeBot, where's the freezing level between Boston and New York today?
-<VibeBot> Around 11,500 ft MSL the whole way this afternoon, lowering toward
+<VibeBot> 📡 Around 11,500 ft MSL the whole way this afternoon, lowering toward
           9,000 ft by tonight. There's a G-AIRMET Zulu for moderate icing
           on the route, FZL to FL240 with the freezing level 9,000-14,000 ft.
           KBOS and KJFK are VFR now; both TAFs go IFR to LIFR after 06Z
           in rain and mist.
 ```
+
+A 📡 at the start of the reply means the bot read the numbers from these
+feeds itself, not from memory or a web page. A reply without it didn't use
+them, for example because every source failed.
 
 If you name no place, the bot uses one it knows about you. If it knows none,
 it asks. For a town that shares its name with others, add the region or

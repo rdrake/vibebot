@@ -111,6 +111,11 @@ _ = PluginInternationalization("LLM")
 # Icon shown when Google grounding/search was used in the response
 GROUNDING_ICON = "\U0001f310"  # 🌐 (globe with meridians)
 
+# Icon shown when the answer came from a live data feed the bot read itself
+# (weather, aviation weather, aurora) rather than from the model's memory or a
+# web search, so readers can trust the numbers came from the source.
+LIVE_DATA_ICON = "\U0001f4e1"  # 📡 (satellite antenna)
+
 # Icon shown when the delivered image came from a prompt the safety rewriter
 # changed. The picture is still the subject that was asked for -- the rewriter
 # is held to that -- but the wording around it moved, so a picture that reads
@@ -6612,6 +6617,8 @@ class LLM(callbacks.Plugin):
             icons.append(ADVISOR_ICON)
         if getattr(result, "grounding_used", False):
             icons.append(GROUNDING_ICON)
+        if getattr(result, "live_data_used", False):
+            icons.append(LIVE_DATA_ICON)
         if getattr(result, "image_reworded", False):
             icons.append(REWORDED_ICON)
         return " ".join(icons)

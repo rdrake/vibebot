@@ -1481,6 +1481,43 @@ class TestMetaCompletion:
         }
         assert "tool_choice" not in mock_completion.call_args_list[1].kwargs
 
+    @pytest.mark.parametrize(
+        ("tool_content", "marked"),
+        [('{"place": "Toronto, Ontario", "now": {"temp": 8}}', True), ('{"error": "down"}', False)],
+    )
+    def test_live_data_flag_follows_a_successful_weather_tool(
+        self, service: LLMService, mocker: MockerFixture, tool_content: str, marked: bool
+    ) -> None:
+        """Only a weather tool result without an error marks the reply as live data."""
+        mocker.patch(
+            "llm.service.provider.chat",
+            side_effect=[
+                make_completion_response(
+                    None,
+                    tool_calls=[make_tool_call("weather", {"place": "Toronto"}, call_id="w")],
+                ),
+                make_completion_response("8 and overcast"),
+            ],
+        )
+        weather_tool = {
+            "type": "function",
+            "function": {"name": "weather", "parameters": {"type": "object"}},
+        }
+
+        result = service.assistant_completion(
+            prompt="is it cold in Toronto",
+            nick="testuser",
+            channel="#test",
+            db=mocker.MagicMock(),
+            context=mocker.MagicMock(),
+            bot_nick="VibeBot",
+            extra_tools=[weather_tool],
+            extra_handlers={"weather": lambda _a: ToolResult(content=tool_content)},
+        )
+
+        assert result.content == "8 and overcast"
+        assert result.live_data_used is marked
+
     def test_current_weather_question_is_not_forced_into_search_when_weather_tool_present(
         self, service: LLMService, mocker: MockerFixture
     ) -> None:

@@ -834,6 +834,9 @@ class AssistantToolExecutor:
 
         # Accumulator fields for structured returns
         self.grounding_used: bool = False
+        # A live-data tool (weather, aviation_weather, aurora) answered this
+        # turn; set by the completion loop, which sees every tool result.
+        self.live_data_used: bool = False
         self.image_reworded: bool = False
         self.accumulated_prompt_tokens: int = 0
         self.accumulated_completion_tokens: int = 0
