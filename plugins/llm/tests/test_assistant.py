@@ -1481,6 +1481,54 @@ class TestMetaCompletion:
         }
         assert "tool_choice" not in mock_completion.call_args_list[1].kwargs
 
+    def test_current_weather_question_is_not_forced_into_search_when_weather_tool_present(
+        self, service: LLMService, mocker: MockerFixture
+    ) -> None:
+        """ "current weather in X" goes to the weather tool, not a forced web search."""
+        mock_completion = mocker.patch(
+            "llm.service.provider.chat",
+            side_effect=[make_completion_response("8 and overcast")],
+        )
+        weather_tool = {
+            "type": "function",
+            "function": {"name": "weather", "parameters": {"type": "object"}},
+        }
+
+        service.assistant_completion(
+            prompt="what's the current weather in Toronto",
+            nick="testuser",
+            channel="#test",
+            db=mocker.MagicMock(),
+            context=mocker.MagicMock(),
+            bot_nick="VibeBot",
+            search_fn=lambda _query: ToolResult(content="search results"),
+            extra_tools=[weather_tool],
+            extra_handlers={"weather": lambda _a: ToolResult(content="{}")},
+        )
+
+        assert "tool_choice" not in mock_completion.call_args_list[0].kwargs
+
+        # Without the weather tool the same prompt still forces search.
+        mock_completion.side_effect = [
+            make_completion_response(
+                None, tool_calls=[make_tool_call("search_web", {"query": "q"}, call_id="c")]
+            ),
+            make_completion_response("ok"),
+        ]
+        service.assistant_completion(
+            prompt="what's the current weather in Toronto",
+            nick="testuser",
+            channel="#test",
+            db=mocker.MagicMock(),
+            context=mocker.MagicMock(),
+            bot_nick="VibeBot",
+            search_fn=lambda _query: ToolResult(content="search results"),
+        )
+        assert mock_completion.call_args_list[1].kwargs["tool_choice"] == {
+            "type": "function",
+            "function": {"name": "search_web"},
+        }
+
     def test_scheduled_task_explicit_search_prompt_forces_search_web_tool_choice(
         self, service: LLMService, mocker: MockerFixture
     ) -> None:

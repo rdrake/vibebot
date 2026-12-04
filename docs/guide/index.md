@@ -89,6 +89,9 @@ hide:
 <dt>VibeBot, remember that I use Arch</dt>
 <dd markdown>Facts that stick across conversations. `@memories` lists them; `@instruct` sets how it answers you. [Memory](user/memory.md)</dd>
 
+<dt>VibeBot, will it rain in Toronto this afternoon?</dt>
+<dd markdown>Forecasts hour by hour and day by day with official alerts, and for pilots METARs, TAFs, freezing level, winds aloft and hazards along a route. [Weather](user/weather.md)</dd>
+
 <dt>VibeBot, any aurora tonight in Tromsø?</dt>
 <dd markdown>NOAA's forecast, the solar wind, darkness and cloud cover for one place, plus storm alerts for a channel. [Aurora](user/aurora.md)</dd>
 
