@@ -39,7 +39,8 @@ that fires later can't check the weather.
 
 - **The official forecast** in the US and Canada: the National Weather
   Service's or Environment Canada's own forecast for the place, period by
-  period ("Tonight", "Saturday"). Forecasters write these and know the local
+  period ("Tonight", "Saturday"), and their hourly forecast for the next 24
+  hours, which the bot uses for when rain starts and stops. Forecasters write these and know the local
   effects a model misses, such as lake-effect snow, sea breezes and valley
   fog, so the bot leans on them for the outlook.
 - **Measured conditions now:** the nearest NWS or Environment Canada
@@ -96,6 +97,15 @@ airport. For a route, list the airports in the order you fly them.
   obscuration, low-level wind shear), AIRMETs, SIGMETs and Center Weather
   Advisories.
 - **PIREPs** from the last two hours within 40 NM of the route.
+- **Balloon soundings:** what the nearest weather balloons measured at their
+  last launch (00Z or 12Z, within 200 NM of each end of the trip): every
+  height where the temperature crosses 0 °C, and temperature and wind at
+  850, 700 and 500 hPa. These are measured, not modelled, but can be up to
+  14 hours old, so the bot gives them next to the model's current numbers.
+  US sites come from the [Iowa State Mesonet](https://mesonet.agron.iastate.edu/)
+  archive and the rest of the world from the
+  [University of Wyoming](https://weather.uwyo.edu/upperair/sounding.shtml),
+  which is sometimes too busy to answer.
 - **The forecasters' aviation discussion** for US airports: the aviation
   section of the local NWS office's Area Forecast Discussion, which explains
   why the TAFs say what they say (timing of ceilings, wind shear, confidence).
@@ -107,12 +117,12 @@ CWAs cover the US only; SIGMETs cover the world, Canada included. The
 forecast discussion comes from the [NWS](https://www.weather.gov/).
 
 !!! warning "Not a briefing"
-    The freezing level and winds aloft are model forecasts, not observed
-    soundings, and the bot can misread them. Use it to decide whether a full
+    The freezing level and winds aloft are model forecasts; the balloon
+    soundings are measured but hours old; and the bot can misread either. Use it to decide whether a full
     briefing is worth the effort, then get the official one.
 
 When a source can't be reached, the bot leaves that part out and says so.
 Answers can lag a little: the bot reuses METARs and alerts for 5 minutes,
 measured conditions, advisories, PIREPs and model forecasts for 10 to 15, TAFs
-for 15, and official forecasts, forecast discussions and the aloft data for
-30.
+for 15, official forecasts, forecast discussions and the aloft data for
+30, and a balloon sounding until the next launch.

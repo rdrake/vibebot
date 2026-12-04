@@ -23,6 +23,9 @@ the answer.
 
 from __future__ import annotations
 
+import csv
+import io
+import json
 import math
 import re
 import threading
@@ -32,6 +35,7 @@ from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from typing import Any
 
 from . import spaceweather
@@ -41,6 +45,9 @@ FORECAST_URL = "https://api.open-meteo.com/v1/forecast"
 AWC = "https://aviationweather.gov/api/data"
 NWS_ALERTS_URL = "https://api.weather.gov/alerts/active"
 ECCC_ALERTS_URL = "https://api.weather.gc.ca/collections/weather-alerts/items"
+IEM_RAOB_URL = "https://mesonet.agron.iastate.edu/json/raob.py"
+UWYO_URL = "https://weather.uwyo.edu/wsgi/sounding"
+UWYO_TIMEOUT = 20.0
 
 ALLOWED_HOSTS = frozenset(
     {
@@ -49,6 +56,8 @@ ALLOWED_HOSTS = frozenset(
         "aviationweather.gov",
         "api.weather.gov",
         "api.weather.gc.ca",
+        "mesonet.agron.iastate.edu",
+        "weather.uwyo.edu",
     }
 )
 USER_AGENT = "VibeBot/8 (weather; https://github.com/rdrake/vibebot)"
@@ -68,6 +77,9 @@ def default_fetch(url: str) -> Any:
         allowed_hosts=ALLOWED_HOSTS,
         user_agent=USER_AGENT,
         allow_empty=True,
+        as_text=url.startswith(UWYO_URL),
+        # Wyoming builds its CSV on request and can take 5-15 s.
+        timeout=UWYO_TIMEOUT if url.startswith(UWYO_URL) else 10.0,
     )
 
 
@@ -710,7 +722,7 @@ def parse_nws_points(data: Any) -> dict[str, str]:
     if not isinstance(p, dict):
         raise FetchError("unexpected NWS points shape")
     out = {}
-    for key in ("forecast", "observationStations"):
+    for key in ("forecast", "forecastHourly", "observationStations"):
         url = p.get(key)
         if isinstance(url, str) and url.startswith(NWS_API + "/"):
             out[key] = url
@@ -747,6 +759,43 @@ def shape_nws_forecast(data: Any, *, periods: int) -> dict:
     if not out:
         raise FetchError("NWS forecast had no periods")
     return {"issued": p.get("updateTime"), "periods": out}
+
+
+HOURLY_HOURS = 24
+
+
+def shape_nws_hourly(data: Any, *, now: datetime) -> list[dict]:
+    """The NWS hourly forecast for the next 24 hours; times local to the place."""
+    p = data.get("properties") if isinstance(data, dict) else None
+    rows = p.get("periods") if isinstance(p, dict) else None
+    if not isinstance(rows, list):
+        raise FetchError("unexpected NWS hourly shape")
+    out = []
+    for r in rows:
+        if not isinstance(r, dict):
+            continue
+        end = _parse_iso(r.get("endTime"))
+        if end is not None and end <= now:
+            continue
+        pop = r.get("probabilityOfPrecipitation")
+        start = str(r.get("startTime") or "")
+        out.append(
+            _drop_none(
+                {
+                    "time": start[:16] or None,
+                    "condition": r.get("shortForecast") or None,
+                    "temp": r.get("temperature"),
+                    "precip_chance_pct": pop.get("value") if isinstance(pop, dict) else None,
+                    "wind": " ".join(
+                        str(v) for v in (r.get("windDirection"), r.get("windSpeed")) if v
+                    )
+                    or None,
+                }
+            )
+        )
+        if len(out) == HOURLY_HOURS:
+            break
+    return out
 
 
 def nws_first_station(data: Any) -> str:
@@ -909,6 +958,39 @@ def shape_eccc_forecast(p: dict, *, periods: int) -> dict | None:
             "units_note": "Environment Canada writes its forecasts in metric",
         }
     )
+
+
+def shape_eccc_hourly(p: dict, *, now: datetime) -> list[dict]:
+    """Environment Canada's hourly forecast (metric; times UTC)."""
+    group = p.get("hourlyForecastGroup")
+    rows = group.get("hourlyForecasts") if isinstance(group, dict) else None
+    out = []
+    for r in rows if isinstance(rows, list) else []:
+        if not isinstance(r, dict):
+            continue
+        ts = _parse_iso(_en(r.get("timestamp")))
+        if ts is None or ts + timedelta(hours=1) <= now:
+            continue
+        speed = _eccc_value(r, "wind", "speed", "value")
+        out.append(
+            _drop_none(
+                {
+                    "time": _iso_z(ts),
+                    "condition": _eccc_value(r, "condition") or None,
+                    "temp": _round(_eccc_value(r, "temperature", "value")),
+                    "precip_chance_pct": _round(_eccc_value(r, "lop", "value")),
+                    "wind": " ".join(
+                        str(v) for v in (_eccc_value(r, "wind", "direction", "value"), speed) if v
+                    )
+                    + " km/h"
+                    if speed is not None
+                    else None,
+                }
+            )
+        )
+        if len(out) == HOURLY_HOURS:
+            break
+    return out
 
 
 def shape_eccc_observation(p: dict, *, units: str, now: datetime) -> dict | None:
@@ -1290,6 +1372,211 @@ def shape_aloft(loc: dict, *, point: Point, at: datetime, series_hours: int) -> 
     )
 
 
+# --- Aviation: balloon soundings ------------------------------------------------
+#
+# Radiosondes go up at 00Z and 12Z from about 800 sites worldwide. The bundled
+# list (raob_stations.json: WMO id, lat, lon, name, and the Iowa State
+# Mesonet id where IEM archives the site) comes from NOAA's IGRA station list,
+# filtered to sites reporting in 2026. US sites are read from the Mesonet's
+# JSON; the rest from the University of Wyoming's archive, which serves CSV
+# and turns callers away when busy.
+
+SOUNDING_RADIUS_NM = 200
+MAX_SOUNDINGS = 3
+SOUNDING_LEVELS_HPA = (850, 700, 500)
+# A sounding is published an hour or two after launch; until then, use the one before.
+SOUNDING_LAG = timedelta(hours=2)
+
+
+@dataclass(frozen=True)
+class RaobStation:
+    wmo: str
+    lat: float
+    lon: float
+    name: str
+    iem: str | None = None
+
+
+def _load_raob_stations() -> list[RaobStation]:
+    path = Path(__file__).with_name("raob_stations.json")
+    return [RaobStation(*row) for row in json.loads(path.read_text())]
+
+
+RAOB_STATIONS: list[RaobStation] = _load_raob_stations()
+
+
+def nearest_raob(
+    lat: float, lon: float, *, radius_nm: float = SOUNDING_RADIUS_NM
+) -> tuple[float, RaobStation] | None:
+    best: tuple[float, RaobStation] | None = None
+    for st in RAOB_STATIONS:
+        if abs(st.lat - lat) > radius_nm / 60 + 0.1:
+            continue
+        d = distance_nm((lat, lon), (st.lat, st.lon))
+        if d <= radius_nm and (best is None or d < best[0]):
+            best = (d, st)
+    return best
+
+
+def sounding_cycles(now: datetime) -> list[datetime]:
+    """The two most recent 00Z/12Z launches whose data should be out by now."""
+    ready = now - SOUNDING_LAG
+    latest = ready.replace(hour=ready.hour - ready.hour % 12, minute=0, second=0, microsecond=0)
+    return [latest, latest - timedelta(hours=12)]
+
+
+def iem_raob_url(station: str, cycle: datetime) -> str:
+    return f"{IEM_RAOB_URL}?ts={cycle:%Y%m%d%H%M}&station={station}"
+
+
+def uwyo_url(wmo: str, cycle: datetime) -> str:
+    qs = urllib.parse.urlencode(
+        {"datetime": f"{cycle:%Y-%m-%d %H:%M:%S}", "id": wmo, "type": "TEXT:CSV"}
+    )
+    return f"{UWYO_URL}?{qs}"
+
+
+# (pressure hPa, height m MSL, temp °C, wind direction °, wind kt)
+SoundingRow = tuple[float, float, float | None, float | None, float | None]
+
+
+def parse_iem_raob(data: Any) -> list[SoundingRow]:
+    profiles = data.get("profiles") if isinstance(data, dict) else None
+    if not isinstance(profiles, list):
+        raise FetchError("unexpected IEM sounding shape")
+    if not profiles or not isinstance(profiles[0], dict):
+        return []
+    rows: list[SoundingRow] = []
+    for lv in profiles[0].get("profile") or []:
+        if not isinstance(lv, dict):
+            continue
+        pres, hght = _num(lv.get("pres")), _num(lv.get("hght"))
+        if pres is None or hght is None:
+            continue
+        rows.append((pres, hght, _num(lv.get("tmpc")), _num(lv.get("drct")), _num(lv.get("sknt"))))
+    return rows
+
+
+_MS_TO_KT = 1.943844
+
+
+def parse_uwyo_csv(text: Any) -> list[SoundingRow]:
+    """Wyoming's per-second CSV; an answer that isn't CSV means no sounding."""
+    if not isinstance(text, str) or not text.startswith("time,"):
+        return []
+    rows: list[SoundingRow] = []
+    reader = csv.reader(io.StringIO(text))
+    header = [h.strip() for h in next(reader)]
+    try:
+        ip, ih, it = (
+            header.index(k) for k in ("pressure_hPa", "geopotential height_m", "temperature_C")
+        )
+        idr, isp = header.index("wind direction_degree"), header.index("wind speed_m/s")
+    except ValueError as exc:
+        raise FetchError(f"unexpected Wyoming columns: {exc}") from exc
+    for rec in reader:
+        if len(rec) < len(header):
+            continue
+        pres, hght = _num_text(rec[ip]), _num_text(rec[ih])
+        if pres is None or hght is None:
+            continue
+        spd = _num_text(rec[isp])
+        rows.append(
+            (
+                pres,
+                hght,
+                _num_text(rec[it]),
+                _num_text(rec[idr]),
+                None if spd is None else spd * _MS_TO_KT,
+            )
+        )
+    return rows
+
+
+def _num_text(value: str) -> float | None:
+    try:
+        return float(value)
+    except ValueError:
+        return None
+
+
+def sounding_freezing_levels(rows: Sequence[SoundingRow]) -> list[int]:
+    """0 °C crossings (ft MSL) in a measured profile, bottom up.
+
+    A balloon reports every second, so a layer sitting near 0 °C crosses it
+    over and over by a tenth of a degree. Temperatures are averaged per 100 m
+    first, and a pair of crossings less than 1,000 ft apart (a sliver, or
+    noise) is dropped. A surface at or below 0 °C reports the surface first,
+    as :func:`zero_crossings` does.
+    """
+    bins: dict[int, list[float]] = {}
+    for _p, h, t, _d, _s in rows:
+        if t is not None:
+            bins.setdefault(int(h // 100), []).append(t)
+    if not bins:
+        return []
+    prof = [((k * 100 + 50) * M_TO_FT, sum(v) / len(v)) for k, v in sorted(bins.items())]
+    surface = min((h for _p, h, t, _d, _s in rows if t is not None), default=None)
+    first_t = next(
+        (t for _p, h, t, _d, _s in sorted(rows, key=lambda r: r[1]) if t is not None), None
+    )
+    cross: list[float] = []
+    for (h1, t1), (h2, t2) in zip(prof, prof[1:], strict=False):
+        if (t1 > 0) != (t2 > 0) and t1 != t2:
+            x = h1 + (0 - t1) * (h2 - h1) / (t2 - t1)
+            if cross and x - cross[-1] < 1000:
+                cross.pop()
+            else:
+                cross.append(x)
+    out = [round(h / 100) * 100 for h in cross]
+    if surface is not None and first_t is not None and first_t <= 0:
+        out.insert(0, round(surface * M_TO_FT / 100) * 100)
+    return out
+
+
+def shape_sounding(
+    rows: Sequence[SoundingRow],
+    *,
+    station: RaobStation,
+    cycle: datetime,
+    near: str,
+    distance: float,
+    source: str,
+) -> dict:
+    levels = []
+    for lvl in SOUNDING_LEVELS_HPA:
+        cand = [r for r in rows if abs(r[0] - lvl) <= 3 and r[2] is not None]
+        if not cand:
+            continue
+        p, h, t, d, k = min(cand, key=lambda r: abs(r[0] - lvl))
+        levels.append(
+            _drop_none(
+                {
+                    "hpa": lvl,
+                    "ft_msl": round(h * M_TO_FT / 100) * 100,
+                    "temp_c": _round(t),
+                    "wind": f"{round(d) % 360:03d}/{round(k)}kt"
+                    if d is not None and k is not None
+                    else None,
+                }
+            )
+        )
+    sfc = min(rows, key=lambda r: r[1])
+    return _drop_none(
+        {
+            "station": f"{station.wmo} {station.name}",
+            "near": near,
+            "distance_nm": round(distance),
+            "launched": _hhmmz(cycle),
+            "source": source,
+            "surface_ft_msl": round(sfc[1] * M_TO_FT),
+            "surface_temp_c": _round(sfc[2]),
+            "zero_c_crossings_ft_msl": sounding_freezing_levels(rows) or None,
+            "levels": levels or None,
+        }
+    )
+
+
 # --- Aviation: hazards ---------------------------------------------------------
 
 
@@ -1515,6 +1802,8 @@ class Weather:
     OFFICIAL_TTL = 30 * 60.0
     OBS_TTL = 10 * 60.0
     AFD_TTL = 30 * 60.0
+    SOUNDING_TTL = 12 * 3600.0
+    SOUNDING_MISS_TTL = 20 * 60.0
 
     # Points for aloft data: every station plus route points this far apart,
     # with at most MAX_ALOFT_POINTS in all. Hazard checks use a finer spacing.
@@ -1588,6 +1877,13 @@ class Weather:
                 self.OFFICIAL_TTL,
                 lambda: self._fetch(f"{self._nws_point(lat, lon)['forecast']}?units={nws_units}"),
             )
+            feeds["nws_hourly"] = lambda: self._cache.get(
+                f"nwshr:{lat:.2f},{lon:.2f}:{nws_units}",
+                self.OFFICIAL_TTL,
+                lambda: self._fetch(
+                    f"{self._nws_point(lat, lon)['forecastHourly']}?units={nws_units}"
+                ),
+            )
             feeds["nws_observed"] = lambda: self._cache.get(
                 f"nwsobs:{lat:.2f},{lon:.2f}",
                 self.OBS_TTL,
@@ -1629,6 +1925,15 @@ class Weather:
             except FetchError as exc:
                 self._warn("weather: NWS forecast unparseable: %s", exc)
                 unavailable.append("nws_forecast")
+        if "nws_hourly" in results:
+            try:
+                hourly = shape_nws_hourly(results["nws_hourly"], now=now)
+                if hourly:
+                    official = {"source": "US National Weather Service", **(official or {})}
+                    official["hourly"] = hourly
+            except FetchError as exc:
+                self._warn("weather: NWS hourly unparseable: %s", exc)
+                unavailable.append("nws_hourly")
         if "nws_observed" in results:
             try:
                 observed = shape_nws_observation(results["nws_observed"], units=units, now=now)
@@ -1639,6 +1944,9 @@ class Weather:
         if page := results.get("environment_canada"):
             official = shape_eccc_forecast(page, periods=periods)
             official = official and {"source": "Environment Canada", **official}
+            if official and (hourly := shape_eccc_hourly(page, now=now)):
+                official["hourly"] = hourly
+                official["hourly_note"] = "hourly times are UTC"
             observed = shape_eccc_observation(page, units=units, now=now)
             observed = observed and {"source": "Environment Canada (measured)", **observed}
         if "observed" in results:
@@ -1777,6 +2085,17 @@ class Weather:
         }
         # The NWS forecasters' aviation discussion for the departure and
         # destination, when they are in the US.
+        # The nearest balloon launch to each end (and the middle of a route).
+        anchors = [found[0], found[-1]]
+        if use_route:
+            anchors.append(aloft_points[len(aloft_points) // 2])
+        picks: dict[str, tuple[str, float, RaobStation]] = {}
+        for a in [*anchors, *found[1:-1]]:
+            hit = nearest_raob(a.lat, a.lon)
+            if hit and hit[1].wmo not in picks and len(picks) < MAX_SOUNDINGS:
+                picks[hit[1].wmo] = (a.name, hit[0], hit[1])
+        for wmo, (_near, _d, st) in picks.items():
+            feeds[f"sounding_{wmo}"] = lambda st=st: self._sounding(st, now)
         us = [p for p in found if country_for_station(p.name) == "US"]
         for p in dict.fromkeys(us[:1] + us[-1:]):
             feeds[f"afd_{p.name}"] = lambda p=p: self._afd(p)
@@ -1830,6 +2149,24 @@ class Weather:
             )
         if "pireps" in results:
             out["pireps"] = nearby_pireps(results["pireps"], check=check, now=now)
+        soundings = []
+        for wmo, (near, dist, st) in picks.items():
+            got = results.get(f"sounding_{wmo}")
+            if got:
+                cycle, rows, source = got
+                soundings.append(
+                    shape_sounding(
+                        rows, station=st, cycle=cycle, near=near, distance=dist, source=source
+                    )
+                )
+        if soundings:
+            out["soundings"] = soundings
+            out["soundings_note"] = (
+                "measured by weather balloons at the launch time shown; the atmosphere "
+                "has moved on since, so compare with the model aloft data"
+            )
+        elif not picks:
+            out["soundings_note"] = f"no balloon launch site within {SOUNDING_RADIUS_NM} NM"
         discussions: dict[str, dict] = {}
         for name in [k for k in results if k.startswith("afd_")]:
             try:
@@ -1852,6 +2189,27 @@ class Weather:
         if unavailable:
             out["unavailable"] = sorted(unavailable)
         return out
+
+    def _sounding(
+        self, st: RaobStation, now: datetime
+    ) -> tuple[datetime, list[SoundingRow], str] | None:
+        """The latest published sounding from a site, or None if neither of
+        the last two launches is out."""
+        for cycle in sounding_cycles(now):
+            if st.iem:
+                url, parse = iem_raob_url(st.iem, cycle), parse_iem_raob
+                source = "NWS radiosonde via Iowa State Mesonet"
+            else:
+                url, parse = uwyo_url(st.wmo, cycle), parse_uwyo_csv
+                source = "radiosonde via University of Wyoming"
+            rows = self._cache.get(
+                f"raob:{st.wmo}:{cycle:%Y%m%d%H}",
+                lambda r: self.SOUNDING_TTL if r else self.SOUNDING_MISS_TTL,
+                lambda url=url, parse=parse: parse(self._fetch(url)),
+            )
+            if rows:
+                return cycle, rows, source
+        return None
 
     def _afd(self, p: Point) -> Any:
         office = self._nws_point(p.lat, p.lon).get("office")

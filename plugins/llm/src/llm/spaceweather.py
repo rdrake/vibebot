@@ -511,8 +511,12 @@ def fetch_json(
     allowed_hosts: frozenset[str] = ALLOWED_HOSTS,
     user_agent: str = USER_AGENT,
     allow_empty: bool = False,
+    as_text: bool = False,
 ) -> Any:
     """GET ``url`` and decode JSON; only ``allowed_hosts``, no redirects.
+
+    ``as_text`` returns the body as a string instead, for the few feeds that
+    serve CSV.
 
     ``allow_empty`` returns ``None`` for an empty body (a 204 "no data"
     answer) instead of failing it as bad JSON. Asks for gzip. A gzip body may be at most ``max_bytes`` on the wire and
@@ -527,7 +531,7 @@ def fetch_json(
     req = urllib.request.Request(  # noqa: S310
         url,
         headers={
-            "Accept": "application/json",
+            "Accept": "text/csv, text/plain" if as_text else "application/json",
             "Accept-Encoding": "gzip",
             "User-Agent": user_agent,
         },
@@ -548,7 +552,7 @@ def fetch_json(
             body = _gunzip(body, limit)
         if allow_empty and not body.strip():
             return None
-        return json.loads(body)
+        return body.decode("utf-8") if as_text else json.loads(body)
     except (OSError, http.client.HTTPException, json.JSONDecodeError, UnicodeDecodeError) as exc:
         # OSError covers URLError/HTTPError/TimeoutError/ConnectionResetError.
         raise FetchError(f"{type(exc).__name__}: {exc}") from exc

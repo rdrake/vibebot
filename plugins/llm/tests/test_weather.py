@@ -369,6 +369,7 @@ PARIS = {**TORONTO, "name": "Paris", "admin1": "Île-de-France", "country_code":
 
 NWS_ROUTES: dict[str, Any] = {
     f"{wx.NWS_API}/points/": fixture("nws_points_boston.json"),
+    f"{wx.NWS_API}/gridpoints/BOX/71,101/forecast/hourly": fixture("nws_hourly_boston_si.json"),
     f"{wx.NWS_API}/gridpoints/BOX/71,101/forecast": fixture("nws_forecast_boston_si.json"),
     f"{wx.NWS_API}/gridpoints/BOX/71,101/stations": fixture("nws_stations_box.json"),
     f"{wx.NWS_API}/stations/KBOS/observations/latest": fixture("nws_obs_kbos.json"),
@@ -529,6 +530,8 @@ def _aviation_router(**overrides: Any) -> Router:
         f"{wx.AWC}/pirep": fixture("pirep.json"),
         wx.FORECAST_URL: _aloft_for,
         **NWS_ROUTES,
+        wx.IEM_RAOB_URL: fixture("iem_raob_okx.json"),
+        wx.UWYO_URL: (FIXTURES / "uwyo_71722.csv").read_text(),
     }
     for key, value in overrides.items():
         routes[f"{wx.AWC}/{key}" if key != "aloft" else wx.FORECAST_URL] = value
@@ -881,7 +884,7 @@ def test_nws_down_still_gives_the_model_forecast() -> None:
     r.routes[f"{wx.NWS_API}/points/"] = FetchError("down")
     out = wx.Weather(r).ground("Boston", now=NOW)
 
-    assert out["unavailable"] == ["nws_forecast", "nws_observed"]
+    assert out["unavailable"] == ["nws_forecast", "nws_hourly", "nws_observed"]
     assert "official_forecast" not in out
     assert out["now"]["temp"] == 8
 
@@ -936,3 +939,148 @@ def test_a_place_far_from_any_city_page_widens_the_search_once() -> None:
         if c.startswith(wx.ECCC_CITYPAGE_URL)
     ]
     assert boxes == ["-79.7800,43.2500,-78.9800,44.0500", "-80.5800,42.4500,-78.1800,44.8500"]
+
+
+# --- Balloon soundings ------------------------------------------------------------
+
+
+def _raob(wmo: str) -> wx.RaobStation:
+    return next(s for s in wx.RAOB_STATIONS if s.wmo == wmo)
+
+
+def test_station_list_knows_where_balloons_go_up() -> None:
+    upton = _raob("72501")
+    assert (upton.name, upton.iem) == ("Upton, NY", "KOKX")
+    assert _raob("71722").iem is None  # Maniwaki: Wyoming only
+    assert not any(s.wmo == "74494" for s in wx.RAOB_STATIONS)  # Chatham closed in 2021
+    d, st = wx.nearest_raob(*JFK) or (None, None)
+    assert st is not None and st.wmo == "72501" and 40 < d < 50
+
+
+def test_no_balloon_site_within_reach() -> None:
+    assert wx.nearest_raob(-40.0, -130.0) is None  # the open South Pacific
+
+
+@pytest.mark.parametrize(
+    ("now", "cycles"),
+    [
+        (datetime(2026, 12, 4, 19, 15, tzinfo=UTC), ["041200Z", "040000Z"]),
+        # 13:00Z: the 12Z sounding may not be out yet, so start with 00Z.
+        (datetime(2026, 12, 4, 13, 0, tzinfo=UTC), ["040000Z", "031200Z"]),
+        (datetime(2026, 12, 4, 1, 0, tzinfo=UTC), ["031200Z", "030000Z"]),
+    ],
+)
+def test_sounding_cycles_wait_for_publication(now: datetime, cycles: list[str]) -> None:
+    assert [wx._hhmmz(c) for c in wx.sounding_cycles(now)] == cycles
+
+
+def test_measured_freezing_level_from_an_nws_sounding() -> None:
+    rows = wx.parse_iem_raob(fixture("iem_raob_okx.json"))
+    # Upton's 12Z sounding crosses 0 °C once, near 3,483 m (11,428 ft).
+    assert wx.sounding_freezing_levels(rows) == [11400]
+
+
+def test_noisy_balloon_data_still_shows_freezing_at_the_surface_and_a_warm_layer() -> None:
+    rows = wx.parse_uwyo_csv((FIXTURES / "uwyo_71722.csv").read_text())
+    # Maniwaki 12Z: -3.4 °C at the surface (200 m, 656 ft), above 0 from about
+    # 4,800 ft, and back to 0 around 9,100 ft once the near-0 noise settles.
+    assert wx.sounding_freezing_levels(rows) == [700, 4800, 9100]
+    out = wx.shape_sounding(
+        rows,
+        station=_raob("71722"),
+        cycle=datetime(2026, 12, 4, 12, tzinfo=UTC),
+        near="CYOW",
+        distance=59.6,
+        source="radiosonde via University of Wyoming",
+    )
+    assert out["station"] == "71722 Maniwaki"
+    assert (out["launched"], out["distance_nm"], out["surface_temp_c"]) == ("041200Z", 60, -3)
+    assert [lv["hpa"] for lv in out["levels"]] == [850, 700, 500]
+
+
+def test_a_paired_dip_through_zero_is_noise() -> None:
+    def row(h: float, t: float) -> wx.SoundingRow:
+        return (1000.0 - h / 10, h, t, None, None)
+
+    # Warm to 1,500 m, a 200 m wobble below 0 at 2,000 m, then cold from 3,000 m.
+    rows = [row(0, 5), row(1500, 1), row(1950, -0.2), row(2150, 0.3), row(3000, -4)]
+    assert len(wx.sounding_freezing_levels(rows)) == 1
+
+
+def test_wyoming_text_that_is_not_csv_means_no_sounding() -> None:
+    assert wx.parse_uwyo_csv("Can't get 71722 Maniwaki observations at 2026-12-04 12:00") == []
+    assert wx.parse_iem_raob({"profiles": []}) == []
+
+
+def test_aviation_shows_the_nearest_soundings_to_each_end() -> None:
+    r = _aviation_router()
+    out = wx.Weather(r).aviation(["KBOS", "KJFK"], route=True, now=NOW)
+
+    stations = [(s["station"], s["near"]) for s in out["soundings"]]
+    assert stations == [("74389 Gray, ME", "KBOS"), ("72501 Upton, NY", "KJFK")]
+    assert out["soundings"][1]["zero_c_crossings_ft_msl"] == [11400]
+    assert "measured" in out["soundings_note"]
+
+
+def test_a_sounding_not_out_yet_falls_back_to_the_one_before() -> None:
+    def iem(url: str) -> Any:
+        return {"profiles": []} if "ts=202612041200" in url else fixture("iem_raob_okx.json")
+
+    r = _aviation_router()
+    r.routes[wx.IEM_RAOB_URL] = iem
+    out = wx.Weather(r).aviation(["KJFK"], now=NOW)
+    assert out["soundings"][0]["launched"] == "040000Z"
+    assert r.count(wx.IEM_RAOB_URL) == 2
+
+
+def test_wyoming_busy_fails_the_sounding_feed() -> None:
+    r = _aviation_router()
+    r.routes[wx.UWYO_URL] = FetchError("HTTPError: HTTP Error 503: Too Busy")
+    w = wx.Weather(r)
+    with pytest.raises(FetchError):
+        w._sounding(_raob("71722"), NOW)
+
+
+def test_soundings_are_cached_by_launch() -> None:
+    r = _aviation_router()
+    clock = Clock()
+    w = wx.Weather(r, clock=clock)
+    w.aviation(["KJFK"], now=NOW)
+    clock.t += 3 * 3600
+    w.aviation(["KJFK"], now=NOW)
+    assert r.count(wx.IEM_RAOB_URL) == 1
+
+
+# --- Official hourly forecasts ------------------------------------------------------
+
+
+def test_us_hourly_forecast_comes_from_the_nws() -> None:
+    out = wx.Weather(_ground_router(BOSTON)).ground("Boston", now=NOW)
+    hourly = out["official_forecast"]["hourly"]
+    assert len(hourly) == 24
+    assert hourly[0] == {
+        "time": "2026-12-04T15:00",
+        "condition": "Partly Sunny",
+        "temp": 9,
+        "precip_chance_pct": 0,
+        "wind": "E 17 km/h",
+    }
+
+
+def test_canadian_hourly_forecast_comes_from_environment_canada() -> None:
+    out = wx.Weather(_ground_router(TORONTO)).ground("Toronto", now=NOW)
+    official = out["official_forecast"]
+    assert official["hourly"][0] == {
+        "time": "2026-12-04T21:00Z",
+        "condition": "Periods of rain",
+        "temp": 7,
+        "precip_chance_pct": 100,
+        "wind": "SE 20 km/h",
+    }
+    assert official["hourly_note"] == "hourly times are UTC"
+
+
+def test_past_hours_are_dropped_from_the_hourly_forecast() -> None:
+    later = NOW + timedelta(hours=3)  # 22:15Z, 17:15 in Boston
+    out = wx.Weather(_ground_router(BOSTON)).ground("Boston", now=later)
+    assert out["official_forecast"]["hourly"][0]["time"] == "2026-12-04T17:00"
