@@ -367,6 +367,15 @@ BOSTON = {**TORONTO, "name": "Boston", "admin1": "Massachusetts", "country_code"
 PARIS = {**TORONTO, "name": "Paris", "admin1": "Île-de-France", "country_code": "FR"}
 
 
+NWS_ROUTES: dict[str, Any] = {
+    f"{wx.NWS_API}/points/": fixture("nws_points_boston.json"),
+    f"{wx.NWS_API}/gridpoints/BOX/71,101/forecast": fixture("nws_forecast_boston_si.json"),
+    f"{wx.NWS_API}/gridpoints/BOX/71,101/stations": fixture("nws_stations_box.json"),
+    f"{wx.NWS_API}/stations/KBOS/observations/latest": fixture("nws_obs_kbos.json"),
+    f"{wx.NWS_API}/products/types/AFD/locations/BOX/latest": fixture("nws_afd_box.json"),
+}
+
+
 class Router:
     """A fake fetch: URL prefix → response, counting calls."""
 
@@ -402,6 +411,9 @@ def _ground_router(geo: dict) -> Router:
             wx.FORECAST_URL: fixture("openmeteo_forecast_toronto.json"),
             wx.NWS_ALERTS_URL: fixture("nws_alerts_ak.json"),
             wx.ECCC_ALERTS_URL: {"type": "FeatureCollection", "features": []},
+            **NWS_ROUTES,
+            wx.ECCC_CITYPAGE_URL: fixture("eccc_citypage_toronto.json"),
+            f"{wx.AWC}/metar?bbox=": fixture("metar.json"),
         }
     )
 
@@ -516,6 +528,7 @@ def _aviation_router(**overrides: Any) -> Router:
         f"{wx.AWC}/cwa": [],
         f"{wx.AWC}/pirep": fixture("pirep.json"),
         wx.FORECAST_URL: _aloft_for,
+        **NWS_ROUTES,
     }
     for key, value in overrides.items():
         routes[f"{wx.AWC}/{key}" if key != "aloft" else wx.FORECAST_URL] = value
@@ -721,3 +734,205 @@ def test_a_handler_that_blows_up_returns_a_named_tool_error(plugin_env, mocker) 
     assert out == {"error": "aviation lookup failed: ZeroDivisionError"}
     out = json.loads(handlers["weather"]({"place": "Boston"}).content)
     assert out == {"error": "weather lookup failed: RuntimeError"}
+
+
+# --- National models -------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("icao", "model"),
+    [
+        ("KBOS", "gfs_seamless"),
+        ("PANC", "gfs_seamless"),
+        ("CYYZ", "gem_seamless"),
+        ("EGLL", "ukmo_seamless"),
+        ("LFPG", "meteofrance_seamless"),
+        ("EDDF", "icon_seamless"),
+        ("ENGM", "metno_seamless"),
+        ("RJTT", "jma_seamless"),
+        ("ZBAA", "best_match"),
+        ("PKWA", "best_match"),  # Marshall Islands, not Alaska
+    ],
+)
+def test_airports_get_their_countrys_own_model(icao: str, model: str) -> None:
+    assert wx.model_for_station(icao) == model
+
+
+def test_forecast_prefers_the_national_model_and_fills_gaps_from_best_match() -> None:
+    data = {
+        "current": {
+            "time": "2026-12-04T14:00",
+            "temperature_2m_gem_seamless": 6.6,
+            "temperature_2m_best_match": 9.0,
+            "relative_humidity_2m_gem_seamless": None,
+            "relative_humidity_2m_best_match": 80,
+        },
+    }
+    now = wx.shape_forecast(data, "gem_seamless")["now"]
+    assert now["temp"] == 7
+    assert now["humidity_pct"] == 80
+
+
+def test_aloft_without_a_model_freezing_level_uses_that_models_profile() -> None:
+    # GEM publishes no freezing_level_height. Its own profile (4 °C at 1500 m,
+    # -6 °C at 3000 m: 0 °C near 2100 m, 6,900 ft) sets the level, not the
+    # best_match column (3500 m, 11,500 ft).
+    start = int(NOW.replace(minute=0).timestamp())
+    times = [start + 3600 * i for i in range(4)]
+    loc = _aloft_location(elevation=3.0, times=times, t2m=12.0, fz_m=3500.0)
+    hourly = loc["hourly"]
+    for key in [k for k in hourly if k not in ("time", "freezing_level_height")]:
+        hourly[f"{key}_gem_seamless"] = hourly.pop(key)
+    hourly["freezing_level_height_best_match"] = hourly.pop("freezing_level_height")
+    hourly["freezing_level_height_gem_seamless"] = [None] * len(times)
+
+    out = wx.shape_aloft(
+        loc, point=Point("CYYZ", 43.68, -79.63, "gem_seamless"), at=NOW, series_hours=3
+    )
+    assert out["freezing_level_ft_msl"][0]["ft_msl"] == 6900
+
+
+def test_a_route_asks_for_each_airports_model() -> None:
+    r = _aviation_router()
+    wx.Weather(r).aviation(["KBOS", "CYOO"], route=True, now=NOW)
+    fc = next(c for c in r.calls if c.startswith(wx.FORECAST_URL))
+    q = urllib.parse.parse_qs(urllib.parse.urlsplit(fc).query)
+    assert q["models"] == ["gfs_seamless,gem_seamless,best_match"]
+
+
+# --- Official forecasts and observations -------------------------------------------
+
+
+def test_ground_in_the_us_adds_the_nws_forecast_and_the_measured_conditions() -> None:
+    r = _ground_router(BOSTON)
+    out = wx.Weather(r).ground("Boston", now=NOW)
+
+    official = out["official_forecast"]
+    assert official["source"] == "US National Weather Service"
+    assert official["periods"][1] == {
+        "name": "Tonight",
+        "temp": 7,
+        "wind": "SE 19 km/h",
+        "precip_chance_pct": 100,
+        "forecast": "Rain showers between midnight and 4am, then rain showers and areas of "
+        "fog. Cloudy, with a low around 7. Southeast wind around 19 km/h. Chance of "
+        "precipitation is 100%. New rainfall amounts less than 0.5 cm possible.",
+    }
+    assert len(official["periods"]) == 14  # 7 days, day and night
+    obs = out["observed_now"]
+    assert obs["station"] == "KBOS Boston, Logan International Airport"
+    assert (obs["temp"], obs["dewpoint"], obs["wind"]) == (10, 4, "E 17")
+    assert out["model"] == "NOAA HRRR/GFS"
+    assert r.count(f"{wx.NWS_API}/gridpoints/BOX/71,101/forecast?units=si") == 1
+
+
+def test_us_measured_conditions_follow_imperial_units() -> None:
+    r = _ground_router(BOSTON)
+    out = wx.Weather(r).ground("Boston", units="imperial", days=1, now=NOW)
+
+    # 10 °C is 50 °F; 16.668 km/h is 10.4 mph; 16,093 m is 10 mi.
+    obs = out["observed_now"]
+    assert (obs["temp"], obs["wind"], obs["visibility"]) == (50, "E 10", 10.0)
+    assert len(out["official_forecast"]["periods"]) == 2
+    assert r.count(f"{wx.NWS_API}/gridpoints/BOX/71,101/forecast?units=us") == 1
+
+
+def test_stale_observations_are_left_out() -> None:
+    later = NOW + timedelta(hours=4)
+    out = wx.Weather(_ground_router(BOSTON)).ground("Boston", now=later)
+    assert "observed_now" not in out
+
+
+def test_ground_in_canada_adds_the_environment_canada_city_forecast() -> None:
+    r = _ground_router(TORONTO)
+    out = wx.Weather(r).ground("Toronto", now=NOW)
+
+    official = out["official_forecast"]
+    assert official["source"] == "Environment Canada"
+    assert official["city"] == "Toronto"
+    assert official["periods"][0] == {
+        "name": "Today",
+        "forecast": "Cloudy. Periods of rain beginning this afternoon. Wind east 20 km/h "
+        "gusting to 40. High 9. UV index 1 or low.",
+    }
+    obs = out["observed_now"]
+    assert obs["station"] == "YYZ Toronto Pearson Int'l Airport"
+    assert (obs["condition"], obs["temp"], obs["wind"]) == ("Light Rain", 7, "E 18 gusting 29")
+    assert out["model"] == "Environment Canada HRDPS/RDPS/GDPS"
+    assert r.count(wx.NWS_API + "/points") == 0
+
+
+def test_ground_elsewhere_reads_the_nearest_airport_and_the_national_model() -> None:
+    r = _ground_router(PARIS)  # Paris's name on Toronto's coordinates
+    out = wx.Weather(r).ground("Paris", now=NOW)
+
+    obs = out["observed_now"]
+    assert obs["station"] == "CYOO Oshawa Arpt, ON, CA"
+    # 17 kt is 31 km/h, 26 kt is 48.
+    assert obs["wind"] == "E 31 gusting 48"
+    assert out["model"] == "Météo-France AROME/ARPEGE"
+    fc = next(c for c in r.calls if c.startswith(wx.FORECAST_URL))
+    assert "models=meteofrance_seamless%2Cbest_match" in fc
+    assert r.count(wx.NWS_API) == r.count(wx.ECCC_CITYPAGE_URL) == 0
+
+
+def test_nws_down_still_gives_the_model_forecast() -> None:
+    r = _ground_router(BOSTON)
+    r.routes[f"{wx.NWS_API}/points/"] = FetchError("down")
+    out = wx.Weather(r).ground("Boston", now=NOW)
+
+    assert out["unavailable"] == ["nws_forecast", "nws_observed"]
+    assert "official_forecast" not in out
+    assert out["now"]["temp"] == 8
+
+
+def test_official_forecast_alone_is_still_an_answer() -> None:
+    r = _ground_router(TORONTO)
+    r.routes[wx.FORECAST_URL] = FetchError("429")
+    out = wx.Weather(r).ground("Toronto", now=NOW)
+    assert out["unavailable"] == ["forecast"]
+    assert out["official_forecast"]["periods"]
+
+    r.routes[wx.ECCC_CITYPAGE_URL] = FetchError("down")
+    assert "error" in wx.Weather(r).ground("Toronto", now=NOW)
+
+
+def test_aviation_adds_the_nws_aviation_discussion_once_per_office() -> None:
+    r = _aviation_router()
+    out = wx.Weather(r).aviation(["KBOS", "KJFK"], route=True, now=NOW)
+
+    (afd,) = out["nws_aviation_discussion"]  # both points answer BOX here
+    assert afd["office"] == "BOX"
+    assert afd["text"].startswith("18z TAF Update... Through this evening...High confidence.")
+    assert "Forecaster Confidence Levels" not in afd["text"]
+    assert ".MARINE" not in afd["text"]
+    assert "aloft_source" in out and "NOAA HRRR/GFS" in out["aloft_source"]
+
+
+def test_aviation_outside_the_us_skips_the_nws() -> None:
+    r = _aviation_router()
+    out = wx.Weather(r).aviation(["CYOO"], now=NOW)
+    assert "nws_aviation_discussion" not in out
+    assert r.count(wx.NWS_API) == 0
+
+
+def test_afd_without_an_aviation_section_is_none() -> None:
+    afd = {"issuingOffice": "KBOX", "productText": ".SYNOPSIS...\nRain.\n&&\n"}
+    assert wx.parse_afd_aviation(afd) is None
+
+
+def test_a_place_far_from_any_city_page_widens_the_search_once() -> None:
+    r = _ground_router(TORONTO)
+    pages = iter(
+        [{"type": "FeatureCollection", "features": []}, fixture("eccc_citypage_toronto.json")]
+    )
+    r.routes[wx.ECCC_CITYPAGE_URL] = lambda _url: next(pages)
+    out = wx.Weather(r).ground("Toronto", now=NOW)
+
+    assert out["official_forecast"]["city"] == "Toronto"
+    boxes = [
+        urllib.parse.parse_qs(urllib.parse.urlsplit(c).query)["bbox"][0]
+        for c in r.calls
+        if c.startswith(wx.ECCC_CITYPAGE_URL)
+    ]
+    assert boxes == ["-79.7800,43.2500,-78.9800,44.0500", "-80.5800,42.4500,-78.1800,44.8500"]
