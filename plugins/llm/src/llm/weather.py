@@ -2,16 +2,18 @@
 
 Two tool payloads, both built from free, keyless public feeds:
 
-- :func:`ground_payload` — conditions now, the next 24 hours hour by hour and
-  up to 16 days by day from Open-Meteo (which blends the best national models
-  for the place: HRRR/NBM in the US, HRDPS/GDPS in Canada, ICON in Europe),
-  plus official alerts from the US National Weather Service or Environment
-  and Climate Change Canada.
-- :func:`aviation_payload` — METAR and TAF with flight categories from
+- :meth:`Weather.ground` — the official forecast and measured conditions
+  from the US National Weather Service or Environment and Climate Change
+  Canada (elsewhere, the nearest airport's METAR); conditions now, the next
+  24 hours hour by hour and up to 16 days by day from Open-Meteo, asking
+  first for the country's own model (:data:`NATIONAL_MODELS`); and official
+  alerts in the US and Canada.
+- :meth:`Weather.aviation` — METAR and TAF with flight categories from
   aviationweather.gov, freezing level and winds/temperatures aloft from the
   Open-Meteo pressure-level model data at each airport and along the route,
   G-AIRMETs, AIRMETs/SIGMETs, international SIGMETs and CWAs whose areas
-  touch the route, and recent PIREPs near it.
+  touch the route, recent PIREPs near it, and for US airports the aviation
+  section of the NWS office's Area Forecast Discussion.
 
 Nothing here imports Limnoria or ``service``: the plugin builds the tool
 schemas and passes a :class:`Weather` its fetch function. Every feed fails
@@ -177,6 +179,9 @@ class Point:
     name: str
     lat: float
     lon: float
+    # Open-Meteo model to prefer here (see NATIONAL_MODELS); best_match
+    # fills any value it lacks.
+    model: str = "best_match"
 
 
 def distance_nm(a: tuple[float, float], b: tuple[float, float]) -> float:
@@ -363,8 +368,9 @@ UNITS = {
 }
 
 
-def forecast_url(place: Place, *, days: int, units: str) -> str:
+def forecast_url(place: Place, *, days: int, units: str, model: str = "best_match") -> str:
     params: dict[str, Any] = {
+        "models": _models_param([model]),
         "latitude": round(place.lat, 3),
         "longitude": round(place.lon, 3),
         "current": _CURRENT,
@@ -394,37 +400,103 @@ def _wind(speed: Any, direction: Any, gust: Any = None) -> str | None:
     return out
 
 
-def _series(block: Any, key: str, n: int) -> list[Any]:
-    vals = block.get(key) if isinstance(block, dict) else None
-    if not isinstance(vals, list):
+def _series(block: Any, key: str, n: int, models: Sequence[str] = ()) -> list[Any]:
+    """``n`` values of ``key``; with ``models``, the first model that has each.
+
+    Open-Meteo suffixes every variable with the model's name when several are
+    asked for (``temperature_2m_gem_seamless``); a model that lacks a value
+    gives null there, and the next model in ``models`` fills it.
+    """
+    if not isinstance(block, dict):
         return [None] * n
-    return [*vals[:n], *([None] * max(0, n - len(vals)))]
+    keys = [f"{key}_{m}" for m in models] + [key]
+    cols = [v for k in keys if isinstance(v := block.get(k), list)]
+    out: list[Any] = []
+    for i in range(n):
+        out.append(next((c[i] for c in cols if i < len(c) and c[i] is not None), None))
+    return out
 
 
-def shape_forecast(data: Any) -> dict:
-    """Open-Meteo's answer, trimmed to what a reply needs. Times are local."""
+# Open-Meteo's best_match blends global models with regional ones, but it
+# does not always lead with the national weather service's own model (GEM in
+# Canada, MET Nordic in Scandinavia). These put the national model first;
+# best_match fills whatever it lacks.
+NATIONAL_MODELS: dict[str, tuple[str, str]] = {
+    "US": ("gfs_seamless", "NOAA HRRR/GFS"),
+    "CA": ("gem_seamless", "Environment Canada HRDPS/RDPS/GDPS"),
+    "GB": ("ukmo_seamless", "UK Met Office UKV/Global"),
+    "FR": ("meteofrance_seamless", "Météo-France AROME/ARPEGE"),
+    "DE": ("icon_seamless", "DWD ICON-D2/EU"),
+    "AT": ("icon_seamless", "DWD ICON-D2/EU"),
+    "NL": ("knmi_seamless", "KNMI HARMONIE"),
+    "DK": ("dmi_seamless", "DMI HARMONIE"),
+    "NO": ("metno_seamless", "MET Norway Nordic"),
+    "SE": ("metno_seamless", "MET Norway Nordic"),
+    "FI": ("metno_seamless", "MET Norway Nordic"),
+    "CH": ("meteoswiss_icon_seamless", "MeteoSwiss ICON-CH"),
+    "JP": ("jma_seamless", "JMA MSM/GSM"),
+}
+BEST_MATCH_LABEL = "Open-Meteo best match (global models plus any regional one covering the place)"
+
+# ICAO location-indicator prefixes for the countries above.
+_ICAO_COUNTRY = (
+    ("PA", "US"), ("PH", "US"), ("K", "US"), ("C", "CA"), ("EG", "GB"),
+    ("LF", "FR"), ("ED", "DE"), ("ET", "DE"), ("LO", "AT"), ("EH", "NL"),
+    ("EK", "DK"), ("EN", "NO"), ("ES", "SE"), ("EF", "FI"), ("LS", "CH"),
+    ("RJ", "JP"), ("RO", "JP"),
+)  # fmt: skip
+
+
+def model_for_country(country_code: str) -> tuple[str, str]:
+    """(Open-Meteo model, label) for a country; best_match elsewhere."""
+    return NATIONAL_MODELS.get(country_code.upper(), ("best_match", BEST_MATCH_LABEL))
+
+
+def country_for_station(icao: str) -> str:
+    return next((cc for prefix, cc in _ICAO_COUNTRY if icao.startswith(prefix)), "")
+
+
+def model_for_station(icao: str) -> str:
+    """The national model for an airport, by its ICAO prefix."""
+    return model_for_country(country_for_station(icao))[0]
+
+
+def _models_param(preferred: Iterable[str]) -> str:
+    seen = [m for m in dict.fromkeys(preferred) if m != "best_match"]
+    return ",".join([*seen, "best_match"])
+
+
+def shape_forecast(data: Any, model: str = "best_match") -> dict:
+    """Open-Meteo's answer, trimmed to what a reply needs. Times are local.
+
+    Values come from ``model`` where it has them and from best_match where
+    it doesn't.
+    """
     if not isinstance(data, dict):
         raise FetchError("unexpected forecast shape")
+    models = [model, "best_match"] if model != "best_match" else ["best_match"]
     out: dict[str, Any] = {}
     cur = data.get("current")
     if isinstance(cur, dict):
+
+        def c(key: str) -> Any:
+            return _series({k: [v] for k, v in cur.items()}, key, 1, models)[0]
+
         out["now"] = {
             "time": cur.get("time"),
-            "condition": condition(cur.get("weather_code")),
-            "temp": _round(cur.get("temperature_2m")),
-            "feels_like": _round(cur.get("apparent_temperature")),
-            "humidity_pct": _round(cur.get("relative_humidity_2m")),
-            "cloud_pct": _round(cur.get("cloud_cover")),
-            "precip_last_15min": _round(cur.get("precipitation"), 1),
-            "wind": _wind(
-                cur.get("wind_speed_10m"), cur.get("wind_direction_10m"), cur.get("wind_gusts_10m")
-            ),
+            "condition": condition(c("weather_code")),
+            "temp": _round(c("temperature_2m")),
+            "feels_like": _round(c("apparent_temperature")),
+            "humidity_pct": _round(c("relative_humidity_2m")),
+            "cloud_pct": _round(c("cloud_cover")),
+            "precip_last_15min": _round(c("precipitation"), 1),
+            "wind": _wind(c("wind_speed_10m"), c("wind_direction_10m"), c("wind_gusts_10m")),
         }
     hourly = data.get("hourly")
     times = hourly.get("time") if isinstance(hourly, dict) else None
     if isinstance(times, list):
         n = len(times)
-        cols = {k: _series(hourly, k, n) for k in _HOURLY.split(",")}
+        cols = {k: _series(hourly, k, n, models) for k in _HOURLY.split(",")}
         out["next_24h"] = [
             {
                 "time": times[i],
@@ -446,7 +518,7 @@ def shape_forecast(data: Any) -> dict:
     dtimes = daily.get("time") if isinstance(daily, dict) else None
     if isinstance(dtimes, list):
         n = len(dtimes)
-        cols = {k: _series(daily, k, n) for k in _DAILY.split(",")}
+        cols = {k: _series(daily, k, n, models) for k in _DAILY.split(",")}
         out["days"] = [
             {
                 "date": dtimes[i],
@@ -612,6 +684,305 @@ def parse_eccc_alerts(data: Any, *, lat: float, lon: float, now: datetime) -> li
         )
     out.sort(key=lambda t: t[0])
     return [a for _r, a in out[:MAX_ALERTS]]
+
+
+# --- Official forecasts and observations ------------------------------------
+#
+# The national weather services' own forecasts are written by forecasters who
+# know the local effects a model misses (lake-effect bands, sea breezes,
+# valley fog), and their observations are measured, not modelled.
+
+NWS_API = "https://api.weather.gov"
+ECCC_CITYPAGE_URL = "https://api.weather.gc.ca/collections/citypageweather-realtime/items"
+MAX_OFFICIAL_PERIODS = 14
+OFFICIAL_TEXT_CHARS = 400
+OBS_MAX_AGE = timedelta(hours=3)
+AFD_AVIATION_CHARS = 1800
+
+
+def nws_points_url(lat: float, lon: float) -> str:
+    return f"{NWS_API}/points/{lat:.4f},{lon:.4f}"
+
+
+def parse_nws_points(data: Any) -> dict[str, str]:
+    """The forecast, station-list URLs and office id for a point."""
+    p = data.get("properties") if isinstance(data, dict) else None
+    if not isinstance(p, dict):
+        raise FetchError("unexpected NWS points shape")
+    out = {}
+    for key in ("forecast", "observationStations"):
+        url = p.get(key)
+        if isinstance(url, str) and url.startswith(NWS_API + "/"):
+            out[key] = url
+    office = p.get("cwa") or p.get("gridId")
+    if isinstance(office, str) and re.fullmatch(r"[A-Z]{3}", office):
+        out["office"] = office
+    return out
+
+
+def shape_nws_forecast(data: Any, *, periods: int) -> dict:
+    p = data.get("properties") if isinstance(data, dict) else None
+    rows = p.get("periods") if isinstance(p, dict) else None
+    if not isinstance(rows, list):
+        raise FetchError("unexpected NWS forecast shape")
+    out = []
+    for r in rows[:periods]:
+        if not isinstance(r, dict):
+            continue
+        pop = r.get("probabilityOfPrecipitation")
+        out.append(
+            _drop_none(
+                {
+                    "name": r.get("name"),
+                    "temp": r.get("temperature"),
+                    "wind": " ".join(
+                        str(v) for v in (r.get("windDirection"), r.get("windSpeed")) if v
+                    )
+                    or None,
+                    "precip_chance_pct": pop.get("value") if isinstance(pop, dict) else None,
+                    "forecast": _clip(r.get("detailedForecast"), OFFICIAL_TEXT_CHARS),
+                }
+            )
+        )
+    if not out:
+        raise FetchError("NWS forecast had no periods")
+    return {"issued": p.get("updateTime"), "periods": out}
+
+
+def nws_first_station(data: Any) -> str:
+    """The nearest observing station's URL from a gridpoint's station list."""
+    urls = data.get("observationStations") if isinstance(data, dict) else None
+    for url in urls if isinstance(urls, list) else []:
+        if isinstance(url, str) and url.startswith(NWS_API + "/stations/"):
+            return url
+    raise FetchError("NWS gave no observation station")
+
+
+def _qv(props: dict, key: str) -> float | None:
+    """A value from an NWS quantitative-value object (``{"value": …}``)."""
+    v = props.get(key)
+    return _num(v.get("value")) if isinstance(v, dict) else None
+
+
+def _c_to(units: str, c: float | None) -> float | int | None:
+    if c is None:
+        return None
+    return _round(c * 9 / 5 + 32) if units == "imperial" else _round(c)
+
+
+def _kmh_to(units: str, kmh: float | None) -> float | int | None:
+    if kmh is None:
+        return None
+    return _round(kmh / 1.609344) if units == "imperial" else _round(kmh)
+
+
+def _too_old(ts: datetime | None, now: datetime) -> bool:
+    return ts is None or now - ts > OBS_MAX_AGE
+
+
+def shape_nws_observation(data: Any, *, units: str, now: datetime) -> dict | None:
+    """The station's latest observation in the asked units; None when stale."""
+    p = data.get("properties") if isinstance(data, dict) else None
+    if not isinstance(p, dict):
+        raise FetchError("unexpected NWS observation shape")
+    ts = _parse_iso(p.get("timestamp"))
+    if _too_old(ts, now):
+        return None
+    vis_m = _qv(p, "visibility")
+    vis = (
+        None
+        if vis_m is None
+        else _round(vis_m / 1609.344, 1)
+        if units == "imperial"
+        else _round(vis_m / 1000, 1)
+    )
+    feels = _qv(p, "windChill")
+    if feels is None:
+        feels = _qv(p, "heatIndex")
+    return _drop_none(
+        {
+            "station": " ".join(str(x) for x in (p.get("stationId"), p.get("stationName")) if x)
+            or None,
+            "time": p.get("timestamp"),
+            "condition": p.get("textDescription") or None,
+            "temp": _c_to(units, _qv(p, "temperature")),
+            "feels_like": _c_to(units, feels),
+            "dewpoint": _c_to(units, _qv(p, "dewpoint")),
+            "humidity_pct": _round(_qv(p, "relativeHumidity")),
+            "wind": _wind(
+                _kmh_to(units, _qv(p, "windSpeed")),
+                _qv(p, "windDirection"),
+                _kmh_to(units, _qv(p, "windGust")),
+            ),
+            "visibility": vis,
+        }
+    )
+
+
+def nws_afd_url(office: str) -> str:
+    return f"{NWS_API}/products/types/AFD/locations/{office}/latest"
+
+
+def parse_afd_aviation(data: Any) -> dict | None:
+    """The .AVIATION section of an Area Forecast Discussion, or None."""
+    if not isinstance(data, dict):
+        raise FetchError("unexpected AFD shape")
+    text = data.get("productText")
+    if not isinstance(text, str):
+        raise FetchError("AFD had no text")
+    m = re.search(r"^\.AVIATION\b[^\n]*\n(.*?)(?:^&&|^\.[A-Z][A-Z /]+\.\.\.)", text, re.S | re.M)
+    if not m:
+        return None
+    body = re.sub(
+        r"Forecaster Confidence Levels\.*.*?greater than 60 percent\.?", "", m.group(1), flags=re.S
+    )
+    office = str(data.get("issuingOffice") or "")
+    return _drop_none(
+        {
+            "office": office[1:] if len(office) == 4 else office or None,
+            "issued": data.get("issuanceTime"),
+            "text": _clip(body, AFD_AVIATION_CHARS),
+        }
+    )
+
+
+def eccc_citypage_url(lat: float, lon: float, pad: float = 0.4) -> str:
+    """City pages in a box around the point. Each page is ~40 KB, so the box
+    starts small (a dozen pages near Toronto) and widens only when empty."""
+    qs = urllib.parse.urlencode(
+        {
+            "f": "json",
+            "lang": "en",
+            "limit": 30,
+            "bbox": f"{lon - pad:.4f},{lat - pad:.4f},{lon + pad:.4f},{lat + pad:.4f}",
+        }
+    )
+    return f"{ECCC_CITYPAGE_URL}?{qs}"
+
+
+def _en(value: Any) -> Any:
+    """ECCC's bilingual ``{"en": …, "fr": …}`` leaves, English side."""
+    return value.get("en") if isinstance(value, dict) else value
+
+
+def _eccc_value(block: Any, *path: str) -> Any:
+    for key in path:
+        block = block.get(key) if isinstance(block, dict) else None
+    return _en(block)
+
+
+def nearest_citypage(data: Any, *, lat: float, lon: float) -> dict | None:
+    """The ECCC city page closest to the point, or None."""
+    feats = data.get("features") if isinstance(data, dict) else None
+    if not isinstance(feats, list):
+        raise FetchError("unexpected ECCC city page shape")
+    best: tuple[float, dict] | None = None
+    for f in feats:
+        geom = f.get("geometry") if isinstance(f, dict) else None
+        coords = geom.get("coordinates") if isinstance(geom, dict) else None
+        if not isinstance(coords, list) or len(coords) < 2:
+            continue
+        flon, flat = _num(coords[0]), _num(coords[1])
+        if flat is None or flon is None or not isinstance(f.get("properties"), dict):
+            continue
+        d = distance_nm((lat, lon), (flat, flon))
+        if best is None or d < best[0]:
+            best = (d, f["properties"])
+    return best[1] if best else None
+
+
+def shape_eccc_forecast(p: dict, *, periods: int) -> dict | None:
+    rows = _eccc_value(p, "forecastGroup", "forecasts")
+    out = []
+    for r in (rows if isinstance(rows, list) else [])[:periods]:
+        name = _eccc_value(r, "period", "textForecastName")
+        text = _eccc_value(r, "textSummary")
+        if name and text:
+            out.append({"name": name, "forecast": _clip(text, OFFICIAL_TEXT_CHARS)})
+    if not out:
+        return None
+    return _drop_none(
+        {
+            "city": _eccc_value(p, "name"),
+            "issued": _eccc_value(p, "forecastGroup", "timestamp"),
+            "periods": out,
+            "units_note": "Environment Canada writes its forecasts in metric",
+        }
+    )
+
+
+def shape_eccc_observation(p: dict, *, units: str, now: datetime) -> dict | None:
+    cur = p.get("currentConditions")
+    if not isinstance(cur, dict):
+        return None
+    stamp = _eccc_value(cur, "timestamp")
+    if _too_old(_parse_iso(stamp), now):
+        return None
+    code = _eccc_value(cur, "station", "code")
+    return _drop_none(
+        {
+            "station": " ".join(
+                str(x)
+                for x in ((code or "").upper() or None, _eccc_value(cur, "station", "value"))
+                if x
+            )
+            or None,
+            "time": stamp,
+            "condition": _eccc_value(cur, "condition") or None,
+            "temp": _c_to(units, _num(_eccc_value(cur, "temperature", "value"))),
+            "dewpoint": _c_to(units, _num(_eccc_value(cur, "dewpoint", "value"))),
+            "humidity_pct": _round(_eccc_value(cur, "relativeHumidity", "value")),
+            "wind": _wind(
+                _kmh_to(units, _num(_eccc_value(cur, "wind", "speed", "value"))),
+                _eccc_value(cur, "wind", "bearing", "value"),
+                _kmh_to(units, _num(_eccc_value(cur, "wind", "gust", "value"))),
+            ),
+            "pressure_kpa": _num(_eccc_value(cur, "pressure", "value")),
+            "pressure_tendency": _eccc_value(cur, "pressure", "tendency"),
+        }
+    )
+
+
+def metar_bbox_url(lat: float, lon: float, pad: float = 0.5) -> str:
+    return f"{AWC}/metar?bbox={lat - pad:.2f},{lon - pad:.2f},{lat + pad:.2f},{lon + pad:.2f}&format=json"
+
+
+def nearest_metar_observation(
+    data: Any, *, lat: float, lon: float, units: str, now: datetime
+) -> dict | None:
+    """The closest fresh METAR to a point, as a ground observation."""
+    best: tuple[float, dict] | None = None
+    for m in data if isinstance(data, list) else []:
+        if not isinstance(m, dict):
+            continue
+        mlat, mlon = _num(m.get("lat")), _num(m.get("lon"))
+        if mlat is None or mlon is None or _too_old(_epoch(m.get("obsTime")), now):
+            continue
+        d = distance_nm((lat, lon), (mlat, mlon))
+        if best is None or d < best[0]:
+            best = (d, m)
+    if best is None:
+        return None
+    dist, m = best
+    wspd_kt, wgst_kt = _num(m.get("wspd")), _num(m.get("wgst"))
+    obs = _epoch(m.get("obsTime"))
+    return _drop_none(
+        {
+            "station": " ".join(str(x) for x in (m.get("icaoId"), m.get("name")) if x) or None,
+            "distance_km": round(dist * 1.852),
+            "time": _iso_z(obs) if obs else None,
+            "weather": m.get("wxString") or None,
+            "sky": _clouds_text(m.get("clouds")),
+            "temp": _c_to(units, _num(m.get("temp"))),
+            "dewpoint": _c_to(units, _num(m.get("dewp"))),
+            "wind": _wind(
+                _kmh_to(units, None if wspd_kt is None else wspd_kt * 1.852),
+                m.get("wdir") if m.get("wdir") != "VRB" else None,
+                _kmh_to(units, None if wgst_kt is None else wgst_kt * 1.852),
+            ),
+            "raw_metar": m.get("rawOb"),
+        }
+    )
 
 
 # --- Aviation: METAR / TAF -----------------------------------------------------
@@ -798,6 +1169,7 @@ def aloft_url(points: Sequence[Point], *, hours: int) -> str:
         "latitude": ",".join(f"{p.lat:.3f}" for p in points),
         "longitude": ",".join(f"{p.lon:.3f}" for p in points),
         "hourly": ",".join(hourly),
+        "models": _models_param(p.model for p in points),
         "wind_speed_unit": "kn",
         "timezone": "GMT",
         "timeformat": "unixtime",
@@ -836,24 +1208,40 @@ def shape_aloft(loc: dict, *, point: Point, at: datetime, series_hours: int) -> 
         key=lambda i: abs(((stamps[i] or at) - at).total_seconds()),
     )
 
+    models = [point.model, "best_match"] if point.model != "best_match" else ["best_match"]
+
     def col(name: str) -> list[Any]:
-        return _series(hourly, name, len(times))
+        return _series(hourly, name, len(times), models)
+
+    def own(name: str) -> list[Any]:
+        """The preferred model's values only, with no best_match fill."""
+        return _series(hourly, name, len(times), [point.model])
 
     elev_m = _num(loc.get("elevation")) or 0.0
     elev_ft = elev_m * M_TO_FT
+    t2m_col = col("temperature_2m")
+    gh_cols = {lvl: col(f"geopotential_height_{lvl}hPa") for lvl in LEVELS_HPA}
+    t_cols = {lvl: col(f"temperature_{lvl}hPa") for lvl in LEVELS_HPA}
+
+    def profile_at(i: int) -> list[tuple[float, float]]:
+        prof: list[tuple[float, float]] = []
+        if (t := _num(t2m_col[i])) is not None:
+            prof.append((elev_ft, t))
+        for lvl in LEVELS_HPA:
+            gh, temp = _num(gh_cols[lvl][i]), _num(t_cols[lvl][i])
+            if gh is not None and gh > elev_m and temp is not None:
+                prof.append((gh * M_TO_FT, temp))
+        return prof
+
     levels = []
-    profile: list[tuple[float, float]] = []
-    t2m = _num(col("temperature_2m")[idx])
-    if t2m is not None:
-        profile.append((elev_ft, t2m))
+    profile = profile_at(idx)
+    t2m = _num(t2m_col[idx])
     for lvl in LEVELS_HPA:
-        gh = _num(col(f"geopotential_height_{lvl}hPa")[idx])
-        temp = _num(col(f"temperature_{lvl}hPa")[idx])
+        gh = _num(gh_cols[lvl][idx])
+        temp = _num(t_cols[lvl][idx])
         if gh is None or gh <= elev_m:
             continue  # below ground here
         ft = gh * M_TO_FT
-        if temp is not None:
-            profile.append((ft, temp))
         wdir = _num(col(f"wind_direction_{lvl}hPa")[idx])
         wspd = _num(col(f"wind_speed_{lvl}hPa")[idx])
         levels.append(
@@ -869,12 +1257,24 @@ def shape_aloft(loc: dict, *, point: Point, at: datetime, series_hours: int) -> 
                 }
             )
         )
-    fz = col("freezing_level_height")
+    # The preferred model's own freezing level; where it publishes none (GEM
+    # doesn't), the lowest 0 °C crossing in its own profile, so the series
+    # never mixes two models' answers.
+    fz = own("freezing_level_height")
     series = []
     for i in range(idx, min(len(times), idx + series_hours + 1), 3):
-        v, s = _num(fz[i]), stamps[i]
-        if v is not None and s is not None:
-            series.append({"time": _hhmmz(s), "ft_msl": round(v * M_TO_FT / 100) * 100})
+        s = stamps[i]
+        if s is None:
+            continue
+        v = _num(fz[i])
+        if v is not None:
+            ft = round(v * M_TO_FT / 100) * 100
+        else:
+            crossings = zero_crossings(profile_at(i))
+            if not crossings:
+                continue
+            ft = crossings[0]
+        series.append({"time": _hhmmz(s), "ft_msl": ft})
     return _drop_none(
         {
             "name": point.name,
@@ -1112,6 +1512,9 @@ class Weather:
     ALOFT_TTL = 30 * 60.0
     HAZARD_TTL = 10 * 60.0
     PIREP_TTL = 10 * 60.0
+    OFFICIAL_TTL = 30 * 60.0
+    OBS_TTL = 10 * 60.0
+    AFD_TTL = 30 * 60.0
 
     # Points for aloft data: every station plus route points this far apart,
     # with at most MAX_ALOFT_POINTS in all. Hazard checks use a finer spacing.
@@ -1160,45 +1563,132 @@ class Weather:
         if place is None:
             return {"error": "couldn't find that place"}
 
+        model, model_label = model_for_country(place.country_code)
+        periods = min(MAX_OFFICIAL_PERIODS, days * 2)
+        lat, lon = place.lat, place.lon
         feeds: dict[str, Callable[[], Any]] = {
             "forecast": lambda: self._cache.get(
-                f"fc:{place.lat:.2f},{place.lon:.2f}:{days}:{units}",
+                f"fc:{lat:.2f},{lon:.2f}:{days}:{units}:{model}",
                 self.FORECAST_TTL,
-                lambda: shape_forecast(self._fetch(forecast_url(place, days=days, units=units))),
+                lambda: shape_forecast(
+                    self._fetch(forecast_url(place, days=days, units=units, model=model)), model
+                ),
             ),
         }
-        if place.country_code == "US":
+        cc = place.country_code
+        if cc == "US":
             feeds["alerts"] = lambda: self._cache.get(
-                f"nws:{place.lat:.2f},{place.lon:.2f}",
+                f"nws:{lat:.2f},{lon:.2f}",
                 self.ALERTS_TTL,
-                lambda: self._fetch(nws_alerts_url(place.lat, place.lon)),
+                lambda: self._fetch(nws_alerts_url(lat, lon)),
             )
-        elif place.country_code == "CA":
+            nws_units = "us" if units == "imperial" else "si"
+            feeds["nws_forecast"] = lambda: self._cache.get(
+                f"nwsfc:{lat:.2f},{lon:.2f}:{nws_units}",
+                self.OFFICIAL_TTL,
+                lambda: self._fetch(f"{self._nws_point(lat, lon)['forecast']}?units={nws_units}"),
+            )
+            feeds["nws_observed"] = lambda: self._cache.get(
+                f"nwsobs:{lat:.2f},{lon:.2f}",
+                self.OBS_TTL,
+                lambda: self._fetch(
+                    nws_first_station(
+                        self._cache.get(
+                            f"nwsstn:{lat:.2f},{lon:.2f}",
+                            self.STATION_TTL,
+                            lambda: self._fetch(self._nws_point(lat, lon)["observationStations"]),
+                        )
+                    )
+                    + "/observations/latest"
+                ),
+            )
+        elif cc == "CA":
             feeds["alerts"] = lambda: self._cache.get(
-                f"eccc:{place.lat:.2f},{place.lon:.2f}",
+                f"eccc:{lat:.2f},{lon:.2f}",
                 self.ALERTS_TTL,
-                lambda: self._fetch(eccc_alerts_url(place.lat, place.lon)),
+                lambda: self._fetch(eccc_alerts_url(lat, lon)),
+            )
+            feeds["environment_canada"] = lambda: self._cache.get(
+                f"citypage:{lat:.2f},{lon:.2f}", self.OBS_TTL, lambda: self._citypage(lat, lon)
+            )
+        else:
+            feeds["observed"] = lambda: self._cache.get(
+                f"metarbox:{lat:.2f},{lon:.2f}",
+                self.METAR_TTL,
+                lambda: self._fetch(metar_bbox_url(lat, lon)),
             )
         results, unavailable = self._run(feeds, "weather")
 
         out: dict[str, Any] = {"place": place.name, "units": UNITS[units]}
+        official: dict | None = None
+        observed: dict | None = None
+        if "nws_forecast" in results:
+            try:
+                official = shape_nws_forecast(results["nws_forecast"], periods=periods)
+                official = {"source": "US National Weather Service", **official}
+            except FetchError as exc:
+                self._warn("weather: NWS forecast unparseable: %s", exc)
+                unavailable.append("nws_forecast")
+        if "nws_observed" in results:
+            try:
+                observed = shape_nws_observation(results["nws_observed"], units=units, now=now)
+                observed = observed and {"source": "NWS (measured)", **observed}
+            except FetchError as exc:
+                self._warn("weather: NWS observation unparseable: %s", exc)
+                unavailable.append("nws_observed")
+        if page := results.get("environment_canada"):
+            official = shape_eccc_forecast(page, periods=periods)
+            official = official and {"source": "Environment Canada", **official}
+            observed = shape_eccc_observation(page, units=units, now=now)
+            observed = observed and {"source": "Environment Canada (measured)", **observed}
+        if "observed" in results:
+            observed = nearest_metar_observation(
+                results["observed"], lat=lat, lon=lon, units=units, now=now
+            )
+            observed = observed and {"source": "nearest airport METAR (measured)", **observed}
+        if official:
+            out["official_forecast"] = official
+        if observed:
+            out["observed_now"] = observed
         if "forecast" in results:
+            out["model"] = model_label
             out.update(results["forecast"])
         if "alerts" in results:
             try:
                 out["alerts"] = (
                     parse_nws_alerts(results["alerts"], now=now)
-                    if place.country_code == "US"
-                    else parse_eccc_alerts(results["alerts"], lat=place.lat, lon=place.lon, now=now)
+                    if cc == "US"
+                    else parse_eccc_alerts(results["alerts"], lat=lat, lon=lon, now=now)
                 )
             except FetchError as exc:
                 self._warn("weather: alerts unparseable: %s", exc)
                 unavailable.append("alerts")
         elif "alerts" not in feeds:
             out["alerts_note"] = "official alerts are only checked in the US and Canada"
+        if "forecast" not in results and not official and not observed:
+            return {"error": "no forecast source is answering right now"}
         if unavailable:
             out["unavailable"] = sorted(unavailable)
         return out
+
+    def _citypage(self, lat: float, lon: float) -> dict | None:
+        """The nearest Environment Canada city page's properties, or None."""
+        for pad in (0.4, 1.2):
+            page = nearest_citypage(self._fetch(eccc_citypage_url(lat, lon, pad)), lat=lat, lon=lon)
+            if page is not None:
+                return page
+        return None
+
+    def _nws_point(self, lat: float, lon: float) -> dict[str, str]:
+        """The NWS gridpoint URLs for a point; raises when the NWS has none."""
+        got = self._cache.get(
+            f"nwspt:{lat:.2f},{lon:.2f}",
+            self.STATION_TTL,
+            lambda: parse_nws_points(self._fetch(nws_points_url(lat, lon))),
+        )
+        if not got:
+            raise FetchError("NWS has no gridpoint here")
+        return got
 
     # -- aviation --
 
@@ -1253,7 +1743,7 @@ class Weather:
             for src in (info.get(sid), metars.get(sid), tafs.get(sid)):
                 lat, lon = (_num(src.get("lat")), _num(src.get("lon"))) if src else (None, None)
                 if lat is not None and lon is not None:
-                    found.append(Point(sid, lat, lon))
+                    found.append(Point(sid, lat, lon, model_for_station(sid)))
                     break
         missing = [sid for sid in ids if sid not in {p.name for p in found}]
         if not found:
@@ -1285,6 +1775,11 @@ class Weather:
             "cwa": awc("cwa", "cwa?format=json", self.HAZARD_TTL),
             "pireps": awc("pirep", f"pirep?bbox={bbox}&age=2&format=json", self.PIREP_TTL),
         }
+        # The NWS forecasters' aviation discussion for the departure and
+        # destination, when they are in the US.
+        us = [p for p in found if country_for_station(p.name) == "US"]
+        for p in dict.fromkeys(us[:1] + us[-1:]):
+            feeds[f"afd_{p.name}"] = lambda p=p: self._afd(p)
         results, more = self._run(feeds, "aviation")
         unavailable += more
         results |= {k: v for k, v in first.items() if k in ("metar", "taf")}
@@ -1308,8 +1803,11 @@ class Weather:
         if "aloft" in results:
             try:
                 out["aloft"] = self._shape_aloft(results["aloft"], aloft_points, at=at)
+                used = dict.fromkeys(
+                    model_for_country(country_for_station(p.name))[1] for p in found
+                )
                 out["aloft_source"] = (
-                    "Open-Meteo model forecast (pressure levels), not an observed sounding"
+                    "model forecast via Open-Meteo, not an observed sounding: " + "; ".join(used)
                 )
             except FetchError as exc:
                 self._warn("aviation: aloft unparseable: %s", exc)
@@ -1332,6 +1830,18 @@ class Weather:
             )
         if "pireps" in results:
             out["pireps"] = nearby_pireps(results["pireps"], check=check, now=now)
+        discussions: dict[str, dict] = {}
+        for name in [k for k in results if k.startswith("afd_")]:
+            try:
+                got = parse_afd_aviation(results[name])
+            except FetchError as exc:
+                self._warn("aviation: %s unparseable: %s", name, exc)
+                unavailable.append(name)
+                continue
+            if got:
+                discussions.setdefault(got.get("office") or name, got)
+        if discussions:
+            out["nws_aviation_discussion"] = list(discussions.values())
 
         if missing:
             out["not_found"] = missing
@@ -1342,6 +1852,14 @@ class Weather:
         if unavailable:
             out["unavailable"] = sorted(unavailable)
         return out
+
+    def _afd(self, p: Point) -> Any:
+        office = self._nws_point(p.lat, p.lon).get("office")
+        if not office:
+            raise FetchError(f"no NWS office for {p.name}")
+        return self._cache.get(
+            f"afd:{office}", self.AFD_TTL, lambda: self._fetch(nws_afd_url(office))
+        )
 
     def _aloft_points(self, found: Sequence[Point]) -> list[Point]:
         """The stations plus points between them, at most MAX_ALOFT_POINTS in all.
@@ -1362,7 +1880,9 @@ class Weather:
             steps = max(1, math.ceil(leg / spacing))
             for i in range(1, steps):
                 lat, lon = intermediate((a.lat, a.lon), (b.lat, b.lon), i / steps)
-                points.append(Point(f"{a.name}-{b.name} {round(leg * i / steps)} NM", lat, lon))
+                near = a if i / steps < 0.5 else b
+                name = f"{a.name}-{b.name} {round(leg * i / steps)} NM"
+                points.append(Point(name, lat, lon, near.model))
             points.append(b)
         return points
 

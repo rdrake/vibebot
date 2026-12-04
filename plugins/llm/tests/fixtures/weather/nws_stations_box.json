@@ -1,0 +1,165 @@
+{
+    "@context": [
+        "https://geojson.org/geojson-ld/geojson-context.jsonld",
+        {
+            "@version": "1.1",
+            "wx": "https://api.weather.gov/ontology#",
+            "s": "https://schema.org/",
+            "geo": "http://www.opengis.net/ont/geosparql#",
+            "unit": "http://codes.wmo.int/common/unit/",
+            "@vocab": "https://api.weather.gov/ontology#",
+            "geometry": {
+                "@id": "s:GeoCoordinates",
+                "@type": "geo:wktLiteral"
+            },
+            "city": "s:addressLocality",
+            "state": "s:addressRegion",
+            "distance": {
+                "@id": "s:Distance",
+                "@type": "s:QuantitativeValue"
+            },
+            "bearing": {
+                "@type": "s:QuantitativeValue"
+            },
+            "value": {
+                "@id": "s:value"
+            },
+            "unitCode": {
+                "@id": "s:unitCode",
+                "@type": "@id"
+            },
+            "forecastOffice": {
+                "@type": "@id"
+            },
+            "forecastGridData": {
+                "@type": "@id"
+            },
+            "publicZone": {
+                "@type": "@id"
+            },
+            "county": {
+                "@type": "@id"
+            },
+            "observationStations": {
+                "@container": "@list",
+                "@type": "@id"
+            }
+        }
+    ],
+    "type": "FeatureCollection",
+    "features": [
+        {
+            "id": "https://api.weather.gov/stations/KBOS",
+            "type": "Feature",
+            "geometry": {
+                "type": "Point",
+                "coordinates": [
+                    -71.01056,
+                    42.36056
+                ]
+            },
+            "properties": {
+                "@id": "https://api.weather.gov/stations/KBOS",
+                "@type": "wx:ObservationStation",
+                "elevation": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 6.096
+                },
+                "stationIdentifier": "KBOS",
+                "name": "Boston, Logan International Airport",
+                "timeZone": "America/New_York",
+                "provider": "ASOS-HFM",
+                "subProvider": "",
+                "distance": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 4923.2756486447
+                },
+                "bearing": {
+                    "unitCode": "wmoUnit:degree_(angle)",
+                    "value": 91
+                },
+                "forecast": "https://api.weather.gov/zones/forecast/MAZ015",
+                "county": "https://api.weather.gov/zones/county/MAC025",
+                "fireWeatherZone": "https://api.weather.gov/zones/fire/MAZ015"
+            }
+        },
+        {
+            "id": "https://api.weather.gov/stations/KOWD",
+            "type": "Feature",
+            "geometry": {
+                "type": "Point",
+                "coordinates": [
+                    -71.17389,
+                    42.19083
+                ]
+            },
+            "properties": {
+                "@id": "https://api.weather.gov/stations/KOWD",
+                "@type": "wx:ObservationStation",
+                "elevation": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 14.9352
+                },
+                "stationIdentifier": "KOWD",
+                "name": "Norwood, Norwood Memorial Airport",
+                "timeZone": "America/New_York",
+                "provider": "ASOS-HFM",
+                "subProvider": "",
+                "distance": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 20847.29638569
+                },
+                "bearing": {
+                    "unitCode": "wmoUnit:degree_(angle)",
+                    "value": 204
+                },
+                "forecast": "https://api.weather.gov/zones/forecast/MAZ013",
+                "county": "https://api.weather.gov/zones/county/MAC021",
+                "fireWeatherZone": "https://api.weather.gov/zones/fire/MAZ013"
+            }
+        },
+        {
+            "id": "https://api.weather.gov/stations/KBED",
+            "type": "Feature",
+            "geometry": {
+                "type": "Point",
+                "coordinates": [
+                    -71.29463,
+                    42.46811
+                ]
+            },
+            "properties": {
+                "@id": "https://api.weather.gov/stations/KBED",
+                "@type": "wx:ObservationStation",
+                "elevation": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 40.2336
+                },
+                "stationIdentifier": "KBED",
+                "name": "Laurence G Hanscom Field Airport",
+                "timeZone": "America/New_York",
+                "provider": "ASOS-HFM",
+                "subProvider": "",
+                "distance": {
+                    "unitCode": "wmoUnit:m",
+                    "value": 21862.247736518
+                },
+                "bearing": {
+                    "unitCode": "wmoUnit:degree_(angle)",
+                    "value": 302
+                },
+                "forecast": "https://api.weather.gov/zones/forecast/MAZ005",
+                "county": "https://api.weather.gov/zones/county/MAC017",
+                "fireWeatherZone": "https://api.weather.gov/zones/fire/MAZ005"
+            }
+        }
+    ],
+    "observationStations": [
+        "https://api.weather.gov/stations/KBOS",
+        "https://api.weather.gov/stations/KOWD",
+        "https://api.weather.gov/stations/KBED"
+    ],
+    "pagination": {
+        "next": "https://api.weather.gov/stations?id%5B0%5D=K1P1&id%5B1%5D=KACK&id%5B2%5D=KAFN&id%5B3%5D=KAQW&id%5B4%5D=KASH&id%5B5%5D=KBAF&id%5B6%5D=KBDL&id%5B7%5D=KBDR&id%5B8%5D=KBED&id%5B9%5D=KBID&id%5B10%5D=KBOS&id%5B11%5D=KBVY&id%5B12%5D=KCEF&id%5B13%5D=KCON&id%5B14%5D=KCQX&id%5B15%5D=KDAW&id%5B16%5D=KDDH&id%5B17%5D=KEEN&id%5B18%5D=KEWB&id%5B19%5D=KFIT&id%5B20%5D=KFMH&id%5B21%5D=KFOK&id%5B22%5D=KGON&id%5B23%5D=KHFD&id%5B24%5D=KHTO&id%5B25%5D=KHVN&id%5B26%5D=KHYA&id%5B27%5D=KIJD&id%5B28%5D=KLWM&id%5B29%5D=KMHT&id%5B30%5D=KMMK&id%5B31%5D=KMTP&id%5B32%5D=KMVY&id%5B33%5D=KOQU&id%5B34%5D=KORE&id%5B35%5D=KORH&id%5B36%5D=KOWD&id%5B37%5D=KOXC&id%5B38%5D=KPSF&id%5B39%5D=KPSM&id%5B40%5D=KPVC&id%5B41%5D=KPVD&id%5B42%5D=KPYM&id%5B43%5D=KRUT&id%5B44%5D=KSFM&id%5B45%5D=KSFZ&id%5B46%5D=KTAN&id%5B47%5D=KVSF&id%5B48%5D=KWST&cursor=eyJzIjo1MDB9"
+    }
+}

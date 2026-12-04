@@ -37,20 +37,43 @@ that fires later can't check the weather.
 
 ## On the ground
 
-- **Now:** conditions, temperature and feels-like, humidity, cloud and wind
-  with gusts.
-- **The next 24 hours**, hour by hour: temperature, chance and amount of rain
-  or snow, and wind.
-- **The days ahead**, up to 16: high and low, precipitation and its chance,
-  snow, the strongest wind, UV, sunrise and sunset.
+- **The official forecast** in the US and Canada: the National Weather
+  Service's or Environment Canada's own forecast for the place, period by
+  period ("Tonight", "Saturday"). Forecasters write these and know the local
+  effects a model misses, such as lake-effect snow, sea breezes and valley
+  fog, so the bot leans on them for the outlook.
+- **Measured conditions now:** the nearest NWS or Environment Canada
+  station; elsewhere, the nearest airport's weather report (METAR) within
+  about 50 km. Readings more than 3 hours old are left out.
+- **Model detail:** conditions now, the next 24 hours hour by hour
+  (temperature, chance and amount of rain or snow, wind) and up to 16 days
+  ahead (high and low, precipitation and its chance, snow, the strongest
+  wind, UV, sunrise and sunset).
 - **Alerts:** active watches, warnings and statements from the US National
   Weather Service or Environment Canada. Elsewhere the bot says it did not
   check for alerts.
 
-The forecast comes from [Open-Meteo](https://open-meteo.com/), which uses the
-best national weather model for the place. Times are local to the place.
-The bot answers in °C and km/h unless you ask for °F and mph, or it knows you
-prefer them.
+The model detail comes from [Open-Meteo](https://open-meteo.com/), asking
+first for the country's own weather service model:
+
+| Where | Model |
+| --- | --- |
+| United States | NOAA HRRR and GFS |
+| Canada | Environment Canada HRDPS, RDPS and GDPS |
+| United Kingdom | Met Office UKV |
+| France | Météo-France AROME and ARPEGE |
+| Germany, Austria | DWD ICON-D2 and ICON-EU |
+| Netherlands | KNMI HARMONIE |
+| Denmark | DMI HARMONIE |
+| Norway, Sweden, Finland | MET Norway Nordic |
+| Switzerland | MeteoSwiss ICON-CH |
+| Japan | JMA MSM and GSM |
+
+Anything that model lacks, and every other country, comes from Open-Meteo's
+best match, which blends global models with any regional one that covers the
+place. Model times are local to the place. The bot answers in °C and km/h
+unless you ask for °F and mph, or it knows you prefer them; Environment
+Canada writes its forecasts in metric only.
 
 ## For pilots
 
@@ -63,7 +86,8 @@ airport. For a route, list the airports in the order you fly them.
 - **Freezing level** every 3 hours for the next 12, and every height where
   the temperature crosses 0 °C. More than one height means a warm layer
   above cold air, the freezing-rain setup.
-- **Winds and temperatures aloft** from 925 to 300 hPa (roughly 2,500 to
+- **Winds and temperatures aloft** from the country's own model where it
+  has one (the table above) from 925 to 300 hPa (roughly 2,500 to
   30,000 ft), with relative humidity, at the airports and at points about
   75 NM apart along the route. Ask about a later departure and the bot reads
   them for that hour, up to 48 hours out.
@@ -72,10 +96,15 @@ airport. For a route, list the airports in the order you fly them.
   obscuration, low-level wind shear), AIRMETs, SIGMETs and Center Weather
   Advisories.
 - **PIREPs** from the last two hours within 40 NM of the route.
+- **The forecasters' aviation discussion** for US airports: the aviation
+  section of the local NWS office's Area Forecast Discussion, which explains
+  why the TAFs say what they say (timing of ceilings, wind shear, confidence).
+  The bot reads it for the first and last airport.
 
 METARs, TAFs, advisories and PIREPs come from
 [aviationweather.gov](https://aviationweather.gov/). G-AIRMETs, AIRMETs and
-CWAs cover the US only; SIGMETs cover the world, Canada included.
+CWAs cover the US only; SIGMETs cover the world, Canada included. The
+forecast discussion comes from the [NWS](https://www.weather.gov/).
 
 !!! warning "Not a briefing"
     The freezing level and winds aloft are model forecasts, not observed
@@ -84,5 +113,6 @@ CWAs cover the US only; SIGMETs cover the world, Canada included.
 
 When a source can't be reached, the bot leaves that part out and says so.
 Answers can lag a little: the bot reuses METARs and alerts for 5 minutes,
-advisories, PIREPs and forecasts for 10 to 15, TAFs for 15 and the aloft data
-for 30.
+measured conditions, advisories, PIREPs and model forecasts for 10 to 15, TAFs
+for 15, and official forecasts, forecast discussions and the aloft data for
+30.
