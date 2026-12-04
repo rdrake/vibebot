@@ -8607,12 +8607,16 @@ class LLM(callbacks.Plugin):
             if not isinstance(place, str) or not place.strip():
                 return ToolResult(content=json.dumps({"error": "Give a place name."}))
             units = arguments.get("units")
-            payload = self._weather.ground(
-                place,
-                days=_int(arguments.get("days"), 7),
-                units=units if isinstance(units, str) else "metric",
-                now=datetime.now(UTC),
-            )
+            try:
+                payload = self._weather.ground(
+                    place,
+                    days=_int(arguments.get("days"), 7),
+                    units=units if isinstance(units, str) else "metric",
+                    now=datetime.now(UTC),
+                )
+            except Exception as exc:
+                self.log.exception("weather failed for %r", place)
+                payload = {"error": f"weather lookup failed: {type(exc).__name__}"}
             return ToolResult(content=json.dumps(payload, ensure_ascii=False))
 
         def aviation_handler(arguments: dict[str, Any]) -> ToolResult:
@@ -8623,12 +8627,16 @@ class LLM(callbacks.Plugin):
                 return ToolResult(
                     content=json.dumps({"error": "Give one or more ICAO airport ids."})
                 )
-            payload = self._weather.aviation(
-                stations,
-                route=arguments.get("route") is True,
-                hours_ahead=_int(arguments.get("hours_ahead"), 0),
-                now=datetime.now(UTC),
-            )
+            try:
+                payload = self._weather.aviation(
+                    stations,
+                    route=arguments.get("route") is True,
+                    hours_ahead=_int(arguments.get("hours_ahead"), 0),
+                    now=datetime.now(UTC),
+                )
+            except Exception as exc:
+                self.log.exception("aviation_weather failed for %r", stations)
+                payload = {"error": f"aviation lookup failed: {type(exc).__name__}"}
             return ToolResult(content=json.dumps(payload, ensure_ascii=False))
 
         return [weather_schema, aviation_schema], {

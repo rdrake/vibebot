@@ -1082,6 +1082,23 @@ def nearby_pireps(data: Any, *, check: Sequence[tuple[float, float]], now: datet
 # --- Service -------------------------------------------------------------------
 
 
+def _by_icao(rows: Any) -> dict[str, dict]:
+    """aviationweather.gov rows keyed by upper-case ICAO id; junk skipped."""
+    if not isinstance(rows, list):
+        return {}
+    return {
+        r["icaoId"].upper(): r
+        for r in rows
+        if isinstance(r, dict) and isinstance(r.get("icaoId"), str)
+    }
+
+
+def _elev_ft(row: dict | None) -> int | None:
+    """Station elevation (the feeds give metres) in feet."""
+    m = _num(row.get("elev")) if row else None
+    return None if m is None else round(m * M_TO_FT)
+
+
 class Weather:
     """Builds both payloads with per-feed caching. Thread-safe."""
 
@@ -1210,22 +1227,39 @@ class Weather:
         if not ids:
             return {"error": "give one or more ICAO airport identifiers, e.g. KBOS or CYYZ"}
         hours_ahead = max(0, min(self.MAX_HOURS_AHEAD, int(hours_ahead)))
-        try:
-            info = self._stations(ids)
-        except FetchError as exc:
-            self._warn("aviation: station lookup failed: %s", exc)
-            return {"error": "airport lookup is unavailable right now"}
+
+        def awc(name: str, path: str, ttl: float) -> Callable[[], Any]:
+            return lambda: self._cache.get(
+                f"{name}:{path}", ttl, lambda: self._fetch(f"{AWC}/{path}")
+            )
+
+        # The station list, METARs and TAFs come together; each carries the
+        # airport's position, so losing the station list costs nothing.
+        asked = ",".join(ids)
+        first, unavailable = self._run(
+            {
+                "stationinfo": lambda: self._stations(ids),
+                "metar": awc("metar", f"metar?ids={asked}&format=json", self.METAR_TTL),
+                "taf": awc("taf", f"taf?ids={asked}&format=json", self.TAF_TTL),
+            },
+            "aviation",
+        )
+        info: dict[str, dict] = first.get("stationinfo") or {}
+        metars = _by_icao(first.get("metar"))
+        tafs = _by_icao(first.get("taf"))
 
         found: list[Point] = []
         for sid in ids:
-            s = info.get(sid)
-            lat, lon = (_num(s.get("lat")), _num(s.get("lon"))) if s else (None, None)
-            if lat is not None and lon is not None:
-                found.append(Point(sid, lat, lon))
+            for src in (info.get(sid), metars.get(sid), tafs.get(sid)):
+                lat, lon = (_num(src.get("lat")), _num(src.get("lon"))) if src else (None, None)
+                if lat is not None and lon is not None:
+                    found.append(Point(sid, lat, lon))
+                    break
         missing = [sid for sid in ids if sid not in {p.name for p in found}]
         if not found:
+            if len(unavailable) == 3:
+                return {"error": "aviationweather.gov is not answering right now"}
             return {"error": f"no weather station found for {', '.join(ids)}"}
-        joined = ",".join(p.name for p in found)
 
         stops = [(p.lat, p.lon) for p in found]
         use_route = route and len(found) >= 2
@@ -1239,14 +1273,7 @@ class Weather:
         lons = [c[1] for c in check]
         bbox = f"{min(lats) - pad:.2f},{min(lons) - pad:.2f},{max(lats) + pad:.2f},{max(lons) + pad:.2f}"
 
-        def awc(name: str, path: str, ttl: float) -> Callable[[], Any]:
-            return lambda: self._cache.get(
-                f"{name}:{path}", ttl, lambda: self._fetch(f"{AWC}/{path}")
-            )
-
         feeds: dict[str, Callable[[], Any]] = {
-            "metar": awc("metar", f"metar?ids={joined}&format=json", self.METAR_TTL),
-            "taf": awc("taf", f"taf?ids={joined}&format=json", self.TAF_TTL),
             "aloft": lambda: self._cache.get(
                 "aloft:" + ";".join(f"{p.lat:.2f},{p.lon:.2f}" for p in aloft_points) + f":{hours}",
                 self.ALOFT_TTL,
@@ -1258,25 +1285,18 @@ class Weather:
             "cwa": awc("cwa", "cwa?format=json", self.HAZARD_TTL),
             "pireps": awc("pirep", f"pirep?bbox={bbox}&age=2&format=json", self.PIREP_TTL),
         }
-        results, unavailable = self._run(feeds, "aviation")
+        results, more = self._run(feeds, "aviation")
+        unavailable += more
+        results |= {k: v for k, v in first.items() if k in ("metar", "taf")}
 
         out: dict[str, Any] = {"units": "ft, kt, SM, °C; times UTC (Z)"}
-        metars = {
-            str(m.get("icaoId", "")).upper(): m
-            for m in results.get("metar") or []
-            if isinstance(m, dict)
-        }
-        tafs = {
-            str(t.get("icaoId", "")).upper(): t
-            for t in results.get("taf") or []
-            if isinstance(t, dict)
-        }
         out["stations"] = [
             _drop_none(
                 {
                     "id": p.name,
-                    "name": info[p.name].get("site"),
-                    "elevation_ft": _round((_num(info[p.name].get("elev")) or 0) * M_TO_FT),
+                    "name": (info.get(p.name) or metars.get(p.name) or {}).get("site")
+                    or (metars.get(p.name) or tafs.get(p.name) or {}).get("name"),
+                    "elevation_ft": _elev_ft(info.get(p.name) or metars.get(p.name)),
                     "metar": shape_metar(metars[p.name], now=now) if p.name in metars else None,
                     "taf": shape_taf(tafs[p.name], now=now) if p.name in tafs else None,
                     "no_taf": True if "taf" in results and p.name not in tafs else None,

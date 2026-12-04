@@ -692,3 +692,32 @@ def test_weather_tools_are_advertised_on_ask(plugin_env) -> None:
     names = [t["function"]["name"] for t in kwargs["extra_tools"]]
     assert "weather" in names and "aviation_weather" in names
     assert {"weather", "aviation_weather"} <= set(kwargs["extra_handlers"])
+
+
+def test_aviation_without_the_station_list_places_airports_from_their_metars() -> None:
+    r = _aviation_router(stationinfo=FetchError("down"))
+    out = wx.Weather(r).aviation(["KBOS", "KJFK"], route=True, now=NOW)
+
+    assert [s["id"] for s in out["stations"]] == ["KBOS", "KJFK"]
+    assert out["stations"][0]["elevation_ft"] == 13  # METAR elev 4 m
+    assert out["unavailable"] == ["stationinfo"]
+    assert len(out["aloft"]) == 4
+
+
+def test_aviation_with_aviationweather_down_says_so() -> None:
+    down = FetchError("down")
+    r = _aviation_router(stationinfo=down, metar=down, taf=down)
+    out = wx.Weather(r).aviation(["KBOS"], now=NOW)
+    assert out == {"error": "aviationweather.gov is not answering right now"}
+
+
+def test_a_handler_that_blows_up_returns_a_named_tool_error(plugin_env, mocker) -> None:
+    plugin, _irc, _msg = plugin_env
+    mocker.patch.object(plugin._weather, "aviation", side_effect=ZeroDivisionError("x"))
+    mocker.patch.object(plugin._weather, "ground", side_effect=RuntimeError("x"))
+    _schemas, handlers = plugin._build_weather_tools()
+
+    out = json.loads(handlers["aviation_weather"]({"stations": ["KBOS"]}).content)
+    assert out == {"error": "aviation lookup failed: ZeroDivisionError"}
+    out = json.loads(handlers["weather"]({"place": "Boston"}).content)
+    assert out == {"error": "weather lookup failed: RuntimeError"}
