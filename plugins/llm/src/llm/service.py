@@ -146,6 +146,14 @@ EXPLICIT_SEARCH_RE = re.compile(
     r"\b(search|find|look\s+up|latest|news|recent|current)\b",
     re.IGNORECASE,
 )
+# A weather question has its own tools (weather, aviation_weather), which read
+# live model data; forcing search_web first on "current weather in X" would
+# answer it from whatever page the search found instead.
+WEATHER_QUESTION_RE = re.compile(
+    r"\b(weather|forecasts?|metars?|tafs?|freezing\s+level|winds?\s+aloft|icing|"
+    r"wind\s*chill)\b",
+    re.IGNORECASE,
+)
 
 # Explicit "I want pictures" cues. grok is flaky about calling verse_storybook
 # from prompt guidance alone, and every inline-narrated story already in the
@@ -545,6 +553,8 @@ _READ_ONLY_TOOLS = frozenset(
         "check_service_status",
         "irc_lookup",
         "aurora",
+        "weather",
+        "aviation_weather",
         "search_bridge_commands",
         "verse_look",
         "verse_recall",
@@ -5229,6 +5239,10 @@ Examples (echo → action_prompt: ""):
                 and search_fn is not None
                 and _has_tool(profile_tools, "search_web")
                 and EXPLICIT_SEARCH_RE.search(prompt) is not None
+                and not (
+                    _has_tool(profile_tools, "weather")
+                    and WEATHER_QUESTION_RE.search(prompt) is not None
+                )
             )
             # verse_storybook only appears in profile_tools on a verse route
             # with the channel flag on, so tool presence IS the gate.

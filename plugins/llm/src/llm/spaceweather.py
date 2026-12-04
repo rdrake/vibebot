@@ -508,15 +508,19 @@ def fetch_json(
     timeout: float = 10.0,
     max_bytes: int,
     opener: Any = None,
+    allowed_hosts: frozenset[str] = ALLOWED_HOSTS,
+    user_agent: str = USER_AGENT,
+    allow_empty: bool = False,
 ) -> Any:
-    """GET ``url`` and decode JSON; only the three allowed hosts, no redirects.
+    """GET ``url`` and decode JSON; only ``allowed_hosts``, no redirects.
 
-    Asks for gzip. A gzip body may be at most ``max_bytes`` on the wire and
+    ``allow_empty`` returns ``None`` for an empty body (a 204 "no data"
+    answer) instead of failing it as bad JSON. Asks for gzip. A gzip body may be at most ``max_bytes`` on the wire and
     ``MAX_DECOMPRESSED`` once inflated; an identity body is held to
     ``MAX_DECOMPRESSED`` directly.
     """
     parts = urllib.parse.urlsplit(url)
-    if parts.scheme != "https" or parts.hostname not in ALLOWED_HOSTS:
+    if parts.scheme != "https" or parts.hostname not in allowed_hosts:
         raise FetchError(f"host not allowed: {parts.hostname}")
     if opener is None:
         opener = _no_redirect_opener()
@@ -525,7 +529,7 @@ def fetch_json(
         headers={
             "Accept": "application/json",
             "Accept-Encoding": "gzip",
-            "User-Agent": USER_AGENT,
+            "User-Agent": user_agent,
         },
     )
     limit = MAX_DECOMPRESSED
@@ -538,8 +542,12 @@ def fetch_json(
             body = resp.read(cap + 1)
         if len(body) > cap:
             raise FetchError(f"response exceeds {cap} bytes")
+        if allow_empty and not body:
+            return None
         if encoding == "gzip":
             body = _gunzip(body, limit)
+        if allow_empty and not body.strip():
+            return None
         return json.loads(body)
     except (OSError, http.client.HTTPException, json.JSONDecodeError, UnicodeDecodeError) as exc:
         # OSError covers URLError/HTTPError/TimeoutError/ConnectionResetError.
