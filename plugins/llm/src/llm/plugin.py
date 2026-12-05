@@ -679,6 +679,20 @@ COMMAND_REGISTRY: tuple[CommandInfo, ...] = (
         category="utility",
     ),
     CommandInfo(
+        name="botavatar",
+        args="[<https url> | clear]",
+        description=(
+            "Show, set or clear the bot's own profile picture (the IRCv3 metadata "
+            "avatar key). Owner only."
+        ),
+        examples=(
+            "@botavatar",
+            "@botavatar https://example.net/vibebot.png",
+            "@botavatar clear",
+        ),
+        category="utility",
+    ),
+    CommandInfo(
         name="model",
         args="[<channel>]",
         description=(
@@ -853,13 +867,38 @@ def _patch_irc_docapnew() -> None:
     irclib.Irc.doCapNew = doCapNew
 
 
-# Draft caps irc_lookup kind=history, delete_last_reply and file host uploads
-# need. Limnoria's list has none of them, and AfterNET (Nefarious) gates
+# Draft caps irc_lookup kind=history, delete_last_reply, file host uploads and
+# the bot's own avatar (set_bot_avatar, @botavatar) need. Limnoria's list has none of them, and AfterNET (Nefarious) gates
 # CHATHISTORY and REDACT on theirs. Requested like draft/multiline: only with
 # experimentalExtensions.
 _EXTRA_EXPERIMENTAL_CAPS = frozenset(
-    {"draft/authtoken", "draft/chathistory", "draft/message-redaction"}
+    {"draft/authtoken", "draft/chathistory", "draft/message-redaction", "draft/metadata-2"}
 )
+
+
+# The draft/metadata-2 key Seance (and other clients) read as a user's
+# profile picture URL.
+_BOT_AVATAR_KEY = "avatar"
+# Room for the URL in "METADATA * SET avatar :<url>" under the 512-byte line,
+# with margin for the prefix the server adds when it relays the key.
+_BOT_AVATAR_URL_MAX = 400
+
+
+def _bot_avatar_url_problem(url: str) -> str | None:
+    """Why ``url`` cannot be the bot's avatar, or None when it can.
+
+    Clients load the avatar as an image for everyone who sees the bot, so
+    only an https URL with a host qualifies: http would be mixed content in a
+    web client, and data:/javascript:/file: are never images to fetch.
+    """
+    if len(url) > _BOT_AVATAR_URL_MAX:
+        return f"the url is longer than {_BOT_AVATAR_URL_MAX} characters"
+    if any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in url):
+        return "the url has spaces or control characters in it"
+    parsed = urlparse(url)
+    if parsed.scheme.lower() != "https" or not parsed.hostname:
+        return "the avatar must be an https:// url"
+    return None
 
 
 def _patch_request_caps() -> None:
@@ -1034,6 +1073,7 @@ class LLM(callbacks.Plugin):
         # One TOKEN GENERATE in flight: replies carry no id, and ircquery would
         # hand one single-use token to every caller waiting on the same key.
         self._filehost_token_lock = threading.Lock()
+        self._bot_avatar_lock = threading.Lock()
 
         # Recency-attributed verse reaction signal (see verse/reactions.py).
         # Last verse line the bot said per (network, channel); read by doTagmsg.
@@ -3005,14 +3045,23 @@ class LLM(callbacks.Plugin):
             self._irc_queries.close("filehost_token", network, "FILEHOST")
 
     def doFail(self, irc: callbacks.Irc, msg: IrcMsg) -> None:  # noqa: N802
-        """``FAIL TOKEN <code> [context] :<description>`` ends the wait for a token."""
-        if len(msg.args) > 2 and msg.args[0] == "TOKEN":
+        """``FAIL <command> <code> [context] :<description>`` ends a wait on it.
+
+        ``FAIL TOKEN`` ends the wait for a file host token, ``FAIL METADATA``
+        the wait for the bot's avatar. Nefarious names the key in the context
+        for some METADATA codes and not others (VALUE_INVALID, RATE_LIMITED),
+        and only the avatar key is ever asked for, so any METADATA failure
+        answers it.
+        """
+        if len(msg.args) <= 2:
+            return
+        error = f"{msg.args[1]}: {msg.args[-1]}"
+        if msg.args[0] == "TOKEN":
             self._irc_queries.close(
-                "filehost_token",
-                self._network_of(irc),
-                "FILEHOST",
-                error=f"{msg.args[1]}: {msg.args[-1]}",
+                "filehost_token", self._network_of(irc), "FILEHOST", error=error
             )
+        elif msg.args[0] == "METADATA":
+            self._irc_queries.close("metadata", self._network_of(irc), _BOT_AVATAR_KEY, error=error)
 
     def do322(self, irc: callbacks.Irc, msg: IrcMsg) -> None:  # noqa: N802
         """RPL_LIST: ``<me> <channel> <count> :<topic>``."""
@@ -5020,6 +5069,135 @@ class LLM(callbacks.Plugin):
             )
 
         return [schema], {"notify_when_online": handler}
+
+    # -- The bot's own avatar (IRCv3 draft/metadata-2) ------------------------
+
+    def _bot_avatar_request(self, irc: callbacks.Irc, *args: str) -> tuple[bool, str | None]:
+        """Send ``METADATA * <args>`` for the avatar key and wait for the answer.
+
+        Returns ``(True, value)`` on RPL_KEYVALUE (761), ``(True, None)`` on
+        RPL_KEYNOTSET (766), and ``(False, reason)`` on a FAIL, a missing cap
+        or silence. One request at a time: 761/766 carry no request id, so a
+        GET and a SET in flight together could not tell their answers apart.
+        """
+        if "draft/metadata-2" not in getattr(irc.state, "capabilities_ack", set()):
+            return False, "the server has not granted draft/metadata-2"
+        with self._bot_avatar_lock:
+            got = self._query_collect(
+                irc,
+                "metadata",
+                _BOT_AVATAR_KEY,
+                ircmsgs.IrcMsg(command="METADATA", args=("*", *args)),
+            )
+        if got is None:
+            return False, "the server did not answer"
+        rows, error = got
+        if error:
+            return False, error
+        if not rows:
+            return False, "the server did not answer"
+        return True, rows[-1]
+
+    def _set_bot_avatar(self, irc: callbacks.Irc, url: str | None) -> tuple[bool, str]:
+        """Set the bot's ``avatar`` metadata to ``url``, or clear it with None.
+
+        Returns ``(ok, message)``; the message is safe to show anyone.
+        """
+        if url is not None:
+            reason = _bot_avatar_url_problem(url)
+            if reason:
+                return False, reason
+            ok, value = self._bot_avatar_request(irc, "SET", _BOT_AVATAR_KEY, url)
+        else:
+            ok, value = self._bot_avatar_request(irc, "SET", _BOT_AVATAR_KEY)
+        self.log.info(
+            "bot avatar: %s network=%s ok=%s",
+            "set" if url is not None else "clear",
+            self._network_of(irc),
+            ok,
+        )
+        if not ok:
+            return False, f"the avatar was not changed: {value}"
+        if url is None:
+            if value is None:
+                return True, "avatar cleared"
+            return False, "the server still reports an avatar"
+        if value != url:
+            return False, "the server did not store the avatar"
+        return True, f"avatar set to {url}"
+
+    def _build_bot_avatar_tool(self, irc: callbacks.Irc, msg: IrcMsg):
+        """Build the per-request ``set_bot_avatar`` tool (METADATA SET avatar).
+
+        Advertised to every speaker like the other live-``irc`` tools, so the
+        channel's cacheable prompt prefix stays byte-stable; only a bot owner
+        can use it, and everyone else gets a refusal from the handler.
+        Returns ``([schema], {"set_bot_avatar": fn})``.
+        """
+        from .assistant import ToolResult
+
+        schema = {
+            "type": "function",
+            "function": {
+                "name": "set_bot_avatar",
+                "description": (
+                    "Change your own IRC profile picture (the image clients show "
+                    "next to your nick; not a verse character). Bot owners only: "
+                    "anyone else is refused. action='set' with an https image "
+                    "url, or action='clear' to remove it."
+                ),
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": {"type": "string", "enum": ["set", "clear"]},
+                        "url": {
+                            "type": "string",
+                            "description": "https URL of the image, for action='set'.",
+                        },
+                    },
+                    "required": ["action"],
+                },
+            },
+        }
+
+        def handler(arguments: dict[str, Any]) -> ToolResult:
+            def result(payload: dict[str, Any]) -> ToolResult:
+                return ToolResult(content=json.dumps(payload))
+
+            if not ircdb.checkCapability(msg.prefix, "owner"):
+                self.log.info("set_bot_avatar: refused for %s", msg.nick)
+                return result({"error": "only a bot owner can change my avatar"})
+            action = str(arguments.get("action", "") or "").strip().lower()
+            url = str(arguments.get("url", "") or "").strip()
+            if action == "set":
+                if not url:
+                    return result({"error": "action='set' needs a url"})
+                ok, message = self._set_bot_avatar(irc, url)
+            elif action == "clear":
+                ok, message = self._set_bot_avatar(irc, None)
+            else:
+                return result({"error": "action must be set or clear"})
+            return result({"status": "ok", "message": message} if ok else {"error": message})
+
+        return [schema], {"set_bot_avatar": handler}
+
+    def _bot_avatar_reply(self, irc: callbacks.Irc, msg: IrcMsg) -> None:
+        """761 RPL_KEYVALUE / 766 RPL_KEYNOTSET: ``<me> <target> <key> ...``.
+
+        Only a reply about the bot itself answers the avatar wait; WHOIS uses
+        760, and nothing else here asks for metadata.
+        """
+        args = msg.args
+        if len(args) < 3 or not ircutils.strEqual(args[1], irc.nick):
+            return
+        key = args[2]
+        net = self._network_of(irc)
+        value = args[4] if msg.command == "761" and len(args) > 4 else None
+        if self._irc_queries.feed("metadata", net, key, value):
+            self._irc_queries.close("metadata", net, key)
+
+    do761 = _bot_avatar_reply
+    do766 = _bot_avatar_reply
 
     # -- MONITOR numerics ----------------------------------------------------
 
@@ -7647,7 +7825,7 @@ class LLM(callbacks.Plugin):
                     bridge_schemas and self.registryValue("bridgeDebugInChannel", channel)
                 )
                 # irc_lookup, react, delete_last_reply, notify_when_online,
-                # make_meme, aurora and the weather tools ride with the bridge extras: they need
+                # set_bot_avatar, make_meme, aurora and the weather tools ride with the bridge extras: they need
                 # the live ``irc`` the same way run_limnoria_command does, and
                 # like it they are advertised to every speaker so the
                 # channel's cacheable prompt prefix stays byte-stable.
@@ -7656,6 +7834,7 @@ class LLM(callbacks.Plugin):
                     self._build_react_tool(irc, msg, caller),
                     self._build_redact_tool(irc, msg, caller),
                     self._build_notify_tool(irc, msg, caller),
+                    self._build_bot_avatar_tool(irc, msg),
                     self._build_meme_tool(msg),
                     self._build_aurora_tool(),
                     self._build_weather_tools(),
@@ -8953,6 +9132,40 @@ class LLM(callbacks.Plugin):
         )
 
     model = wrap(model, ["channel"])
+
+    def botavatar(
+        self,
+        irc: callbacks.Irc,
+        msg: IrcMsg,
+        args: list,
+        text: str | None,
+    ) -> None:
+        """[<https url> | clear]
+
+        Shows, sets or clears the bot's own avatar: the IRCv3 metadata
+        ``avatar`` key that clients such as Seance show next to its nick.
+        Owner only.
+        """
+        if self._is_old_message(msg):
+            return
+        text = (text or "").strip()
+        if not text:
+            ok, value = self._bot_avatar_request(irc, "GET", _BOT_AVATAR_KEY)
+            if not ok:
+                self._safe_error(irc, _("Could not read my avatar: %s") % value)
+            elif value is None:
+                self._safe_reply(irc, _("I have no avatar set."))
+            else:
+                self._safe_reply(irc, _("My avatar is %s") % value)
+            return
+        url = None if text.lower() == "clear" else text
+        ok, message = self._set_bot_avatar(irc, url)
+        if ok:
+            self._safe_reply(irc, message[0].upper() + message[1:] + ".")
+        else:
+            self._safe_error(irc, message[0].upper() + message[1:] + ".")
+
+    botavatar = wrap(botavatar, [("checkCapability", "owner"), optional("text")])
 
     def names(
         self,

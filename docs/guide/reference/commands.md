@@ -161,6 +161,27 @@ stock `Network` plugin's `@whois <nick>` does the job once it is loaded;
 in conversation, "who is eck?" reaches the same `WHOIS` through the
 `irc_lookup` tool.
 
+## Bot avatar
+
+| Command | Arguments | Description |
+|---------|-----------|-------------|
+| `@botavatar` | `[<https url> \| clear]` | Show, set or clear the bot's own profile picture: the IRCv3 metadata `avatar` key that clients such as Seance show next to its nick. Owner only. |
+
+```
+@botavatar
+@botavatar https://example.net/vibebot.png
+@botavatar clear
+```
+
+In conversation an owner can ask the same thing ("set your avatar to
+this picture"), which reaches the `set_bot_avatar` tool; anyone else is
+refused. Only an `https://` URL is accepted. Both need
+`supybot.protocols.irc.experimentalExtensions` on and a server that
+grants `draft/metadata-2`. The server keeps the value; with the bot
+logged in to an account it is stored under that account and outlasts a
+reconnect. Not to be confused with
+`@avatar`, which is your verse character.
+
 ## Verse commands (user)
 
 `@verseopt`, `@verse`, `@look` and `@who` must be typed in a
