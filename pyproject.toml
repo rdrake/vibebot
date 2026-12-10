@@ -6,6 +6,7 @@ requires-python = ">=3.14"
 dependencies = [
     "llm",
     "nickinmiddle",
+    "rejoin",
     # Runtime dep for Limnoria's stock RSS plugin (not used by our workspace plugins).
     "feedparser>=6.0",
 ]
@@ -16,11 +17,12 @@ dependencies = [
 exclude-newer = "7 days"
 
 [tool.uv.workspace]
-members = ["plugins/llm", "plugins/nickinmiddle"]
+members = ["plugins/llm", "plugins/nickinmiddle", "plugins/rejoin"]
 
 [tool.uv.sources]
 llm = { workspace = true }
 nickinmiddle = { workspace = true }
+rejoin = { workspace = true }
 
 [tool.ruff]
 target-version = "py314"
@@ -49,7 +51,7 @@ quote-style = "double"
 indent-style = "space"
 
 [tool.pytest.ini_options]
-testpaths = ["plugins/llm/tests", "plugins/nickinmiddle/tests"]
+testpaths = ["plugins/llm/tests", "plugins/nickinmiddle/tests", "plugins/rejoin/tests"]
 python_files = "test_*.py"
 python_classes = "Test*"
 python_functions = "test_*"
@@ -76,7 +78,7 @@ missing-attribute = "ignore"  # Supybot has no type stubs
 missing-union-attribute = "ignore"  # Split out of unresolved-attribute in ty 0.0.100
 
 [tool.coverage.run]
-source = ["plugins/llm/src", "plugins/nickinmiddle/src"]
+source = ["plugins/llm/src", "plugins/nickinmiddle/src", "plugins/rejoin/src"]
 branch = true
 
 [tool.coverage.report]

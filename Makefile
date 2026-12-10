@@ -16,10 +16,10 @@ run:
 	uv run limnoria bot.conf
 
 test:
-	uv run pytest plugins/llm/tests/ plugins/nickinmiddle/tests/ -v -m "not slow" --cov --cov-report=term-missing --cov-fail-under=93
+	uv run pytest plugins/llm/tests/ plugins/nickinmiddle/tests/ plugins/rejoin/tests/ -v -m "not slow" --cov --cov-report=term-missing --cov-fail-under=93
 
 test-all:
-	uv run pytest plugins/llm/tests/ plugins/nickinmiddle/tests/ -v --cov --cov-report=term-missing --cov-fail-under=93
+	uv run pytest plugins/llm/tests/ plugins/nickinmiddle/tests/ plugins/rejoin/tests/ -v --cov --cov-report=term-missing --cov-fail-under=93
 
 lint:
 	uv run ruff check .
@@ -31,7 +31,7 @@ format-check:
 	uv run ruff format --check .
 
 typecheck:
-	uv run ty check plugins/llm/src/ plugins/nickinmiddle/src/
+	uv run ty check plugins/llm/src/ plugins/nickinmiddle/src/ plugins/rejoin/src/
 
 check: lint format-check typecheck test
 

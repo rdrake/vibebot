@@ -1,0 +1,18 @@
+[project]
+name = "rejoin"
+version = "0.1.0"
+description = "Get the bot back into its channels after kicks, bans and forced parts"
+requires-python = ">=3.14"
+dependencies = [
+    "limnoria>=2023.1.20",
+]
+
+[project.entry-points."limnoria.plugins"]
+Rejoin = "rejoin"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/rejoin"]
