@@ -22,6 +22,7 @@ updates:
     ignore:
       - dependency-name: "llm"
       - dependency-name: "nickinmiddle"
+      - dependency-name: "rejoin"
     groups:
       dev-tools:
         patterns:

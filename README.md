@@ -16,6 +16,7 @@ The full guide lives at **[rdrake.github.io/vibebot](https://rdrake.github.io/vi
 - **Verse mode**: an opt-in persistent fiction layer with avatars, a world store, and canon editing
 - **Abuse controls**: capability checks, account gating, tiered rate limits, and bounded LLM concurrency
 - **NickInMiddle**: a companion plugin that recognises the bot's nick mid-sentence, so "can you, vibebot, help?" works like addressed speech
+- **Rejoin**: a companion plugin that gets the bot back into its channels after kicks, bans and forced parts, asking ChanServ to unban or invite it; `@rejoin` joins every channel it is missing
 
 ## Quick start
 
@@ -161,6 +162,7 @@ vibebot/
 │   │   └── verse/           # verse world store, avatars, compaction, tooling
 │   └── tests/               # unit + Hypothesis property tests
 ├── plugins/nickinmiddle/    # Mid-sentence nick addressing (inFilter)
+├── plugins/rejoin/          # Rejoin after kicks, bans and forced parts
 ├── go/                      # v9 Go rewrite (in progress)
 ├── docs/guide/              # MkDocs source for the published guide
 ├── docs/plans/              # Design and implementation plans

@@ -340,12 +340,33 @@ conf.registerGlobalValue(
     LLM,
     "commandPrefixes",
     registry.SpaceSeparatedListOfStrings(
-        [".", "@"],
+        ["@"],
         _("""Command prefixes to sanitize in output. Lines starting with these
         are prefixed with a space to prevent IRC command injection.
-        Default: . @"""),
+        Default: @ (VibeBot's own prefix). Add . to stop the bot from
+        triggering ChanServ's channel commands."""),
     ),
 )
+
+# The default before the bot was allowed to start a line with ".". Limnoria
+# writes every value into bot.conf, defaults included, so an existing install
+# keeps the old default pinned after the default changes.
+_OLD_COMMAND_PREFIXES = frozenset({".", "@"})
+
+
+def migrate_command_prefixes() -> bool:
+    """Move a pinned copy of the old ``. @`` default to the new ``@`` default.
+
+    Returns True when it changed the value. Any other value was chosen on
+    purpose and is left alone.
+    """
+    value = LLM.commandPrefixes
+    current = list(value())
+    if len(current) != len(_OLD_COMMAND_PREFIXES) or set(current) != _OLD_COMMAND_PREFIXES:
+        return False
+    value.setValue(["@"])
+    return True
+
 
 # ============================================================================
 # Rate Limiting (per-command, per-tier)

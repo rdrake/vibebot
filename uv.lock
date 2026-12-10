@@ -1,5 +1,5 @@
 version = 1
-revision = 5
+revision = 3
 requires-python = ">=3.14"
 
 [options]
@@ -10,6 +10,7 @@ exclude-newer-span = "P7D"
 members = [
     "llm",
     "nickinmiddle",
+    "rejoin",
     "vibebot-v8",
 ]
 
@@ -907,6 +908,17 @@ wheels = [
 ]
 
 [[package]]
+name = "rejoin"
+version = "0.1.0"
+source = { editable = "plugins/rejoin" }
+dependencies = [
+    { name = "limnoria" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "limnoria", specifier = ">=2023.1.20" }]
+
+[[package]]
 name = "requests"
 version = "2.34.2"
 source = { registry = "https://pypi.org/simple" }
@@ -1033,6 +1045,7 @@ dependencies = [
     { name = "feedparser" },
     { name = "llm" },
     { name = "nickinmiddle" },
+    { name = "rejoin" },
 ]
 
 [package.dev-dependencies]
@@ -1053,6 +1066,7 @@ requires-dist = [
     { name = "feedparser", specifier = ">=6.0" },
     { name = "llm", editable = "plugins/llm" },
     { name = "nickinmiddle", editable = "plugins/nickinmiddle" },
+    { name = "rejoin", editable = "plugins/rejoin" },
 ]
 
 [package.metadata.requires-dev]

@@ -285,7 +285,7 @@ When an `@ask` or `@draw` call times out, the bot keeps retrying in the backgrou
 
 | Setting | Scope | Default | Description |
 |---------|-------|---------|-------------|
-| `commandPrefixes` | global | `. @` | Space-separated prefixes sanitised in output to prevent IRC command injection. The default covers both the conventional `.` and VibeBot's own `@` |
+| `commandPrefixes` | global | `@` | Space-separated prefixes sanitised in output to prevent IRC command injection. The default covers VibeBot's own `@`; add `.` to keep the bot from triggering ChanServ |
 | `memeAliases` | global | `tyrone=yallgot biggums=yallgot chappelle=yallgot` | Extra `@meme` template names, `name=id` or `name=https://image`. An id target adds the name as a keyword on that template; a URL target adds a two-caption template drawn on that image. Hyphens for spaces in the name. The models behind `@meme` are under [Model selection](#model-selection) |
 
 Fixed limits: an image prompt is at most 10,000 characters (chat text is not measured), an assistant turn makes at most 12 tool-call round trips, and at most 16 outbound LLM calls run at once across all surfaces. The SQLite database is `data/LLM.db` in Limnoria's data directory, and the plugin logs at `WARNING`. Limnoria's automatic `WHO` on join is skipped when the `account-tag` and `extended-join` capabilities are active.
