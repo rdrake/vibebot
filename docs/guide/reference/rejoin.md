@@ -50,6 +50,10 @@ if that join is refused.
 
 ## Loading and configuration
 
+The LLM plugin loads Rejoin itself when the bot connects, unless it is
+already loaded or `bot.conf` switches it off (`@unload Rejoin` does that).
+To load it by hand:
+
 ```
 @load Rejoin
 ```

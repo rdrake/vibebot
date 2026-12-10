@@ -255,3 +255,31 @@ class TestEveryRegistryValueLiteralIsRegistered:
             "raises NonExistentRegistryEntry in production, not in this "
             "test suite:\n" + "\n".join(offenders)
         )
+
+
+class TestCommandPrefixesMigration:
+    """A bot.conf that pinned the old ". @" default drops the "." on load."""
+
+    @pytest.fixture
+    def prefixes(self):
+        import llm.config
+        import supybot.conf as conf
+
+        value = conf.supybot.plugins.LLM.commandPrefixes
+        saved = list(value())
+        yield value, llm.config.migrate_command_prefixes
+        value.setValue(saved)
+
+    @pytest.mark.parametrize("pinned", [[".", "@"], ["@", "."]])
+    def test_the_old_default_pinned_in_bot_conf_becomes_the_new_one(self, prefixes, pinned):
+        value, migrate = prefixes
+        value.setValue(pinned)
+        assert migrate() is True
+        assert list(value()) == ["@"]
+
+    @pytest.mark.parametrize("chosen", [["@"], ["."], [".", "@", "!"], [".", "."], []])
+    def test_any_other_value_is_left_as_the_operator_set_it(self, prefixes, chosen):
+        value, migrate = prefixes
+        value.setValue(chosen)
+        assert migrate() is False
+        assert list(value()) == chosen

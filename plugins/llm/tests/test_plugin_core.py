@@ -2643,3 +2643,78 @@ def test_unattended_assistant_reads_state_under_account_key(mocker: MockerFixtur
     plugin._gather_history.assert_called_once_with(Caller(Identity("alice_away", "alice"), "#test"))
     plugin._get_user_memories.assert_called_once_with("alice")
     plugin.db.get_instruction.assert_called_once_with("alice")
+
+
+class TestRejoinAutoload:
+    """The bot may now trigger ChanServ, so its Rejoin companion must be running.
+
+    On connect the LLM plugin loads Rejoin when bot.conf has never mentioned
+    it, and leaves it alone when it is loaded or was switched off.
+    """
+
+    @pytest.fixture
+    def edges(self, mocker: MockerFixture):
+        import supybot.conf as conf
+        import supybot.registry as registry
+        from llm.plugin import LLM
+
+        mocker.patch.object(LLM, "__init__", lambda self, irc: None)
+        plugin = LLM.__new__(LLM)
+        plugin._pending_channels = set()
+        plugin._startup_notified = False
+        plugin.log = mocker.MagicMock()
+        irc = mocker.MagicMock()
+        irc.getCallback = mocker.MagicMock(return_value=None)
+        load_module = mocker.patch("supybot.plugin.loadPluginModule", return_value="rejoin-module")
+        load_class = mocker.patch("supybot.plugin.loadPluginClass")
+        register = mocker.patch.object(conf, "registerPlugin")
+        mocker.patch.dict(registry._cache, {}, clear=False)
+        registry._cache.pop("supybot.plugins.Rejoin", None)
+        children = conf.supybot.plugins._children
+        saved = children.pop("Rejoin", None)
+        yield plugin, irc, load_module, load_class, register
+        if saved is not None:
+            children["Rejoin"] = saved
+
+    def test_a_bot_conf_without_rejoin_gets_it_loaded_and_recorded(self, edges) -> None:
+        plugin, irc, load_module, load_class, register = edges
+        plugin._ensure_rejoin_loaded(irc)
+        load_module.assert_called_once_with("Rejoin")
+        load_class.assert_called_once_with(irc, "rejoin-module")
+        register.assert_called_once_with("Rejoin", True)
+
+    def test_a_loaded_rejoin_is_not_loaded_again(self, edges) -> None:
+        plugin, irc, load_module, load_class, register = edges
+        irc.getCallback.return_value = object()
+        plugin._ensure_rejoin_loaded(irc)
+        load_class.assert_not_called()
+
+    def test_rejoin_switched_off_in_bot_conf_stays_off(self, edges) -> None:
+        import supybot.registry as registry
+
+        plugin, irc, load_module, load_class, register = edges
+        registry._cache["supybot.plugins.Rejoin"] = "False"
+        plugin._ensure_rejoin_loaded(irc)
+        load_class.assert_not_called()
+
+    def test_rejoin_unloaded_while_running_stays_unloaded(self, edges) -> None:
+        import supybot.conf as conf
+        import supybot.registry as reg
+
+        plugin, irc, load_module, load_class, register = edges
+        conf.supybot.plugins._children["Rejoin"] = reg.Boolean(False, "test")
+        plugin._ensure_rejoin_loaded(irc)
+        load_class.assert_not_called()
+
+    def test_a_failed_load_is_logged_and_not_recorded(self, edges) -> None:
+        plugin, irc, load_module, load_class, register = edges
+        load_class.side_effect = ImportError("boom")
+        plugin._ensure_rejoin_loaded(irc)
+        register.assert_not_called()
+        plugin.log.exception.assert_called_once()
+
+    def test_connecting_runs_the_check(self, edges, mocker) -> None:
+        plugin, irc, load_module, load_class, register = edges
+        mocker.patch("supybot.schedule.addEvent")
+        plugin.do376(irc, mocker.MagicMock())
+        load_class.assert_called_once()

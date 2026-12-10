@@ -29,6 +29,8 @@ import supybot.ircdb as ircdb
 import supybot.ircmsgs as ircmsgs
 import supybot.ircutils as ircutils
 import supybot.log as log
+import supybot.plugin as supybot_plugin
+import supybot.registry as registry
 import supybot.schedule as schedule
 from supybot import world
 from supybot.commands import getopts, optional, wrap
@@ -47,6 +49,7 @@ from . import (
     weather,
 )
 from .assistant import PENDING_TASK_TOOLS
+from .config import migrate_command_prefixes
 from .context import ContextConfig, ConversationContext, Role
 from .executor import LLMExecutor, RecursiveSubmitError
 from .identity import UNAUTHENTICATED_KEY_PREFIX, Caller, Identity
@@ -984,6 +987,12 @@ class LLM(callbacks.Plugin):
 
         self.log.setLevel(_LOG_LEVEL)
         self.llm_service.log.setLevel(_LOG_LEVEL)
+
+        if migrate_command_prefixes():
+            self.log.warning(
+                "commandPrefixes was the old default '. @'; now '@', so the bot "
+                "may start a line with '.'. Set it back to '. @' to undo."
+            )
 
         # Global concurrency cap for all LLM I/O. See
         # docs/plans/2026-05-06-async-llm-concurrency.md
@@ -3513,6 +3522,7 @@ class LLM(callbacks.Plugin):
         self._startup_notified = False
         if hasattr(self, "db"):
             self._resend_monitors(irc)
+        self._ensure_rejoin_loaded(irc)
 
         # If no channels are configured, send notification immediately
         # (we need to check after a short delay to allow channel joins to start)
@@ -3525,6 +3535,32 @@ class LLM(callbacks.Plugin):
         with contextlib.suppress(KeyError):
             schedule.removeEvent("llm_startup_check")
         schedule.addEvent(check_no_channels, time.time() + 2, name="llm_startup_check")
+
+    def _ensure_rejoin_loaded(self, irc: callbacks.Irc) -> None:
+        """Load the companion Rejoin plugin unless it is loaded or switched off.
+
+        The bot may say lines starting with ".", which is ChanServ's trigger,
+        so it can be kicked or banned by ChanServ's games; Rejoin gets it back.
+        A bot.conf that has never heard of Rejoin gets it loaded and recorded
+        as loaded. One that says ``supybot.plugins.Rejoin: False``, which is
+        what ``@unload Rejoin`` writes, is left alone.
+        """
+        if irc.getCallback("Rejoin") is not None:
+            return
+        try:
+            if not conf.supybot.plugins.get("Rejoin")():
+                return
+        except registry.NonExistentRegistryEntry:
+            if str(registry._cache.get("supybot.plugins.Rejoin", "")).strip().lower() == "false":
+                return
+        try:
+            module = supybot_plugin.loadPluginModule("Rejoin")
+            supybot_plugin.loadPluginClass(irc, module)
+        except Exception:
+            self.log.exception("Could not load the Rejoin plugin")
+            return
+        conf.registerPlugin("Rejoin", True)
+        self.log.warning("Loaded the Rejoin plugin, which bot.conf did not load.")
 
     def _send_startup_notification(self, irc: callbacks.Irc) -> None:
         """Send startup notification PM to bot owner.
