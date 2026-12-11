@@ -393,3 +393,13 @@ def test_format_ago(seconds: int, expected: str) -> None:
     from llm.plugin import _format_ago
 
     assert _format_ago(seconds) == expected
+
+
+def test_a_line_the_server_refused_to_a_channel_is_logged(plugin_env) -> None:
+    """ERR_CANNOTSENDTOCHAN means a reply that counted as sent never arrived."""
+    plugin, irc, _msg = plugin_env
+
+    plugin.do404(irc, numeric("404", "#afternet", "Cannot send to channel"))
+
+    warning = plugin.log.warning.call_args
+    assert warning.args[1:] == ("#afternet", "Cannot send to channel")

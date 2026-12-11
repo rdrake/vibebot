@@ -1313,6 +1313,23 @@ class TestHandleLlmErrorMessages:
             "Error: Content violates AI safety policies. Please rephrase your request."
         )
 
+    def test_exhausted_credit_is_not_called_a_bad_key(self, make_service) -> None:  # type: ignore[no-untyped-def]
+        """Prod 2026-12-05: an empty xAI account told users their key was invalid."""
+        service, _plugin = make_service()
+        message = service._handle_llm_error(
+            provider._http_error(
+                403,
+                '{"error":"Your team has either used all available credits or reached '
+                'its monthly spending limit."}',
+                "xai",
+            ),
+            "chat",
+        )
+        assert message == (
+            "Error: The AI provider's credit or spending limit has run out. "
+            "The bot owner needs to top it up."
+        )
+
     def test_unknown_exception(self, make_service) -> None:  # type: ignore[no-untyped-def]
         service, _plugin = make_service()
         message = service._handle_llm_error(ValueError("boom"), "chat")

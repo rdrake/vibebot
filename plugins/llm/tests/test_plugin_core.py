@@ -1369,6 +1369,28 @@ class TestPluginInit:
 
         install_spy.assert_called_once_with()
 
+    def test_init_lets_info_records_through_to_the_handlers(
+        self, mock_irc: MagicMock, mocker: MockerFixture
+    ) -> None:
+        """The plugin logger passes INFO, so recovery paths reach messages.log.
+
+        Production ran the plugin at WARNING: timeout stashes, image rewrites
+        and tool-call lines are all INFO, and 14 days of logs held none of
+        them, so their absence proved nothing.
+        """
+        import logging
+
+        from llm.plugin import LLM
+
+        from .conftest import make_registry_side_effect, plugin_init_patches
+
+        mocker.patch.object(LLM, "registryValue", side_effect=make_registry_side_effect())
+        mocks = plugin_init_patches(mocker)
+        LLM(mock_irc)
+
+        log_mock = mocks["log"].getPluginLogger.return_value
+        assert log_mock.setLevel.call_args_list[-1].args == (logging.INFO,)
+
     def test_init_startup_log_reports_names_not_values(
         self, mock_irc: MagicMock, mocker: MockerFixture
     ) -> None:

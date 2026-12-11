@@ -242,6 +242,12 @@ class AuthenticationError(ProviderError):
     """Missing, invalid or unauthorised key. Terminal."""
 
 
+class QuotaExhaustedError(AuthenticationError):
+    """The account is out of credit or over its spending limit. Terminal
+    until someone tops it up; the key itself is fine, so the user must not
+    be told it is invalid."""
+
+
 class BadRequestError(ProviderError):
     """The provider rejected the request itself (any 4xx not classed
     otherwise). Terminal."""
@@ -264,9 +270,15 @@ class RefusalError(BadRequestError):
 
 # Matched on prose because xAI's permission-denied code is also what a key
 # with no access to a model gets. Only markers seen from our two providers are
-# listed: xAI's image filter, and xAI chat's 403 refusal.
+# listed: xAI's image filter, and xAI chat's 403 refusal in its two observed
+# wordings. The second ("I'm sorry, I can't help with that request.", prod
+# 2026-12-05) has an apostrophe that JSON may escape, so the marker stops
+# short of it.
 _BLOCKED_MARKERS = ("content-moderated", "content moderation")
-_REFUSED_MARKERS = ("violates usage guidelines", "content violates")
+_REFUSED_MARKERS = ("violates usage guidelines", "content violates", "help with that request")
+# xAI answers an exhausted team with a 403 too (prod 2026-12-05: "...has either
+# used all available credits or reached its monthly spending limit").
+_QUOTA_MARKERS = ("used all available credits", "spending limit")
 
 
 def _billed(body: str) -> bool:
@@ -289,6 +301,8 @@ def _http_error(status: int, body: str, provider: str) -> ProviderError:
         cls = RefusalError
     elif 400 <= status < 500 and any(m in lowered for m in _BLOCKED_MARKERS):
         cls = ContentPolicyViolationError
+    elif status in (402, 403) and any(m in lowered for m in _QUOTA_MARKERS):
+        cls = QuotaExhaustedError
     elif status == 429:
         cls = RateLimitError
     elif status in (401, 403):
