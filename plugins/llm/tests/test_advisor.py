@@ -139,6 +139,31 @@ def test_an_advisor_weaker_than_the_executor_is_skipped_with_a_warning(run) -> N
     assert f"advisorModel {SONNET} cannot advise {OPUS}; consulting nobody" in warnings
 
 
+def test_an_advisor_mismatch_is_warned_about_once_per_pair(
+    make_service, mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The mismatch is configuration: one warning, not one per turn."""
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "sk-ant-test-key-0123456789")
+    svc, _plugin = make_service(assistantModel=OPUS, advisorModel=SONNET, timeout=30)
+    svc.log = mocker.MagicMock()
+    mocker.patch(
+        "llm.service.provider.chat", side_effect=lambda **_k: make_completion_response("ok")
+    )
+
+    for _ in range(3):
+        svc.assistant_completion(
+            prompt="plan my week",
+            nick="rdrake",
+            channel="#afternet",
+            db=mocker.MagicMock(),
+            context=mocker.MagicMock(),
+            bot_nick="VibeBot",
+        )
+
+    mismatch = [c for c in svc.log.warning.call_args_list if "cannot advise" in c.args[0]]
+    assert len(mismatch) == 1
+
+
 def test_an_xai_executor_skips_the_advisor_quietly(run) -> None:  # type: ignore[no-untyped-def]
     _result, calls, log = run(
         [make_completion_response("ok")], assistantModel="xai/grok-4-1-fast-non-reasoning"

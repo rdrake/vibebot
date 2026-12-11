@@ -270,6 +270,37 @@ class TestFabricationForcesTheTool:
         assert result.content == _IMAGE_FABRICATION_FALLBACK
         assert _MAX_IMAGE_FABRICATION_RETRIES == 1
 
+    def test_without_the_image_tool_the_link_is_replaced_not_forced(
+        self, service: LLMService, mocker: MockerFixture
+    ) -> None:
+        """Forcing a tool the request does not carry is a provider 400.
+
+        With draw unavailable (no image key), the invented link must become
+        the fallback line in one step, with no tool_choice naming
+        generate_image.
+        """
+        mocker.patch.object(service, "draw_unavailable_reason", return_value="no key")
+        captured_kwargs: list[dict] = []
+
+        def fake_completion(**kwargs: object) -> object:
+            captured_kwargs.append(kwargs)
+            return make_completion_response(FABRICATED)
+
+        mocker.patch("llm.service.provider.chat", side_effect=fake_completion)
+
+        result = service.assistant_completion(
+            prompt="draw rdrake dismantling you",
+            nick="ibutsu",
+            channel="#afternet",
+            db=mocker.MagicMock(),
+            context=mocker.MagicMock(),
+            bot_nick="VibeBot",
+        )
+
+        assert result.content == _IMAGE_FABRICATION_FALLBACK
+        assert len(captured_kwargs) == 1
+        assert "tool_choice" not in captured_kwargs[0]
+
     def test_genuine_image_reply_is_untouched(
         self, service: LLMService, mocker: MockerFixture
     ) -> None:

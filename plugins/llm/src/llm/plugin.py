@@ -5745,6 +5745,7 @@ class LLM(callbacks.Plugin):
             for line in logical_lines
             for i, piece in enumerate(ircutils.wrap(line, allowed) or [line])
         ]
+        chunks = self._neutralise_wrapped_prefixes(chunks)
         if 1 < len(chunks) <= _MULTILINE_MAX_LINES and self._multiline_negotiated(irc):
             return self._send_multiline_batch(irc, msg, chunks, prefixNick=prefixNick)
 
@@ -5756,6 +5757,32 @@ class LLM(callbacks.Plugin):
             text, inline=inline, allowed=allowed, target=target, style=style, lead=lead
         )
         return self._safe_reply(irc, line, prefixNick=prefixNick)
+
+    def _neutralise_wrapped_prefixes(
+        self, chunks: list[tuple[str, bool]]
+    ) -> list[tuple[str, bool]]:
+        """Keep a wrap from starting a wire-line with a command prefix.
+
+        ``sanitize_output`` neutralises prefixes at the start of each logical
+        line, but ``ircutils.wrap`` can break a line just before a word such
+        as ``.kick``, and a client or bot without draft/multiline sees each
+        batch line as its own PRIVMSG. The space that wrap left at the end of
+        the previous piece moves to the front of this one, so a multiline
+        client still joins the pieces to the original text.
+        """
+        prefixes = tuple(self.registryValue("commandPrefixes") or ())
+        if not prefixes:
+            return chunks
+        out = list(chunks)
+        for i in range(1, len(out)):
+            piece, concat = out[i]
+            if not concat or not piece.startswith(prefixes):
+                continue
+            prev, prev_concat = out[i - 1]
+            if prev.endswith(" "):
+                out[i - 1] = (prev[:-1], prev_concat)
+            out[i] = (" " + piece, concat)
+        return out
 
     def _summarized_irc_line(
         self,

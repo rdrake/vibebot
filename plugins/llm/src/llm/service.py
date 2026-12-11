@@ -2289,6 +2289,10 @@ class LLMService:
         # for the gap_s field on completion_timing. See _cache_gap_seconds.
         self._cache_gap_last: dict[tuple[str, str], float] = {}
         self._cache_gap_lock = threading.Lock()
+        # (advisor, executor) pairs already warned about: the mismatch is
+        # configuration, so once per pair is enough (prod logged it 76 times
+        # in two weeks, once per turn).
+        self._advisor_mismatch_warned: set[tuple[str, str]] = set()
 
         # Pattern to detect image URLs
         self.image_pattern = re.compile(
@@ -3034,7 +3038,9 @@ class LLMService:
         pt, ct, cached = usage.input_tokens, usage.output_tokens, usage.cached_tokens
         n_tool_calls = len(reply.tool_calls) if reply is not None else 0
 
-        self.log.warning(
+        # INFO: one line per successful call is telemetry, and at WARNING it
+        # was 1,290 of 1,589 warnings in two weeks of prod. Failures stay WARNING.
+        self.log.info(
             f"completion_timing op={op} model={model} msgs={n_messages} "
             f"msg_chars={msg_chars} tools={n_tools} prefix_hash={prefix_hash} "
             f"gap_s={gap_s:.0f} elapsed_ms={elapsed_ms:.0f} "
@@ -4103,7 +4109,7 @@ class LLMService:
         except Exception as exc:  # noqa: BLE001 — the meme is already made
             self.log.warning("%s failed: %s", op, self._sanitize(str(exc))[:200])
             return None, 0.0, model, "The image model failed."
-        self.log.warning(
+        self.log.info(
             "completion_timing op=%s model=%s elapsed_ms=%.0f",
             op,
             model,
@@ -4810,7 +4816,7 @@ Examples (echo → action_prompt: ""):
             )
             raise
         elapsed_ms = (time.monotonic() - t0) * 1000.0
-        self.log.warning(
+        self.log.info(
             f"completion_timing op=image_generation model={model} "
             f"prompt_chars={len(prompt)} elapsed_ms={elapsed_ms:.0f}"
         )
@@ -5068,7 +5074,9 @@ Examples (echo → action_prompt: ""):
                 # xai/ executors (a channel's own choice, or the refusal
                 # fallback's re-run) have no advisor tool; only a bad
                 # anthropic/ pairing is a misconfiguration.
-                if self._is_anthropic_model(model):
+                pair = (advisor_model, model)
+                if self._is_anthropic_model(model) and pair not in self._advisor_mismatch_warned:
+                    self._advisor_mismatch_warned.add(pair)
                     self.log.warning(
                         "advisorModel %s cannot advise %s; consulting nobody",
                         advisor_model,
@@ -5502,10 +5510,15 @@ Examples (echo → action_prompt: ""):
                     unminted = _unminted_image_urls(
                         content, minted_image_urls, own_image_hosts, _input_text(messages)
                     )
+                    # Forced only when the tool is in the request: naming a tool
+                    # the request does not carry is a provider 400, which would
+                    # turn a recoverable reply into an API error. Without it the
+                    # link is replaced with the fallback line below.
                     if (
                         unminted
                         and not image_tool_called
                         and image_fabrication_retries < _MAX_IMAGE_FABRICATION_RETRIES
+                        and _has_tool(profile_tools, "generate_image")
                     ):
                         image_fabrication_retries += 1
                         self.log.warning(
@@ -6037,7 +6050,6 @@ Examples (echo → action_prompt: ""):
             refusals: list[BlockedAttempt] = []
 
             # --- First attempt ---
-            content_blocked = False
             block_reason = ""
 
             try:
@@ -6045,7 +6057,6 @@ Examples (echo → action_prompt: ""):
                 if result is not None:
                     return result
                 # No picture back = content blocked
-                content_blocked = True
                 block_reason = "Content blocked by safety filters (empty response)"
                 refusals.append(BlockedAttempt(prompt, block_reason))
             except provider.RequestTimeoutError as e:
@@ -6071,7 +6082,6 @@ Examples (echo → action_prompt: ""):
                     error_content = self._handle_llm_error(e, "image generation")
                 return ImageResult(content=error_content, error=error_content)
             except provider.ContentPolicyViolationError as e:
-                content_blocked = True
                 block_reason = self._sanitize(str(e))[:200]
                 refused_cost = self._billed_failure_cost(e, model)
                 total_cost += refused_cost
@@ -6087,8 +6097,11 @@ Examples (echo → action_prompt: ""):
                 )
 
             # --- Auto-rewrite loop ---
-            if not content_blocked or max_rewrites <= 0:
-                self.log.warning("Image generation returned no data. Prompt: %s", prompt[:100])
+            # Every path that is not a content block has returned above.
+            if max_rewrites <= 0:
+                # The reason, not the prompt: the prompt is the user's words,
+                # and this line said "returned no data" for policy blocks.
+                self.log.warning("Image generation blocked, rewrites off: %s", block_reason)
                 error_content = _(
                     "Error: No image generated. The prompt may have been blocked by "
                     "content safety filters. Try rephrasing your request."
