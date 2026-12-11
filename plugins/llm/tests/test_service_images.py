@@ -1351,6 +1351,27 @@ class TestHandleLlmErrorMessages:
             "The bot owner needs to top it up."
         )
 
+    def test_an_unknown_model_points_at_the_setting(self, make_service, mocker) -> None:  # type: ignore[no-untyped-def]
+        """Prod 2026-12-10: a typo in a model setting reached users as
+        "API returned an error"."""
+        service, _plugin = make_service()
+        service.log = mocker.MagicMock()
+        error = provider._http_error(
+            404,
+            '{"error":"The model grok-4.1-non-reasoning does not exist or your team '
+            'does not have access to it."}',
+            "xai",
+        )
+
+        message = service._handle_llm_error(error, "chat")
+
+        assert message == (
+            "Error: The configured AI model doesn't exist. "
+            "The bot owner needs to fix the model setting."
+        )
+        logged = service.log.error.call_args
+        assert "grok-4.1-non-reasoning" in logged.args[0] % logged.args[1:]
+
     def test_unknown_exception(self, make_service) -> None:  # type: ignore[no-untyped-def]
         service, _plugin = make_service()
         message = service._handle_llm_error(ValueError("boom"), "chat")
