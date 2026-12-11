@@ -1047,6 +1047,20 @@ class TestErrors:
                 provider.RefusalError,
             ),
             (
+                # Prod 2026-12-05: xAI chat refusing in its other wording. It
+                # was read as a bad key and the user was told so.
+                403,
+                '{"code":"permission-denied","error":"I\'m sorry, I can\'t help with that request."}',
+                provider.RefusalError,
+            ),
+            (
+                # Prod 2026-12-05: an exhausted xAI team, not a bad key.
+                403,
+                '{"code":"permission-denied","error":"Your team has either used all available '
+                'credits or reached its monthly spending limit."}',
+                provider.QuotaExhaustedError,
+            ),
+            (
                 403,
                 '{"code":"permission-denied","error":"no access to model"}',
                 provider.AuthenticationError,
@@ -1066,6 +1080,10 @@ class TestErrors:
         assert type(error) is cls
         assert f"HTTP {status}" in str(error)
         assert body[:50] in str(error)
+
+    def test_quota_exhausted_is_terminal(self) -> None:
+        """A pending retry must not keep paying to hear the account is empty."""
+        assert issubclass(provider.QuotaExhaustedError, provider.AuthenticationError)
 
     def test_blocked_and_refused_are_terminal_bad_requests(self) -> None:
         assert issubclass(provider.ContentPolicyViolationError, provider.BadRequestError)

@@ -271,7 +271,11 @@ _BOT_PROBE_INTERVAL = 3600.0
 _BOT_LOOP_REPLY_LIMIT = 3
 _BOT_LOOP_WINDOW = 300
 
-_LOG_LEVEL = logging.WARNING
+# INFO, not WARNING: the recovery paths (timeout stashes, image rewrites,
+# tool calls, guard short-circuits) log at INFO, and at WARNING none of them
+# reached production's messages.log, so a zero count for any of them proved
+# nothing. The host's own handlers decide what is kept beyond that.
+_LOG_LEVEL = logging.INFO
 # Simultaneous outbound LLM calls, across the command path and background work.
 _MAX_CONCURRENT_LLM_CALLS = 16
 _HELP_URL = "https://rdrake.github.io/vibebot/"
@@ -3108,6 +3112,20 @@ class LLM(callbacks.Plugin):
         """
         if len(msg.args) >= 3:
             self._irc_queries.on_error(self._network_of(irc), msg.args[1], msg.args[2])
+
+    def do404(self, irc: callbacks.Irc, msg: IrcMsg) -> None:  # noqa: N802
+        """ERR_CANNOTSENDTOCHAN: ``<me> <channel> :Cannot send to channel``.
+
+        A queued reply counts as sent, so a ban, +m or +n that swallows it is
+        otherwise invisible: prod logged two of these on #afternet only as
+        Limnoria's "Unhandled error message". Say so where replies are traced.
+        """
+        if len(msg.args) >= 2:
+            self.log.warning(
+                "server refused a line to %s, not delivered: %s",
+                msg.args[1],
+                msg.args[2] if len(msg.args) >= 3 else "",
+            )
 
     do401 = do403
     do263 = do403

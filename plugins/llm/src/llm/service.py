@@ -3163,6 +3163,16 @@ class LLMService:
             )
         if isinstance(error, provider.RateLimitError):
             return _("Error: API rate limit reached. Please wait a few minutes and try again.")
+        if isinstance(error, provider.QuotaExhaustedError):
+            self.log.error(
+                "LLM %s: provider account out of credit: %s",
+                operation,
+                self._sanitize(str(error))[:300],
+            )
+            return _(
+                "Error: The AI provider's credit or spending limit has run out. "
+                "The bot owner needs to top it up."
+            )
         if isinstance(error, provider.AuthenticationError):
             return _("Error: Invalid API key for %s. Please check your configuration.") % operation
         if isinstance(error, provider.ContentPolicyViolationError):
@@ -4753,9 +4763,8 @@ Examples (echo → action_prompt: ""):
                 len(rewritten) > len(original_prompt) * _REWRITE_PADDING_RATIO
                 and grew_by > _REWRITE_PADDING_FLOOR_CHARS
             ):
-                # WARNING, not INFO: prod keeps only WARNING and above, and a
-                # rewriter that has started padding again is exactly the thing
-                # nobody will notice by hand.
+                # WARNING, not INFO: a rewriter that has started padding again
+                # is exactly the thing nobody will notice by hand.
                 # f-string, not %-args: supybot's logger drops them and renders
                 # the format string raw. See docs and the many lines it broke.
                 self.log.warning(
