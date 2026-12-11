@@ -673,6 +673,27 @@ class TestDrawAutoRewrite:
         assert "content safety filters" in result.content
         mock_completion.assert_not_called()
 
+    def test_a_block_with_rewrites_off_logs_the_reason_not_the_prompt(self) -> None:
+        """The prompt is the user's words; the log needs why it was blocked.
+
+        Prod logged "returned no data" with the full prompt for 20 policy blocks.
+        """
+        self.config_values["drawAutoRewriteMax"] = 0
+        self.mock_plugin.registryValue = self.mocker.Mock(
+            side_effect=lambda key, channel=None: self.config_values.get(key)
+        )
+        self.mocker.patch(
+            "llm.service.provider.draw",
+            side_effect=provider.ContentPolicyViolationError("xai HTTP 400: content-moderated"),
+        )
+        self.service.log = self.mocker.MagicMock()
+
+        self.service.image_generation("a private prompt about someone")
+
+        lines = [c.args[0] % c.args[1:] for c in self.service.log.warning.call_args_list]
+        assert "Image generation blocked, rewrites off: xai HTTP 400: content-moderated" in lines
+        assert not any("a private prompt" in line for line in lines)
+
     def test_auto_rewrite_llm_failure_falls_back(self) -> None:
         """GIVEN rewrite LLM fails WHEN retrying THEN reports the block, not a count.
 

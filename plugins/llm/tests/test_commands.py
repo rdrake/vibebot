@@ -596,6 +596,20 @@ class TestSendLongReplyMultiline:
         mock_irc.queueBatch.assert_called_once()
         return mock_irc.queueBatch.call_args.args[0]
 
+    def test_a_wrap_never_starts_a_wire_line_with_a_command_prefix(self, env):
+        """A bot without draft/multiline sees each batch line as a PRIVMSG, so
+        a continuation starting ``.kick`` would run as a command. The joined
+        text must still equal the original reply."""
+        plugin, mock_irc, mock_msg = env
+        text = "a" * 97 + " .kick bob and some more words to wrap"
+
+        plugin._send_long_reply(mock_irc, mock_msg, text)
+
+        lines = [m for m in self._batch(mock_irc) if m.command == "PRIVMSG"]
+        assert len(lines) == 2
+        assert not lines[1].args[1].startswith(".")
+        assert "".join(m.args[1] for m in lines) == text
+
     def test_wrapped_line_batches_with_concat(self, env):
         """GIVEN one line wrapping to 2 wire-lines WHEN sent THEN one batch, the
         continuation tagged multiline-concat, and no paste or summary call."""
