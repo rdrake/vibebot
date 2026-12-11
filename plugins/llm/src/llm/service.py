@@ -673,29 +673,104 @@ SILENT_TOOLS = frozenset({"react", "delete_last_reply"})
 _XAI_ASPECT_RATIOS: dict[str, str] = {"portrait": "2:3", "landscape": "3:2", "square": "1:1"}
 
 
-def _unminted_image_urls(content: str, minted: set[str], hosts: frozenset[str]) -> list[str]:
+# Hosts that serve nothing but generated or uploaded images, whose links carry
+# no file extension (files.oaiusercontent.com/file-<id>?...&sig=...). The
+# extension-based detector above cannot see them, and a non-reasoning chat
+# model reaches for exactly these when it skips generate_image: observed in
+# #afternet on 2026-12-11, seven draws in half an hour came back as
+# files.oaiusercontent.com/file-abc123fartboy-style links with tool_calls=0.
+# Fake cdn.discordapp.com and files.ooblex.com links turned up the same way.
+_IMAGE_CDN_HOSTS = frozenset(
+    {
+        "files.oaiusercontent.com",
+        "oaidalleapiprodscus.blob.core.windows.net",
+        "cdn.discordapp.com",
+        "media.discordapp.net",
+        "files.ooblex.com",
+    }
+)
+_ANY_URL_RE = re.compile(r"https?://[^\s<>\"'`]+", re.IGNORECASE)
+# Sentence punctuation a URL match drags along from prose ("see <url>.").
+_URL_TRAILING_PUNCT = ".,;:!?)]}'\""
+
+
+def _input_text(messages: list[dict[str, Any]]) -> str:
+    """Every piece of text the model was GIVEN this turn, for provenance.
+
+    Assistant messages are deliberately left out. The bot's own earlier
+    replies are where a fabricated link survives between turns -- the same
+    invented files.oaiusercontent.com link went out four times on 2026-12-11 --
+    so a URL the model can only have copied from itself proves nothing.
+    Image parts count by URL, so a picture a user pasted can be cited back.
+    """
+    chunks: list[str] = []
+    for m in messages:
+        if m.get("role") == "assistant":
+            continue
+        content = m.get("content")
+        if isinstance(content, str):
+            chunks.append(content)
+        elif isinstance(content, list):
+            for part in content:
+                if not isinstance(part, dict):
+                    continue
+                text = part.get("text")
+                if isinstance(text, str):
+                    chunks.append(text)
+                image = part.get("image_url")
+                url = image.get("url") if isinstance(image, dict) else image
+                if isinstance(url, str):
+                    chunks.append(url)
+    return "\n".join(chunks)
+
+
+def _image_like_urls(content: str) -> list[str]:
+    """Image links in ``content``: by file extension, or by image-CDN host."""
+    found = list(_ANY_IMAGE_URL_RE.findall(content))
+    for raw in _ANY_URL_RE.findall(content):
+        url = raw.rstrip(_URL_TRAILING_PUNCT)
+        if _image_url_host(url) in _IMAGE_CDN_HOSTS and url not in found:
+            found.append(url)
+    return found
+
+
+def _drop_urls(content: str, urls: list[str]) -> str:
+    """``content`` with each of ``urls`` removed and the gaps closed up."""
+    for url in urls:
+        content = content.replace(url, "")
+    return re.sub(r"[ \t]{2,}", " ", content).strip()
+
+
+def _unminted_image_urls(
+    content: str, minted: set[str], hosts: frozenset[str], seen: str
+) -> list[str]:
     """Image URLs this turn did not mint but presented as its own.
 
     ``minted`` holds the URLs returned by successful generate_image calls in
-    the current invocation. A URL is ours-but-unminted when EITHER:
+    the current invocation. ``seen`` is the text the model was given this
+    turn (:func:`_input_text`). An image URL is flagged unless minted, when
+    ANY of these holds:
 
     * it carries the mint filename shape (``img_<alnum>.<ext>``), whatever
-      host it names -- the original host-independent check; or
-    * it points at one of ``hosts``, whatever shape it has -- which is what
-      catches an invented URL, since a fabrication does not look minted.
+      host it names -- the original host-independent check;
+    * it points at one of ``hosts``, whatever shape it has -- an image on our
+      own host that this turn did not mint is stale or invented; or
+    * it appears nowhere in ``seen`` -- the model did not copy it from a user,
+      another bot or a tool result, so it made it up. This is what catches a
+      fabrication on somebody else's host, which the first two cannot.
 
-    Keeping both matters: ``hosts`` is derived from configuration, and an
-    unset ``httpUrlBase`` would otherwise leave the guard matching nothing at
-    all. This way the union degrades to the original behaviour instead of to
-    silence. Returns the offending URLs so the caller can log what it caught.
+    Someone else's image that IS in the input (another bot's paste, a link a
+    user supplied, a search result) still passes. Returns the offending URLs
+    so the caller can log what it caught.
     """
     if not content:
         return []
     mint_shaped = set(_IMAGE_URL_RE.findall(content))
     return [
         url
-        for url in _ANY_IMAGE_URL_RE.findall(content)
-        if url not in minted and (url in mint_shaped or _image_url_host(url) in hosts)
+        for url in _image_like_urls(content)
+        if url not in minted
+        and (url in mint_shaped or _image_url_host(url) in hosts or url not in seen)
     ]
 
 
@@ -5415,7 +5490,9 @@ Examples (echo → action_prompt: ""):
                     # Runs unconditionally. The previous version was gated on
                     # the tool having FAILED, which is exactly the case that
                     # does not arise when the model skips the tool entirely.
-                    unminted = _unminted_image_urls(content, minted_image_urls, own_image_hosts)
+                    unminted = _unminted_image_urls(
+                        content, minted_image_urls, own_image_hosts, _input_text(messages)
+                    )
                     if (
                         unminted
                         and not image_tool_called
@@ -5436,7 +5513,24 @@ Examples (echo → action_prompt: ""):
                         messages.append({"role": "assistant", "content": content})
                         messages.append({"role": "user", "content": _IMAGE_FABRICATION_RETRY_NUDGE})
                         continue
-                    if unminted:
+                    if unminted and minted_image_urls:
+                        # Real images went out this turn and the reply ALSO
+                        # cites one it made up (2026-12-09: two real draws plus
+                        # an invented cdn.discordapp.com link). Replacing the
+                        # whole reply would throw the real pictures away, so
+                        # only the invented links go.
+                        self.log.warning(
+                            "assistant_completion: reply cited an unminted image URL %s "
+                            "beside %i minted; dropping the unminted links "
+                            "model=%s channel=%s",
+                            unminted[0],
+                            len(minted_image_urls),
+                            model,
+                            channel,
+                        )
+                        content = _drop_urls(content, unminted)
+                        last_assistant_text = content
+                    elif unminted:
                         self.log.warning(
                             "assistant_completion: reply cited an unminted image URL %s "
                             "(tool_called=%s); replacing with the real outcome "

@@ -118,14 +118,14 @@ A real image takes roughly 15–20 seconds and always leaves a line:
 docker logs vibebot 2>&1 | grep "op=image_generation"
 ```
 
-A reply that came back in two or three seconds with no matching line was made up. The bot catches most of these itself: an image URL on a host only the bot publishes to (`httpUrlBase` or the network's file host) that the turn did not generate makes it force the tool and retry once, logging:
+A reply that came back in two or three seconds with no matching line was made up. The bot catches most of these itself. It treats an image URL that the turn did not generate as made up when the link is on a host only the bot publishes to (`httpUrlBase` or the network's file host), or when the model was never given it: no user, other bot or tool result in the turn mentioned it. Links on image-only hosts such as `files.oaiusercontent.com` and `cdn.discordapp.com` count even without a file extension. A made-up link makes the bot force the tool and retry once, logging:
 
 ```
 assistant_completion: reply invented image URL <url> without calling generate_image;
 forcing the tool and retrying (1/1)
 ```
 
-That line means the user got a real image. If the retry still skips the tool, the reply is replaced with a plain failure message. Links to other hosts are left alone, so quoting someone else's image still works.
+That line means the user got a real image. If the retry still skips the tool, the reply is replaced with a plain failure message. When the turn did generate an image and the reply also carries a made-up link, only the made-up link is dropped. Quoting someone else's image still works when the link is in the conversation, but the bot's own earlier replies don't count, so `@forget` is not needed to stop it repeating an old made-up link.
 
 ### Stuck stock failure line { #stuck-failure-line }
 
