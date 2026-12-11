@@ -32,6 +32,8 @@ from llm.service import (
     _IMAGE_FABRICATION_FALLBACK,
     _MAX_IMAGE_FABRICATION_RETRIES,
     LLMService,
+    _drop_urls,
+    _input_text,
     _unminted_image_urls,
 )
 
@@ -48,46 +50,102 @@ FABRICATED = "https://irc.rdrake.org/llm/image/9c8e7f4b-rdrake-dismantling-vibeb
 REAL_MINTED = "https://paste.boxlabs.uk/img/img_6a6e571adf508.jpg"
 
 
+# The shape the Grok chat model invented on 2026-12-11 with tool_calls=0: an
+# extension-less link on a host that serves only generated images.
+OAI_FABRICATED = "https://files.oaiusercontent.com/file-abc123fartboy?se=2026-12-11&sig=mno012pqr"
+
+
 class TestUnmintedDetection:
     """The detector must see invented URLs, not just mint-shaped ones."""
 
     def test_flags_fabricated_url_on_our_host(self) -> None:
-        """The exact URL from #afternet is caught."""
-        assert _unminted_image_urls(FABRICATED, set(), OWN_HOSTS) == [FABRICATED]
+        """The exact URL from #afternet is caught, even when the input quotes it."""
+        assert _unminted_image_urls(FABRICATED, set(), OWN_HOSTS, FABRICATED) == [FABRICATED]
 
-    def test_old_detector_shape_would_have_missed_it(self) -> None:
-        """Pins the root cause: the fabrication carries no mint filename.
-
-        With an empty host set the detector falls back to mint-shape matching
-        only -- which is what the guard used to do, and why this reply shipped.
-        """
-        assert _unminted_image_urls(FABRICATED, set(), frozenset()) == []
+    def test_unseen_url_is_caught_without_any_own_host(self) -> None:
+        """An unset httpUrlBase leaves the host set empty; provenance still
+        catches a link the model was never given."""
+        assert _unminted_image_urls(FABRICATED, set(), frozenset(), "") == [FABRICATED]
 
     def test_accepts_the_url_this_turn_minted(self) -> None:
         """A real generated image is not a fabrication."""
-        assert not _unminted_image_urls(f"here you go: {REAL_MINTED}", {REAL_MINTED}, OWN_HOSTS)
+        assert not _unminted_image_urls(f"here you go: {REAL_MINTED}", {REAL_MINTED}, OWN_HOSTS, "")
 
     def test_flags_mint_shaped_url_regardless_of_host(self) -> None:
-        """The original host-independent check survives the widening.
-
-        An unset httpUrlBase leaves the host set empty; the guard must degrade
-        to its old behaviour rather than to matching nothing.
-        """
+        """The original host-independent check survives the widening, even
+        for a mint-shaped link the input carries (a stale repost)."""
         stale = "https://elsewhere.example/llm/img_6a669cbcbc700.jpg"
-        assert _unminted_image_urls(stale, set(), frozenset()) == [stale]
+        assert _unminted_image_urls(stale, set(), frozenset(), stale) == [stale]
 
-    def test_ignores_another_bot_image(self) -> None:
-        """Someone else's image link is legitimate and must pass through."""
+    def test_passes_another_bot_image_the_model_was_given(self) -> None:
+        """Someone else's image link that is in the input is legitimate."""
         other = "https://www.larrystrong.com/img-gen/gi_20260801_picard.jpg"
-        assert not _unminted_image_urls(f"look: {other}", set(), OWN_HOSTS)
+        seen = f"<LarryBot> {other}"
+        assert not _unminted_image_urls(f"look: {other}", set(), OWN_HOSTS, seen)
+
+    def test_flags_a_foreign_image_link_nobody_gave_the_model(self) -> None:
+        """2026-12-09: an invented cdn.discordapp.com link with a placeholder id."""
+        fake = "https://cdn.discordapp.com/attachments/123456789/987654321/image.png"
+        assert _unminted_image_urls(f"here: {fake}", set(), OWN_HOSTS, "draw a cat") == [fake]
+
+    def test_flags_extensionless_link_on_an_image_cdn(self) -> None:
+        """2026-12-11: the oaiusercontent fakes carry no file extension, and
+        sentence punctuation after them is not part of the link."""
+        reply = f"Here's your boy: {OAI_FABRICATED}."
+        assert _unminted_image_urls(reply, set(), OWN_HOSTS, "draw a boy") == [OAI_FABRICATED]
+
+    def test_extensionless_link_on_an_ordinary_host_is_not_an_image(self) -> None:
+        """A web page link the model invents is not this guard's business:
+        forcing generate_image would answer it with a picture."""
+        assert not _unminted_image_urls("see https://example.com/article", set(), OWN_HOSTS, "")
 
     def test_plain_reply_has_nothing_to_flag(self) -> None:
         """A reply with no image URL is never a fabrication."""
-        assert not _unminted_image_urls("no image for you", set(), OWN_HOSTS)
+        assert not _unminted_image_urls("no image for you", set(), OWN_HOSTS, "")
 
     def test_empty_content_is_safe(self) -> None:
         """Empty content short-circuits without touching the regexes."""
-        assert _unminted_image_urls("", set(), OWN_HOSTS) == []
+        assert _unminted_image_urls("", set(), OWN_HOSTS, "") == []
+
+
+class TestInputText:
+    """Provenance counts what the model was given, never what it said."""
+
+    def test_the_bot_own_earlier_reply_is_not_provenance(self) -> None:
+        """2026-12-11: the same invented link went out four times, copied from
+        the bot's own history. An assistant turn must not vouch for it."""
+        messages = [
+            {"role": "user", "content": "draw cheese"},
+            {"role": "assistant", "content": OAI_FABRICATED},
+            {"role": "user", "content": "draw it again"},
+        ]
+        assert OAI_FABRICATED not in _input_text(messages)
+
+    def test_user_tool_and_pasted_image_parts_count(self) -> None:
+        """Text from users and tools, and the URL of a pasted image, all count."""
+        pasted = "https://i.example/cat.png"
+        messages = [
+            {"role": "system", "content": "sys"},
+            {"role": "tool", "tool_call_id": "t1", "content": "result https://r.example/a.jpg"},
+            {
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "what is this"},
+                    {"type": "image_url", "image_url": {"url": pasted}},
+                    "not a part",
+                ],
+            },
+        ]
+        text = _input_text(messages)
+        assert "https://r.example/a.jpg" in text
+        assert pasted in text
+        assert "what is this" in text
+
+
+def test_drop_urls_removes_only_the_named_links() -> None:
+    """The real image stays; the invented one and its gap go."""
+    reply = f"{REAL_MINTED}  and  {OAI_FABRICATED}"
+    assert _drop_urls(reply, [OAI_FABRICATED]) == f"{REAL_MINTED} and"
 
 
 class TestFabricationForcesTheTool:
@@ -247,3 +305,92 @@ class TestFabricationForcesTheTool:
         # exactly one completion. Pinning that catches the guard forcing a
         # needless extra step (and another image charge) on a clean turn.
         assert len(calls) == 1
+
+
+class TestForeignHostFabrication:
+    """The 2026-12-11 failures: invented links on hosts that are not ours."""
+
+    @pytest.fixture
+    def service(self, make_service) -> LLMService:  # type: ignore[no-untyped-def]
+        svc, _plugin = make_service(
+            assistantModel="xai/grok-4-1-fast-non-reasoning",
+            httpUrlBase="https://irc.rdrake.org/llm",
+        )
+        return svc
+
+    def test_invented_oaiusercontent_link_forces_a_real_draw(
+        self, service: LLMService, mocker: MockerFixture
+    ) -> None:
+        """ "draw cheese" came back as a made-up files.oaiusercontent.com link
+        with tool_calls=0. Now the tool is forced and the real image goes out."""
+        responses = [
+            make_completion_response(f"Here's your cheese: {OAI_FABRICATED}"),
+            make_completion_response(
+                None, tool_calls=[make_tool_call("generate_image", {"prompt": "cheese"})]
+            ),
+        ]
+        captured_kwargs: list[dict] = []
+
+        def fake_completion(**kwargs: object) -> object:
+            captured_kwargs.append(kwargs)
+            return responses[len(captured_kwargs) - 1]
+
+        mocker.patch("llm.service.provider.chat", side_effect=fake_completion)
+
+        result = service.assistant_completion(
+            prompt="draw cheese",
+            nick="fc43",
+            channel="#afternet",
+            db=mocker.MagicMock(),
+            context=mocker.MagicMock(),
+            bot_nick="VibeBot",
+            capabilities=frozenset({"llm.ask", "llm.draw"}),
+            account="fc43",
+            draw_fn=lambda _p, **_kw: ToolCallbackResult(True, REAL_MINTED),
+        )
+
+        assert result.content == REAL_MINTED
+        assert captured_kwargs[1].get("tool_choice") == {
+            "type": "function",
+            "function": {"name": "generate_image"},
+        }
+
+    def test_a_real_image_survives_an_invented_one_beside_it(
+        self, service: LLMService, mocker: MockerFixture
+    ) -> None:
+        """2026-12-09: real draws plus an invented cdn.discordapp.com link in
+        the same reply. The invented link goes; the real picture stays."""
+        fake = "https://cdn.discordapp.com/attachments/123456789/987654321/image.png"
+        responses = [
+            make_completion_response(
+                None,
+                tool_calls=[
+                    make_tool_call("generate_image", {"prompt": "a wizard"}),
+                    make_tool_call("no_such_tool", {}),
+                ],
+            ),
+            make_completion_response(f"{REAL_MINTED} {fake}"),
+        ]
+        calls: list[object] = []
+
+        def fake_completion(**kwargs: object) -> object:
+            calls.append(kwargs)
+            return responses[len(calls) - 1]
+
+        mocker.patch("llm.service.provider.chat", side_effect=fake_completion)
+
+        result = service.assistant_completion(
+            prompt="draw a wizard",
+            nick="rdrake",
+            channel="#afternet",
+            db=mocker.MagicMock(),
+            context=mocker.MagicMock(),
+            bot_nick="VibeBot",
+            capabilities=frozenset({"llm.ask", "llm.draw"}),
+            account="rdrake",
+            draw_fn=lambda _p, **_kw: ToolCallbackResult(True, REAL_MINTED),
+        )
+
+        assert REAL_MINTED in (result.content or "")
+        assert fake not in (result.content or "")
+        assert result.content != _IMAGE_FABRICATION_FALLBACK
