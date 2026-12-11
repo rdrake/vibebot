@@ -9,11 +9,17 @@ fetches back, fell into eight grounded searches, and ran 4.5 minutes.
 The API returns the same facts as JSON for a few thousand tokens and no model
 call. Pure apart from the ``fetch`` callable, so it tests without a network.
 Anything not recognised returns None and the caller keeps its urlContext path.
+
+:func:`lookup` backs the ``github`` tool, for questions that name a project
+rather than paste a link: "what's the latest nefarious2 release" used to go to
+web search, which answers from whatever page it lands on.
 """
 
 from __future__ import annotations
 
 import json
+import logging
+import os
 import re
 import urllib.error
 import urllib.request
@@ -32,17 +38,28 @@ TIMEOUT_SECONDS = 10
 # JSON cut off here fails to parse, and the digest falls back to urlContext.
 MAX_FETCH_BYTES = 2_000_000
 
+# Optional. Unauthenticated, GitHub allows 60 requests an hour per IP (and 10
+# searches a minute); any token, even one with no scopes, raises that to 5,000.
+# The _TOKEN suffix puts its value under apikeys' log redaction.
+TOKEN_ENV = "GITHUB_TOKEN"
+
 Fetch = Callable[[str, bool], str]
+
+_log = logging.getLogger("supybot.plugins.LLM.github")
 
 
 def http_fetch(url: str, raw: bool = False) -> str:
     """GET ``url``; JSON text by default, the raw body when ``raw``.
 
-    Unauthenticated: prod holds no GitHub token, and 60 requests/hour per IP is
-    far above what an IRC channel pastes.
+    Sends ``GITHUB_TOKEN`` when it is set, and only to api.github.com: raw and
+    gist hosts serve public files without it.
     """
     accept = "application/vnd.github.raw" if raw else "application/vnd.github+json"
-    req = urllib.request.Request(url, headers={"User-Agent": "VibeBot/8", "Accept": accept})
+    headers = {"User-Agent": "VibeBot/8", "Accept": accept}
+    token = os.environ.get(TOKEN_ENV, "").strip()
+    if token and url.startswith(API + "/"):
+        headers["Authorization"] = f"Bearer {token}"
+    req = urllib.request.Request(url, headers=headers)
     with urllib.request.urlopen(req, timeout=TIMEOUT_SECONDS) as resp:  # noqa: S310 — fixed hosts
         return resp.read(MAX_FETCH_BYTES).decode("utf-8", errors="replace")
 
@@ -115,13 +132,28 @@ def digest(url: str, fetch: Fetch = http_fetch) -> str | None:
     if target is None:
         return None
     kind, f = target
-    try:
-        out = _build(kind, f, fetch)
-    except urllib.error.URLError, TimeoutError, ValueError, KeyError, TypeError, OSError:
-        return None
+    out = _guarded(kind, lambda: _build(kind, f, fetch))
     if not out:
         return None
     return _clip(f"Source: {url}\n{out}", MAX_CHARS)
+
+
+_FAILURES = (urllib.error.URLError, TimeoutError, ValueError, KeyError, TypeError, OSError)
+
+
+def _guarded(kind: str, build: Callable[[], str]) -> str | None:
+    """Run ``build``; None on any GitHub or parse failure, logged.
+
+    Logged at INFO with the HTTP status, because a quiet fallback otherwise
+    looks exactly like "the bot lost GitHub access": a 403 here is the hourly
+    rate limit (see TOKEN_ENV), a 404 a missing or private repo.
+    """
+    try:
+        return build()
+    except _FAILURES as e:
+        status = e.code if isinstance(e, urllib.error.HTTPError) else type(e).__name__
+        _log.info("github %s failed: %s", kind, status)
+        return None
 
 
 def _build(kind: str, f: dict[str, str], fetch: Fetch) -> str:
@@ -145,6 +177,14 @@ def _build(kind: str, f: dict[str, str], fetch: Fetch) -> str:
             f"Language: {r.get('language')} · Stars: {r.get('stargazers_count')} · "
             f"Updated: {r.get('pushed_at')}"
         )
+        try:
+            rel = json.loads(fetch(f"{base}/releases/latest", False))
+            head += (
+                f"\nLatest release: {rel.get('tag_name')} ({rel.get('name') or ''}) "
+                f"published {rel.get('published_at')}\n{_clip(rel.get('body'), 1_500)}"
+            )
+        except urllib.error.HTTPError:
+            pass  # 404: the repo has no releases
         try:
             readme = fetch(f"{base}/readme", True)
         except urllib.error.HTTPError:
@@ -199,3 +239,63 @@ def _build(kind: str, f: dict[str, str], fetch: Fetch) -> str:
         return "\n".join(parts)
 
     return ""
+
+
+_REPO_NAME = re.compile(r"^(?P<owner>[\w.-]+)/(?P<repo>[\w.-]+?)(?:\.git)?(?:#(?P<num>\d+))?$")
+
+
+def lookup(
+    repo: str = "",
+    number: int | None = None,
+    query: str = "",
+    fetch: Fetch = http_fetch,
+) -> str | None:
+    """Text for the ``github`` tool, or None when GitHub had nothing.
+
+    ``repo`` is ``owner/name`` (``owner/name#12`` and a github.com URL also
+    work); with ``number`` it reads that issue or pull request, whichever it
+    is. Without a repo, ``query`` searches repositories by name.
+    """
+    repo = repo.strip()
+    if repo.startswith(("http://", "https://")):
+        return digest(repo, fetch)
+    if repo:
+        m = _REPO_NAME.match(repo)
+        if m is None:
+            return None
+        f = {"owner": m["owner"], "repo": m["repo"]}
+        if number is None and m["num"]:
+            number = int(m["num"])
+        if number is None:
+            out = _guarded("repo", lambda: _build("repo", f, fetch))
+        else:
+            f["num"] = str(number)
+            out = _guarded("issue", lambda: _issue_or_pull(f, fetch))
+        label = f"https://github.com/{f['owner']}/{f['repo']}" + (
+            f"/issues/{number}" if number is not None else ""
+        )
+        return _clip(f"Source: {label}\n{out}", MAX_CHARS) if out else None
+    if query.strip():
+        out = _guarded("search", lambda: _search(query.strip(), fetch))
+        return _clip(out, MAX_CHARS) if out else None
+    return None
+
+
+def _issue_or_pull(f: dict[str, str], fetch: Fetch) -> str:
+    """GitHub numbers issues and pull requests together; the issue record says which."""
+    i = json.loads(fetch(f"{_repo_base(f)}/issues/{f['num']}", False))
+    return _build("pull" if i.get("pull_request") else "issue", f, fetch)
+
+
+def _search(query: str, fetch: Fetch) -> str:
+    found = json.loads(fetch(f"{API}/search/repositories?q={quote(query)}&per_page=5", False))
+    items = found.get("items") or []
+    if not items:
+        return ""
+    lines = [f"Repositories matching {query!r} (best match first):"]
+    lines += [
+        f"- {r.get('full_name')} ★{r.get('stargazers_count', 0)}: "
+        f"{_clip(r.get('description'), 200)} (updated {r.get('pushed_at')})"
+        for r in items
+    ]
+    return "\n".join(lines)

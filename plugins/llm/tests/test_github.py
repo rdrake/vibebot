@@ -90,6 +90,10 @@ def _fake(routes: dict[str, object]):
 BASE = "https://api.github.com/repos/o/r"
 
 
+def _not_found(url: str) -> urllib.error.HTTPError:
+    return urllib.error.HTTPError(url, 404, "nf", None, None)  # type: ignore[arg-type]
+
+
 class TestDigest:
     def test_pull_request(self) -> None:
         fetch, calls = _fake(
@@ -182,6 +186,7 @@ class TestDigest:
                     "stargazers_count": 5,
                     "pushed_at": "2026-09-28",
                 },
+                f"{BASE}/releases/latest": _not_found(f"{BASE}/releases/latest"),
                 f"{BASE}/readme": urllib.error.HTTPError(f"{BASE}/readme", 404, "nf", None, None),  # type: ignore[arg-type]
             }
         )
@@ -194,6 +199,7 @@ class TestDigest:
         fetch, _ = _fake(
             {
                 BASE: {"full_name": "o/r", "description": "A bot"},
+                f"{BASE}/releases/latest": _not_found(f"{BASE}/releases/latest"),
                 f"{BASE}/readme": _RawFile("# Title\nWelcome aboard."),
             }
         )
@@ -320,3 +326,156 @@ class TestUrlCompletionUsesDigest:
         grounded = mocker.patch.object(service, "_grounded_completion")
         service.url_completion("https://example.com/page", channel="#t")
         grounded.assert_called_once()
+
+
+class TestRepoRelease:
+    def test_repo_digest_names_the_latest_release(self) -> None:
+        """GIVEN a repo with releases WHEN digested THEN its newest release is in
+        the digest, so "what's the latest version" needs no web search."""
+        fetch, _ = _fake(
+            {
+                BASE: {"full_name": "o/r", "description": "A bot"},
+                f"{BASE}/releases/latest": {
+                    "tag_name": "v2.1.0",
+                    "name": "Spring",
+                    "published_at": "2026-11-30T10:00:00Z",
+                    "body": "Fixes the crash.",
+                },
+                f"{BASE}/readme": _not_found(f"{BASE}/readme"),
+            }
+        )
+        text = github.digest("https://github.com/o/r", fetch=fetch)
+        assert text is not None
+        assert "Latest release: v2.1.0 (Spring) published 2026-11-30T10:00:00Z" in text
+        assert "Fixes the crash." in text
+
+
+_PR = {
+    "title": "Add X",
+    "user": {"login": "u"},
+    "merged": True,
+    "head": {"label": "u:x"},
+    "base": {"label": "o:main"},
+    "commits": 1,
+    "changed_files": 1,
+}
+
+
+class TestLookup:
+    def test_a_number_that_is_a_pull_request_reads_the_pull_request(self) -> None:
+        """GitHub numbers issues and PRs together; a PR number gets the PR's files."""
+        fetch, calls = _fake(
+            {
+                f"{BASE}/issues/7": {"pull_request": {"url": "x"}},
+                f"{BASE}/pulls/7": _PR,
+                f"{BASE}/pulls/7/files?per_page=100": [
+                    {"filename": "a.c", "status": "modified", "additions": 1, "deletions": 0}
+                ],
+            }
+        )
+        text = github.lookup(repo="o/r", number=7, fetch=fetch)
+        assert text is not None
+        assert text.startswith("Source: https://github.com/o/r/issues/7\n")
+        assert "Pull request #7: Add X" in text
+        assert "- a.c (modified, +1/-0)" in text
+
+    def test_hash_shorthand_reads_the_issue(self) -> None:
+        fetch, _ = _fake(
+            {
+                f"{BASE}/issues/3": {"title": "Crash", "user": {"login": "u"}, "state": "open"},
+                f"{BASE}/issues/3/comments?per_page=20": [],
+            }
+        )
+        text = github.lookup(repo="o/r#3", fetch=fetch)
+        assert text is not None
+        assert "Issue #3: Crash" in text
+
+    def test_owner_name_reads_the_repository(self) -> None:
+        fetch, _ = _fake(
+            {
+                BASE: {"full_name": "o/r", "description": "A bot"},
+                f"{BASE}/releases/latest": _not_found(f"{BASE}/releases/latest"),
+                f"{BASE}/readme": _not_found(f"{BASE}/readme"),
+            }
+        )
+        text = github.lookup(repo="o/r", fetch=fetch)
+        assert (
+            text
+            == "Source: https://github.com/o/r\nRepository o/r: A bot\nLanguage: None · Stars: None · Updated: None"
+        )
+
+    def test_a_url_in_repo_reads_like_fetch_url(self) -> None:
+        fetch, calls = _fake(
+            {f"{BASE}/issues/3": {"title": "Crash"}, f"{BASE}/issues/3/comments?per_page=20": []}
+        )
+        text = github.lookup(repo="https://github.com/o/r/issues/3", fetch=fetch)
+        assert text is not None
+        assert text.startswith("Source: https://github.com/o/r/issues/3\n")
+
+    def test_query_searches_repositories(self) -> None:
+        fetch, calls = _fake(
+            {
+                "https://api.github.com/search/repositories?q=nefarious%20ircd&per_page=5": {
+                    "items": [
+                        {
+                            "full_name": "evilnet/nefarious2",
+                            "stargazers_count": 40,
+                            "description": "IRC daemon",
+                            "pushed_at": "2026-12-01",
+                        }
+                    ]
+                }
+            }
+        )
+        text = github.lookup(query="nefarious ircd", fetch=fetch)
+        assert text == (
+            "Repositories matching 'nefarious ircd' (best match first):\n"
+            "- evilnet/nefarious2 ★40: IRC daemon (updated 2026-12-01)"
+        )
+
+    def test_a_search_with_no_matches_is_a_miss(self) -> None:
+        fetch, _ = _fake(
+            {"https://api.github.com/search/repositories?q=zz&per_page=5": {"items": []}}
+        )
+        assert github.lookup(query="zz", fetch=fetch) is None
+
+    @pytest.mark.parametrize("repo", ["nefarious2", "a/b/c", "o/r; rm"])
+    def test_a_repo_that_is_not_owner_slash_name_fetches_nothing(self, repo: str) -> None:
+        fetch, calls = _fake({})
+        assert github.lookup(repo=repo, fetch=fetch) is None
+        assert calls == []
+
+    def test_nothing_asked_fetches_nothing(self) -> None:
+        fetch, calls = _fake({})
+        assert github.lookup(fetch=fetch) is None
+        assert calls == []
+
+    def test_a_rate_limited_lookup_is_a_logged_miss(self, caplog) -> None:
+        """A quiet fallback looks like lost access; the log names the status."""
+        limited = urllib.error.HTTPError(BASE, 403, "rate limit", None, None)  # type: ignore[arg-type]
+        fetch, _ = _fake({BASE: limited})
+        with caplog.at_level("INFO", logger="supybot.plugins.LLM.github"):
+            assert github.lookup(repo="o/r", fetch=fetch) is None
+        assert "github repo failed: 403" in caplog.text
+
+
+class TestToken:
+    def _sent_headers(self, mocker, url: str) -> dict[str, str]:
+        urlopen = mocker.patch("urllib.request.urlopen", return_value=_Body(b"{}"))
+        github.http_fetch(url)
+        return dict(urlopen.call_args.args[0].header_items())
+
+    def test_token_goes_to_the_api(self, mocker, monkeypatch) -> None:
+        monkeypatch.setenv("GITHUB_TOKEN", "ghp_example_token_value")
+        headers = self._sent_headers(mocker, f"{BASE}/pulls/1")
+        assert headers["Authorization"] == "Bearer ghp_example_token_value"
+
+    def test_token_never_goes_to_other_hosts(self, mocker, monkeypatch) -> None:
+        monkeypatch.setenv("GITHUB_TOKEN", "ghp_example_token_value")
+        headers = self._sent_headers(mocker, "https://raw.githubusercontent.com/o/r/main/a")
+        assert "Authorization" not in headers
+
+    def test_no_token_sends_no_authorization(self, mocker, monkeypatch) -> None:
+        monkeypatch.delenv("GITHUB_TOKEN", raising=False)
+        headers = self._sent_headers(mocker, f"{BASE}/pulls/1")
+        assert "Authorization" not in headers

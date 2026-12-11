@@ -196,10 +196,10 @@ it is offered depends on the route that handled the message:
 
 | Route | Entry points | Tools offered |
 |-------|--------------|---------------|
-| chat | `@ask`, nick-addressed mentions, PMs | `check_service_status`, `fetch_url`, `generate_image`, `save_memory`, `search_web`; plus the five pending-task tools (`set_reminder`, `schedule_llm_task`, `list_pending_tasks`, `cancel_pending_task`, `cancel_all_pending_tasks`) where `pendingTasksEnabled` is on. Every request also carries `irc_lookup`, `react`, `delete_last_reply`, `notify_when_online`, `set_bot_avatar` (owner only), `make_meme` and `aurora`, plus the bridge pair where the bridge is on. |
-| verse | `@rp`, a live sticky `@rp` session, the one-shot ambient-prose promotion | `fetch_url`, `generate_image`, `save_memory`, `search_web` (4), plus the same per-request extras as chat and the verse tool set |
+| chat | `@ask`, nick-addressed mentions, PMs | `check_service_status`, `fetch_url`, `generate_image`, `github`, `save_memory`, `search_web`; plus the five pending-task tools (`set_reminder`, `schedule_llm_task`, `list_pending_tasks`, `cancel_pending_task`, `cancel_all_pending_tasks`) where `pendingTasksEnabled` is on. Every request also carries `irc_lookup`, `react`, `delete_last_reply`, `notify_when_online`, `set_bot_avatar` (owner only), `make_meme` and `aurora`, plus the bridge pair where the bridge is on. |
+| verse | `@rp`, a live sticky `@rp` session, the one-shot ambient-prose promotion | `fetch_url`, `generate_image`, `github`, `save_memory`, `search_web` (5), plus the same per-request extras as chat and the verse tool set |
 | draw | `@draw` | `generate_image` (1) |
-| remind_action | reminder and scheduled-task fires | all 20, except that reminder fires drop `set_reminder` (19) |
+| remind_action | reminder and scheduled-task fires | all 21, except that reminder fires drop `set_reminder` (20) |
 
 `assistant.py` defines 20 tool schemas, but defining one is not
 advertising it. Ten are hidden from chat and verse because each

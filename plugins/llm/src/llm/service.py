@@ -154,6 +154,10 @@ WEATHER_QUESTION_RE = re.compile(
     r"wind\s*chill)\b",
     re.IGNORECASE,
 )
+# A question about a GitHub project has its own tool, which reads GitHub's API;
+# forcing search_web first on "latest release of x on github" would answer it
+# from whatever page the search found instead.
+GITHUB_QUESTION_RE = re.compile(r"\bgithub\b", re.IGNORECASE)
 
 # Explicit "I want pictures" cues. grok is flaky about calling verse_storybook
 # from prompt guidance alone, and every inline-narrated story already in the
@@ -553,6 +557,7 @@ _READ_ONLY_TOOLS = frozenset(
     {
         "search_web",
         "fetch_url",
+        "github",
         "list_pending_tasks",
         "list_memories",
         "get_usage",
@@ -5357,6 +5362,10 @@ Examples (echo → action_prompt: ""):
                 and not (
                     _has_tool(profile_tools, "weather")
                     and WEATHER_QUESTION_RE.search(prompt) is not None
+                )
+                and not (
+                    _has_tool(profile_tools, "github")
+                    and GITHUB_QUESTION_RE.search(prompt) is not None
                 )
             )
             # verse_storybook only appears in profile_tools on a verse route
