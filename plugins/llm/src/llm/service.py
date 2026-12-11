@@ -3179,6 +3179,19 @@ class LLMService:
                 "Error: The AI provider's credit or spending limit has run out. "
                 "The bot owner needs to top it up."
             )
+        if isinstance(error, provider.ModelNotFoundError):
+            # The body names the model; the channel only needs to know whose
+            # problem it is.
+            self.log.error(
+                "LLM %s: the provider does not know the configured model "
+                "(check assistantModel/memoryModel/verseModel): %s",
+                operation,
+                self._sanitize(str(error))[:300],
+            )
+            return _(
+                "Error: The configured AI model doesn't exist. "
+                "The bot owner needs to fix the model setting."
+            )
         if isinstance(error, provider.AuthenticationError):
             return _("Error: Invalid API key for %s. Please check your configuration.") % operation
         if isinstance(error, provider.ContentPolicyViolationError):

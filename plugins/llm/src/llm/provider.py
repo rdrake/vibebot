@@ -253,6 +253,11 @@ class BadRequestError(ProviderError):
     otherwise). Terminal."""
 
 
+class ModelNotFoundError(BadRequestError):
+    """The provider does not know the model the request named: a typo in a
+    model setting, or a model this key cannot use. Terminal."""
+
+
 class ContentPolicyViolationError(BadRequestError):
     """The provider's moderation rejected the content. For images it rejects
     the generated picture, and a reworded prompt often gets through."""
@@ -303,6 +308,11 @@ def _http_error(status: int, body: str, provider: str) -> ProviderError:
         cls = ContentPolicyViolationError
     elif status in (402, 403) and any(m in lowered for m in _QUOTA_MARKERS):
         cls = QuotaExhaustedError
+    elif status == 404 and "model" in lowered:
+        # xAI: "The model X does not exist or your team ... does not have
+        # access to it" (prod 2026-12-10, a mistyped grok-4.1-non-reasoning).
+        # Anthropic: {"type": "not_found_error", "message": "model: X"}.
+        cls = ModelNotFoundError
     elif status == 429:
         cls = RateLimitError
     elif status in (401, 403):

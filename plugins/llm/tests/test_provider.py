@@ -1067,6 +1067,18 @@ class TestErrors:
             ),
             (401, "{}", provider.AuthenticationError),
             (404, "{}", provider.BadRequestError),
+            (
+                # Prod 2026-12-10: a mistyped model setting.
+                404,
+                '{"code":"Some requested entity was not found","error":"The model '
+                'grok-4.1-non-reasoning does not exist or your team does not have access to it."}',
+                provider.ModelNotFoundError,
+            ),
+            (
+                404,
+                '{"type":"error","error":{"type":"not_found_error","message":"model: claude-nope"}}',
+                provider.ModelNotFoundError,
+            ),
             (408, "{}", provider.BadRequestError),
             (429, "{}", provider.RateLimitError),
             (400, '{"error":"bad aspect ratio"}', provider.BadRequestError),
