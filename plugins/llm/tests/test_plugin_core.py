@@ -1281,6 +1281,36 @@ class TestStartupNotification:
             queued_msg.args[1],
         )
 
+    def test_the_startup_notice_skips_an_owner_named_like_the_bot(
+        self, plugin_with_mocks: tuple, mocker: MockerFixture
+    ) -> None:
+        """An owner account sharing the bot's nick would make the notice a PM
+        to itself, which then came back as a request; the notice goes to the
+        next owner instead, and to nobody when there is none."""
+        from llm import plugin as plugin_module
+
+        plugin, mock_irc = plugin_with_mocks
+        mock_irc.nick = "vibebot"
+
+        mock_ircdb = mocker.MagicMock()
+        original_ircdb = plugin_module.ircdb
+        plugin_module.ircdb = mock_ircdb
+        try:
+            mocker.patch("supybot.schedule.removeEvent")
+            mock_ircdb.users.users.values.return_value = [
+                self._mock_owner_user(mocker, "VibeBot"),
+                self._mock_owner_user(mocker, "rdrake"),
+            ]
+            plugin._send_startup_notification(mock_irc)
+            assert [c.args[0].args[0] for c in mock_irc.queueMsg.call_args_list] == ["rdrake"]
+
+            mock_irc.queueMsg.reset_mock()
+            mock_ircdb.users.users.values.return_value = [self._mock_owner_user(mocker, "vibebot")]
+            plugin._send_startup_notification(mock_irc)
+            mock_irc.queueMsg.assert_not_called()
+        finally:
+            plugin_module.ircdb = original_ircdb
+
     def test_send_startup_notification_handles_no_owner(
         self, plugin_with_mocks: tuple, mocker: MockerFixture
     ) -> None:
