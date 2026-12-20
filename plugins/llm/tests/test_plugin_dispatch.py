@@ -529,6 +529,7 @@ class TestInvalidCommand:
 
         mock_msg = mocker.MagicMock()
         mock_msg.prefix = "usernick!user@host"
+        mock_msg.nick = "usernick"
         mock_msg.args = ("#channel", "hello there")
         mock_msg.time = time.time() + 100  # Future time (not ZNC playback)
         mock_msg.channel = "#channel"
@@ -596,6 +597,28 @@ class TestInvalidCommand:
         plugin.invalidCommand(mock_irc, mock_msg, ["hello", "there"])
 
         plugin.ask.assert_not_called()
+
+    def test_the_bots_own_pm_never_reaches_the_assistant(
+        self, plugin_with_mocks: tuple, mocker: MockerFixture
+    ) -> None:
+        """The startup notice PMed to the bot's own nick came back unlabelled,
+        Owner dispatched it, and the bot answered itself (2026-12-20)."""
+        plugin, mock_irc, mock_msg = plugin_with_mocks
+        mock_irc.nick = "vibebot"
+        mock_msg.prefix = "VibeBot!vibebot@bot.host"
+        mock_msg.nick = "VibeBot"
+        mock_msg.args = ("vibebot", "VibeBot started | 1 channel | 2026-12-20 17:52:08 UTC")
+        mock_msg.channel = None
+
+        mocker.patch("llm.plugin.ircdb.checkCapability", return_value=True)
+        plugin._run_preflight = mocker.MagicMock(
+            return_value=PreflightResult(False, Caller(Identity("vibebot", None), "vibebot"))
+        )
+        plugin._ask_impl = mocker.MagicMock()
+        plugin.invalidCommand(mock_irc, mock_msg, ["VibeBot", "started"])
+
+        plugin._run_preflight.assert_not_called()
+        plugin._ask_impl.assert_not_called()
 
     def test_invalid_command_delegates_to_ask(
         self, plugin_with_mocks: tuple, mocker: MockerFixture

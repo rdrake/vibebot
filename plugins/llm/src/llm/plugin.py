@@ -3596,6 +3596,13 @@ class LLM(callbacks.Plugin):
         if not owners:
             self.log.warning("No bot owner configured, skipping startup notification")
             return
+        # An owner account named like the bot would make this a PM to itself.
+        owners = [name for name in owners if not ircutils.strEqual(name, irc.nick)]
+        if not owners:
+            self.log.warning(
+                "The only bot owner shares the bot's nick, skipping startup notification"
+            )
+            return
 
         owner = owners[0]
         channel_count = len(irc.state.channels)
@@ -4159,6 +4166,13 @@ class LLM(callbacks.Plugin):
         ``assistant_completion`` tool loop.
         """
         if not tokens:
+            return
+
+        # The bot's own lines are never a request. A PM the bot sends to its
+        # own nick (the startup notice, when the owner account shares the
+        # bot's name) comes back as an unlabelled copy that Limnoria
+        # dispatches like anyone's PM, and Owner hands it here.
+        if not msg.prefix or ircutils.strEqual(irc.nick, msg.nick):
             return
 
         # Check if user has ask capability
