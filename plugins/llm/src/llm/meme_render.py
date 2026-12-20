@@ -99,6 +99,16 @@ def _text_size(text: str, font: ImageFont.FreeTypeFont) -> tuple[int, int]:
     return int(width) + stroke, int(height) + stroke
 
 
+def _ink_origin(text: str, font: ImageFont.FreeTypeFont) -> tuple[float, float]:
+    """Where the ink of ``text`` starts, its rows laid end to end as one line.
+
+    Pillow 13's raqm layout refuses a newline in ``getbbox``; a space keeps
+    every row's ink in the measure without adding any of its own.
+    """
+    x_offset, y_offset, _, _ = font.getbbox(text.replace("\n", " "))
+    return x_offset, y_offset
+
+
 def _fit_font(
     name: str, text: str, max_size: tuple[int, int], max_font_size: int
 ) -> ImageFont.FreeTypeFont:
@@ -109,7 +119,7 @@ def _fit_font(
     for size in range(max(MINIMUM_FONT_SIZE, max_font_size), 6, -1):
         font = _font(name, size)
         width, height = _text_size(text, font)
-        x_offset, y_offset, _, _ = font.getbbox(text)
+        x_offset, y_offset = _ink_origin(text, font)
         if width - x_offset <= max_width and height - y_offset <= max_height:
             break
     return font
@@ -161,7 +171,7 @@ def _offset(
     """memegen's draw origin for text centred in the box (negated)."""
     width, height = _text_size(text, font)
     stroke = _stroke_width(font)
-    x_offset, y_offset, _, _ = font.getbbox(text)
+    x_offset, y_offset = _ink_origin(text, font)
     x: float = x_offset - stroke
     y: float = y_offset - stroke
     rows = text.split("\n")
