@@ -109,7 +109,7 @@ Docker keeps the last 30 MB of container output, and drops it whenever an update
 
 ## Housekeeping
 
-The repository ships two maintenance scripts:
+Besides the [nightly backup](#nightly-backup), the repository ships two maintenance scripts:
 
 | Script | Purpose |
 |--------|---------|
@@ -180,7 +180,7 @@ Registry-stored keys were readable by anyone with owner-level `@config` access; 
 
 ## Backup and restore
 
-Nothing backs the bot up automatically. Everything it keeps lives under `/srv/vibebot/config/`:
+Everything the bot keeps lives under `/srv/vibebot/config/`:
 
 | Path | Contents |
 |------|----------|
@@ -191,6 +191,30 @@ Nothing backs the bot up automatically. Everything it keeps lives under `/srv/vi
 | `data/verse/` | One `.db` file per verse-enabled channel |
 | `data/web/llm/` | Pictures and long-answer pages, while `httpRoot` is empty |
 | `data/` (the rest) | Other Limnoria plugins' data |
+
+### Nightly backup
+
+`vibebot-backup.timer` copies every SQLite database under `data/` at 04:30 while the bot runs. Each night makes one compressed file, `/srv/vibebot/backups/vibebot-YYYY-MM-DD.tar.gz`. It does not cover `bot.conf`, `conf/`, `env` or pictures.
+
+It can't fill the disk: only the 14 newest archives stay, and a run that could leave less than 2 GB free stops before it writes anything. A failed run leaves the older archives alone. To change either limit, edit `--keep` or `--min-free-mb` in the service file.
+
+Install it from a clone of the repository:
+
+```bash
+sudo install -d -o vibebot -g vibebot -m 700 /srv/vibebot/backups
+sudo install -m 755 scripts/backup_databases.py /srv/vibebot/
+sudo install -m 644 deploy/vibebot-backup.service deploy/vibebot-backup.timer /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl start vibebot-backup.service
+sudo journalctl -u vibebot-backup -n 5
+sudo systemctl enable --now vibebot-backup.timer
+```
+
+The `start` line makes the first backup at once, and the log should say `Wrote /srv/vibebot/backups/...`. The host needs Python 3.9 or newer.
+
+The archives sit on the same disk as the bot, so they cover a damaged database or a mistake, not a lost server. Copy one elsewhere now and then for that.
+
+### Backing up by hand
 
 The SQLite databases run in WAL mode, so recent writes can sit in the `-wal` file beside each database. A plain `cp` of `LLM.db` from a running bot can miss them or catch a half-written page. Take the copy one of two ways:
 
@@ -214,34 +238,35 @@ sudo systemctl start vibebot-update.timer
 <div markdown>
 **Copy while running**
 
-Use SQLite's online backup for each database, and copy the other files as they are. The bot stays up.
+Start the nightly backup early for the databases, and copy the other files as they are. The bot stays up.
 
 ```bash
-sudo -u vibebot sqlite3 /srv/vibebot/config/data/LLM.db ".backup '/backup/LLM.db'"
+sudo systemctl start vibebot-backup.service
 ```
-
-Without the `sqlite3` tool on the host, Python's standard library does the same:
-
-```bash
-sudo -u vibebot python3 -c "import sqlite3,sys; d=sqlite3.connect(sys.argv[2]); sqlite3.connect(sys.argv[1]).backup(d); d.close()" \
-  /srv/vibebot/config/data/LLM.db /backup/LLM.db
-```
-
-`/backup` must be writable by the `vibebot` account. Repeat for each file in `data/verse/`.
 </div>
 
 </div>
 
-To restore, stop the bot, put the files back under `/srv/vibebot/config/` owned by the `vibebot` account, and delete any `-wal` and `-shm` files left beside a database you replaced. Then start the bot.
+### Restoring
+
+Unpack a nightly archive somewhere private first. It holds a `data/` directory laid out like the bot's own:
+
+```bash
+sudo install -d -m 700 /root/restore
+sudo tar -xzf /srv/vibebot/backups/vibebot-YYYY-MM-DD.tar.gz -C /root/restore
+```
+
+Then [stop the bot](#stopping-the-bot), put the files back under `/srv/vibebot/config/` owned by the `vibebot` account, and delete any `-wal` and `-shm` files left beside a database you replaced. Then start the bot.
 
 ## Uninstalling
 
 ```bash
 sudo systemctl disable --now vibebot-update.timer
-sudo rm /etc/systemd/system/vibebot-update.service /etc/systemd/system/vibebot-update.timer
+sudo systemctl disable --now vibebot-backup.timer
+sudo rm /etc/systemd/system/vibebot-{update,backup}.{service,timer}
 sudo systemctl daemon-reload
 cd /srv/vibebot
 sudo docker compose down
 ```
 
-This leaves `/srv/vibebot/config/` alone, with `bot.conf`, the API keys and all of the bot's data. Delete it only when you are sure you no longer want any of it; [Backup and restore](#backup-and-restore) covers taking a copy first. Pictures and pages in `/var/www/llm`, if you used it, stay behind too, as do the `sudo` rule and the deploy key.
+This leaves `/srv/vibebot/config/` and `/srv/vibebot/backups/` alone, with `bot.conf`, the API keys and all of the bot's data. Delete them only when you are sure you no longer want any of it; [Backup and restore](#backup-and-restore) covers taking a copy first. Pictures and pages in `/var/www/llm`, if you used it, stay behind too, as do the `sudo` rule and the deploy key.

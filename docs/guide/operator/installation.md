@@ -71,6 +71,8 @@ The bot runs as one container from `/srv/vibebot`, and a systemd timer keeps it 
 
     Leave this until the bot works. The timer starts the container if it is stopped. [Operations](operations.md) covers updates in full.
 
+6. **Turn on the [nightly backup](operations.md#nightly-backup)** of the bot's databases.
+
 </div>
 
 The server needs the clone only for these steps.
