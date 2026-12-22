@@ -177,7 +177,7 @@ def render_page(content: str, *, title: str, style: str, image_bases: Sequence[s
 
     # Convert markdown to HTML with syntax highlighting. guess_lang off:
     # fenced blocks still highlight via their language tag, but plain text
-    # and unfenced blocks no longer get speculatively (mis)colourized.
+    # and unfenced blocks are not coloured by a wrong guess.
     md = markdown.Markdown(
         extensions=[
             "fenced_code",

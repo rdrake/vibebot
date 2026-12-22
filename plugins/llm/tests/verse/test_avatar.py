@@ -705,7 +705,7 @@ class TestVerseToolDispatch:
             assert hasattr(result, "content"), name
             payload = json.loads(result.content)
             assert "error" in payload, name
-            assert "opt-in" in payload["error"].lower(), name
+            assert "@verseopt in" in payload["error"].lower(), name
 
     def test_make_verse_denial_handlers_skips_malformed_specs(self) -> None:
         """Malformed schema entries are skipped rather than blowing up — the

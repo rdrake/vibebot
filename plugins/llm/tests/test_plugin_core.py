@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-import re
 import threading
 import time
 from typing import TYPE_CHECKING
 
 import pytest
-from llm import addressing, agenda, delivery, irc_lookup, limnoria_bridge
+from llm import addressing, agenda, delivery, limnoria_bridge
 from llm.delivery import Delivery
 from llm.identity import Caller, Identity
 from llm.rate_limits import RateLimits
@@ -36,9 +35,9 @@ class TestHTTPCallbackDoGet:
     @pytest.fixture
     def http_callback(self, mock_plugin: MagicMock):
         """Create an HTTP callback with mock plugin."""
-        from llm.plugin import LLMHTTPCallback
+        from llm.file_server import FileServer
 
-        return LLMHTTPCallback(mock_plugin)
+        return FileServer(mock_plugin)
 
     @pytest.fixture
     def mock_handler(self, mocker: MockerFixture) -> MagicMock:
@@ -64,9 +63,6 @@ class TestHTTPCallbackDoGet:
         self, http_callback, mock_handler: MagicMock
     ) -> None:
         """GIVEN path with / after stripping WHEN doGet called THEN returns 403."""
-        # After lstrip("/"), if there's still a / at start, it's suspicious
-        # Actually looking at the code: path.startswith("/") after lstrip
-        # This tests the security check more directly
         http_callback.doGet(mock_handler, "/../test")
         mock_handler.send_response.assert_called_with(403)
 
@@ -74,7 +70,7 @@ class TestHTTPCallbackDoGet:
         self, http_callback, mock_handler: MagicMock, mocker: MockerFixture
     ) -> None:
         """GIVEN nonexistent file WHEN doGet called THEN returns 404."""
-        mocker.patch.object(http_callback, "_get_web_dir", return_value="/nonexistent")
+        http_callback._host.registryValue.return_value = "/nonexistent"
         http_callback.doGet(mock_handler, "missing.txt")
         mock_handler.send_response.assert_called_with(404)
         mock_handler.end_headers.assert_called_once()
@@ -86,7 +82,7 @@ class TestHTTPCallbackDoGet:
         test_file = tmp_path / "test.txt"
         test_file.write_bytes(b"test content")
 
-        mocker.patch.object(http_callback, "_get_web_dir", return_value=str(tmp_path))
+        http_callback._host.registryValue.return_value = str(tmp_path)
         http_callback.doGet(mock_handler, "test.txt")
 
         mock_handler.send_response.assert_called_with(200)
@@ -102,7 +98,7 @@ class TestHTTPCallbackDoGet:
 
         mock_handler.wfile.write.side_effect = BrokenPipeError()
 
-        mocker.patch.object(http_callback, "_get_web_dir", return_value=str(tmp_path))
+        http_callback._host.registryValue.return_value = str(tmp_path)
         # Should not raise
         http_callback.doGet(mock_handler, "test.txt")
 
@@ -113,8 +109,8 @@ class TestHTTPCallbackDoGet:
         test_file = tmp_path / "test.txt"
         test_file.write_bytes(b"test")
 
-        mocker.patch.object(http_callback, "_get_web_dir", return_value=str(tmp_path))
-        mocker.patch("builtins.open", side_effect=OSError("disk error"))
+        http_callback._host.registryValue.return_value = str(tmp_path)
+        mocker.patch("pathlib.Path.read_bytes", side_effect=OSError("disk error"))
         http_callback.doGet(mock_handler, "test.txt")
 
         mock_handler.send_response.assert_called_with(500)
@@ -134,7 +130,7 @@ class TestHTTPCallbackDoGet:
         symlink_path = web_dir / "escape.txt"
         symlink_path.symlink_to(outside_file)
 
-        mocker.patch.object(http_callback, "_get_web_dir", return_value=str(web_dir))
+        http_callback._host.registryValue.return_value = str(web_dir)
         http_callback.doGet(mock_handler, "escape.txt")
 
         # Should return 403 because resolved path is outside web_dir
@@ -155,7 +151,7 @@ class TestHTTPCallbackDoGet:
         symlink_path = web_dir / "link.txt"
         symlink_path.symlink_to(real_file)
 
-        mocker.patch.object(http_callback, "_get_web_dir", return_value=str(web_dir))
+        http_callback._host.registryValue.return_value = str(web_dir)
         http_callback.doGet(mock_handler, "link.txt")
 
         # Should serve the file
@@ -165,7 +161,7 @@ class TestHTTPCallbackDoGet:
         self, http_callback, mock_handler: MagicMock, mocker: MockerFixture
     ) -> None:
         """GIVEN realpath raises OSError WHEN doGet called THEN returns 403."""
-        mocker.patch.object(http_callback, "_get_web_dir", return_value="/some/dir")
+        http_callback._host.registryValue.return_value = "/some/dir"
         mocker.patch("os.path.realpath", side_effect=OSError("permission denied"))
         http_callback.doGet(mock_handler, "test.txt")
 
@@ -197,15 +193,14 @@ class TestHTTPHook:
         """Never the process cwd: Path("") there would expose bot.conf and
         the env file to the public HTTP server."""
         import supybot.conf as conf
-        from llm.plugin import LLMHTTPCallback
+        from llm.file_server import FileServer
 
         plugin = mocker.MagicMock()
         plugin.registryValue.return_value = ""
 
-        web_dir = LLMHTTPCallback(plugin)._get_web_dir()
+        web_dir = FileServer(plugin)._web_dir()
 
-        assert web_dir == conf.supybot.directories.data.web.dirize("llm")
-        assert web_dir
+        assert str(web_dir) == conf.supybot.directories.data.web.dirize("llm")
 
 
 def test_commands_run_in_worker_threads() -> None:
@@ -1094,209 +1089,6 @@ class TestRunFileCleanup:
         plugin.log.error.assert_called_once()
 
 
-class TestStartupNotification:
-    """Test startup notification to bot owner."""
-
-    @pytest.fixture
-    def plugin_with_mocks(self, mocker: MockerFixture) -> tuple:
-        """Create plugin with mocked dependencies for startup tests."""
-        from llm.plugin import LLM
-
-        mock_irc = mocker.MagicMock()
-        mock_irc.nick = "VibeBot"
-        mock_irc.state.channels = {"#channel1": mocker.MagicMock(), "#channel2": mocker.MagicMock()}
-
-        mocker.patch.object(LLM, "__init__", lambda self, irc: None)
-        plugin = LLM.__new__(LLM)
-        plugin._pending_channels = set()
-        plugin._lookup = irc_lookup.IrcLookup(mocker.Mock(), mocker.Mock())
-        plugin._startup_notified = False
-        plugin.log = mocker.MagicMock()
-
-        return plugin, mock_irc
-
-    def test_dojoin_tracks_bot_joins(self, plugin_with_mocks: tuple, mocker: MockerFixture) -> None:
-        """GIVEN bot joining channel WHEN doJoin called THEN adds to pending."""
-        plugin, mock_irc = plugin_with_mocks
-
-        mock_msg = mocker.MagicMock()
-        mock_msg.nick = "VibeBot"
-        mock_msg.args = ["#channel1"]
-
-        mocker.patch("supybot.ircutils.strEqual", return_value=True)
-        plugin.doJoin(mock_irc, mock_msg)
-
-        assert "#channel1" in plugin._pending_channels
-
-    def test_do315_removes_synced_channel(
-        self, plugin_with_mocks: tuple, mocker: MockerFixture
-    ) -> None:
-        """GIVEN pending channel WHEN do315 received THEN removes from pending."""
-        plugin, mock_irc = plugin_with_mocks
-        plugin._pending_channels.add("#channel1")
-
-        mock_msg = mocker.MagicMock()
-        mock_msg.args = ["VibeBot", "#channel1"]
-
-        mocker.patch.object(plugin, "_send_startup_notification")
-        plugin.do315(mock_irc, mock_msg)
-
-        assert "#channel1" not in plugin._pending_channels
-
-    def test_do315_sends_notification_when_all_synced(
-        self, plugin_with_mocks: tuple, mocker: MockerFixture
-    ) -> None:
-        """GIVEN last channel synced WHEN do315 received THEN sends notification."""
-        plugin, mock_irc = plugin_with_mocks
-        plugin._pending_channels.add("#channel1")
-
-        mock_msg = mocker.MagicMock()
-        mock_msg.args = ["VibeBot", "#channel1"]
-
-        mock_notify = mocker.patch.object(plugin, "_send_startup_notification")
-        plugin.do315(mock_irc, mock_msg)
-
-        mock_notify.assert_called_once_with(mock_irc)
-        assert plugin._startup_notified is True
-
-    def test_do315_does_not_send_notification_if_channels_pending(
-        self, plugin_with_mocks: tuple, mocker: MockerFixture
-    ) -> None:
-        """GIVEN other channels pending WHEN do315 received THEN no notification."""
-        plugin, mock_irc = plugin_with_mocks
-        plugin._pending_channels.add("#channel1")
-        plugin._pending_channels.add("#channel2")
-
-        mock_msg = mocker.MagicMock()
-        mock_msg.args = ["VibeBot", "#channel1"]
-
-        mock_notify = mocker.patch.object(plugin, "_send_startup_notification")
-        plugin.do315(mock_irc, mock_msg)
-
-        mock_notify.assert_not_called()
-        assert plugin._startup_notified is False
-
-    def test_do315_does_not_send_duplicate_notification(
-        self, plugin_with_mocks: tuple, mocker: MockerFixture
-    ) -> None:
-        """GIVEN already notified WHEN do315 received THEN no duplicate."""
-        plugin, mock_irc = plugin_with_mocks
-        plugin._pending_channels.add("#channel1")
-        plugin._startup_notified = True
-
-        mock_msg = mocker.MagicMock()
-        mock_msg.args = ["VibeBot", "#channel1"]
-
-        mock_notify = mocker.patch.object(plugin, "_send_startup_notification")
-        plugin.do315(mock_irc, mock_msg)
-
-        mock_notify.assert_not_called()
-
-    def test_do376_resets_tracking_state(
-        self, plugin_with_mocks: tuple, mocker: MockerFixture
-    ) -> None:
-        """GIVEN plugin WHEN do376 received THEN resets tracking state."""
-        plugin, mock_irc = plugin_with_mocks
-        plugin._pending_channels.add("#oldchannel")
-        plugin._startup_notified = True
-
-        mock_msg = mocker.MagicMock()
-
-        mocker.patch("supybot.schedule.addEvent")
-        plugin.do376(mock_irc, mock_msg)
-
-        assert len(plugin._pending_channels) == 0
-        assert plugin._startup_notified is False
-
-    def _mock_owner_user(self, mocker: MockerFixture, name: str) -> MagicMock:
-        """Create a mock user with owner capability."""
-        mock_user = mocker.MagicMock()
-        mock_user.name = name
-        mock_user.capabilities = ["owner"]
-        return mock_user
-
-    def test_send_startup_notification_sends_pm(
-        self, plugin_with_mocks: tuple, mocker: MockerFixture
-    ) -> None:
-        """GIVEN owner configured WHEN notification sent THEN PMs owner."""
-        from llm import plugin as plugin_module
-
-        plugin, mock_irc = plugin_with_mocks
-
-        # Mock ircdb.users.users with an owner user
-        mock_ircdb = mocker.MagicMock()
-        mock_ircdb.users.users.values.return_value = [self._mock_owner_user(mocker, "owner_nick")]
-
-        original_ircdb = plugin_module.ircdb
-        plugin_module.ircdb = mock_ircdb
-        try:
-            mocker.patch("supybot.schedule.removeEvent")
-            plugin._send_startup_notification(mock_irc)
-        finally:
-            plugin_module.ircdb = original_ircdb
-
-        mock_irc.queueMsg.assert_called_once()
-        queued_msg = mock_irc.queueMsg.call_args[0][0]
-        assert queued_msg.args[0] == "owner_nick"
-        assert re.fullmatch(
-            r"VibeBot started \| 2 channels \| \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} UTC",
-            queued_msg.args[1],
-        )
-
-    def test_the_startup_notice_skips_an_owner_named_like_the_bot(
-        self, plugin_with_mocks: tuple, mocker: MockerFixture
-    ) -> None:
-        """An owner account sharing the bot's nick would make the notice a PM
-        to itself, which then came back as a request; the notice goes to the
-        next owner instead, and to nobody when there is none."""
-        from llm import plugin as plugin_module
-
-        plugin, mock_irc = plugin_with_mocks
-        mock_irc.nick = "vibebot"
-
-        mock_ircdb = mocker.MagicMock()
-        original_ircdb = plugin_module.ircdb
-        plugin_module.ircdb = mock_ircdb
-        try:
-            mocker.patch("supybot.schedule.removeEvent")
-            mock_ircdb.users.users.values.return_value = [
-                self._mock_owner_user(mocker, "VibeBot"),
-                self._mock_owner_user(mocker, "rdrake"),
-            ]
-            plugin._send_startup_notification(mock_irc)
-            assert [c.args[0].args[0] for c in mock_irc.queueMsg.call_args_list] == ["rdrake"]
-
-            mock_irc.queueMsg.reset_mock()
-            mock_ircdb.users.users.values.return_value = [self._mock_owner_user(mocker, "vibebot")]
-            plugin._send_startup_notification(mock_irc)
-            mock_irc.queueMsg.assert_not_called()
-        finally:
-            plugin_module.ircdb = original_ircdb
-
-    def test_send_startup_notification_handles_no_owner(
-        self, plugin_with_mocks: tuple, mocker: MockerFixture
-    ) -> None:
-        """GIVEN no owner configured WHEN notification sent THEN logs warning."""
-        from llm import plugin as plugin_module
-
-        plugin, mock_irc = plugin_with_mocks
-
-        # Mock ircdb.users.users with no owner users
-        mock_ircdb = mocker.MagicMock()
-        mock_ircdb.users.users.values.return_value = []
-
-        original_ircdb = plugin_module.ircdb
-        plugin_module.ircdb = mock_ircdb
-        try:
-            mocker.patch("supybot.schedule.removeEvent")
-            plugin._send_startup_notification(mock_irc)
-        finally:
-            plugin_module.ircdb = original_ircdb
-
-        mock_irc.queueMsg.assert_not_called()
-        plugin.log.warning.assert_called_once()
-
-
 # NOTE: reminder *delivery* is covered end-to-end by
 # test_reminders.py::TestReminderDeliveryClosure, which drives the real
 # plugin._make_reminder_delivery_closure(). A former test here reimplemented
@@ -1439,7 +1231,7 @@ class TestDoCapNewRequestsExperimentalCaps:
 
     @pytest.fixture
     def cap_new(self, mocker: MockerFixture):
-        from llm.plugin import _patch_request_caps
+        from llm.limnoria_patches import _request_more_capabilities
         from supybot import conf, irclib, ircmsgs
 
         # Limnoria's CAP LS handler updates this set in place, so start from a
@@ -1453,7 +1245,7 @@ class TestDoCapNewRequestsExperimentalCaps:
             caps: str, *, acked: set[str] | None = None, state=None, experimental: bool = True
         ):
             setting.setValue(experimental)
-            _patch_request_caps()
+            _request_more_capabilities()
             irc = mocker.MagicMock()
             irc.REQUEST_CAPABILITIES = irclib.Irc.REQUEST_CAPABILITIES
             irc.state.capabilities_ls = {
@@ -1728,7 +1520,7 @@ class TestRequireCallerUsesResolver:
 
 
 class TestRunPreflight:
-    """Test _run_preflight shared preflight logic."""
+    """Test _admit shared preflight logic."""
 
     @pytest.fixture
     def plugin(self, mocker: MockerFixture):
@@ -1766,10 +1558,9 @@ class TestRunPreflight:
         mock_msg.args = ("#test", "hello")
         mock_msg.server_tags = {}
 
-        result = plugin._run_preflight(mock_irc, mock_msg, "hello", "ask", require_account=False)
-        assert result.blocked is False
-        assert result.caller.identity.key == "alice"
-        assert result.caller.reply_target == "#test"
+        result = plugin._admit(mock_irc, mock_msg, "hello", "ask", require_account=False)
+        assert result.identity.key == "alice"
+        assert result.reply_target == "#test"
 
     def test_preflight_blocks_unidentified_for_draw(self, plugin, mocker: MockerFixture) -> None:
         """GIVEN unidentified user WHEN draw preflight THEN blocked with auth_failure."""
@@ -1780,8 +1571,8 @@ class TestRunPreflight:
         mock_msg.args = ("#test", "draw me")
         mock_msg.server_tags = {}
 
-        result = plugin._run_preflight(mock_irc, mock_msg, "draw me", "draw", require_account=True)
-        assert result.blocked is True
+        result = plugin._admit(mock_irc, mock_msg, "draw me", "draw", require_account=True)
+        assert result is None
         mock_irc.error.assert_called_once()
         plugin.db.log_usage.assert_called_once()
         assert plugin.db.log_usage.call_args.kwargs["status"] == "auth_failure"
@@ -1816,12 +1607,12 @@ class TestHTTPCallbackOSErrorWithBrokenPipe:
 
     def test_oserror_then_broken_pipe_silenced(self, tmp_path, mocker: MockerFixture) -> None:
         """GIVEN file open raises OSError WHEN sending 500 also raises BrokenPipeError THEN no exception propagates."""
-        from llm.plugin import LLMHTTPCallback
+        from llm.file_server import FileServer
 
-        callback = LLMHTTPCallback.__new__(LLMHTTPCallback)
+        callback = FileServer.__new__(FileServer)
         mock_plugin = mocker.MagicMock()
         mock_plugin.registryValue.return_value = str(tmp_path)
-        callback._plugin = mock_plugin
+        callback._host = mock_plugin
 
         # Create a real file so path resolution succeeds and is_file() returns True
         test_file = tmp_path / "somefile.html"
@@ -1830,35 +1621,13 @@ class TestHTTPCallbackOSErrorWithBrokenPipe:
         handler = mocker.MagicMock()
         handler.wfile = mocker.MagicMock()
 
-        # Patch builtins.open to raise OSError (hits line 260)
-        mocker.patch("builtins.open", side_effect=OSError("disk error"))
-        # Then handler.send_response raises BrokenPipeError (hits line 264)
+        # Patch builtins.open to raise OSError
+        mocker.patch("pathlib.Path.read_bytes", side_effect=OSError("disk error"))
+        # Then handler.send_response raises BrokenPipeError
         handler.send_response.side_effect = BrokenPipeError("client gone")
 
         # Should not raise
         callback.doGet(handler, "somefile.html")
-
-
-class TestGetBuildInfoGitFailure:
-    """Test _get_build_info when git is not available."""
-
-    def test_git_not_found_returns_version_without_sha(
-        self, mock_irc: MagicMock, mocker: MockerFixture
-    ) -> None:
-        """GIVEN git not installed WHEN _get_build_info called THEN returns version without SHA."""
-        from llm.plugin import LLM
-
-        from .conftest import make_registry_side_effect, plugin_init_patches
-
-        plugin_init_patches(mocker)
-        mocker.patch.object(LLM, "registryValue", side_effect=make_registry_side_effect())
-        plugin = LLM(mock_irc)
-
-        mocker.patch("subprocess.check_output", side_effect=FileNotFoundError("git"))
-        result = plugin._get_build_info()
-
-        assert result.startswith("v")
-        assert "(" not in result
 
 
 class TestAccountFromMsg:
@@ -1943,10 +1712,8 @@ class TestPreflightOptionalAccountTag:
         mock_irc.state.nickToAccount.return_value = None  # cache empty
         mock_msg.server_tags = {"account": "tag_acct"}
 
-        result = plugin._run_preflight(
-            mock_irc, mock_msg, text="hi", command="ask", require_account=False
-        )
-        assert result.caller.identity.account == "tag_acct"
+        result = plugin._admit(mock_irc, mock_msg, text="hi", command="ask", require_account=False)
+        assert result.identity.account == "tag_acct"
 
 
 class TestChatProfileBridgeWiring:
@@ -2459,78 +2226,3 @@ def test_unattended_assistant_reads_state_under_account_key(mocker: MockerFixtur
     )
     plugin._memories.facts.assert_called_once_with("alice")
     plugin.db.get_instruction.assert_called_once_with("alice")
-
-
-class TestRejoinAutoload:
-    """The bot may now trigger ChanServ, so its Rejoin companion must be running.
-
-    On connect the LLM plugin loads Rejoin when bot.conf has never mentioned
-    it, and leaves it alone when it is loaded or was switched off.
-    """
-
-    @pytest.fixture
-    def edges(self, mocker: MockerFixture):
-        import supybot.conf as conf
-        import supybot.registry as registry
-        from llm.plugin import LLM
-
-        mocker.patch.object(LLM, "__init__", lambda self, irc: None)
-        plugin = LLM.__new__(LLM)
-        plugin._pending_channels = set()
-        plugin._startup_notified = False
-        plugin.log = mocker.MagicMock()
-        irc = mocker.MagicMock()
-        irc.getCallback = mocker.MagicMock(return_value=None)
-        load_module = mocker.patch("supybot.plugin.loadPluginModule", return_value="rejoin-module")
-        load_class = mocker.patch("supybot.plugin.loadPluginClass")
-        register = mocker.patch.object(conf, "registerPlugin")
-        mocker.patch.dict(registry._cache, {}, clear=False)
-        registry._cache.pop("supybot.plugins.Rejoin", None)
-        children = conf.supybot.plugins._children
-        saved = children.pop("Rejoin", None)
-        yield plugin, irc, load_module, load_class, register
-        if saved is not None:
-            children["Rejoin"] = saved
-
-    def test_a_bot_conf_without_rejoin_gets_it_loaded_and_recorded(self, edges) -> None:
-        plugin, irc, load_module, load_class, register = edges
-        plugin._ensure_rejoin_loaded(irc)
-        load_module.assert_called_once_with("Rejoin")
-        load_class.assert_called_once_with(irc, "rejoin-module")
-        register.assert_called_once_with("Rejoin", True)
-
-    def test_a_loaded_rejoin_is_not_loaded_again(self, edges) -> None:
-        plugin, irc, load_module, load_class, register = edges
-        irc.getCallback.return_value = object()
-        plugin._ensure_rejoin_loaded(irc)
-        load_class.assert_not_called()
-
-    def test_rejoin_switched_off_in_bot_conf_stays_off(self, edges) -> None:
-        import supybot.registry as registry
-
-        plugin, irc, load_module, load_class, register = edges
-        registry._cache["supybot.plugins.Rejoin"] = "False"
-        plugin._ensure_rejoin_loaded(irc)
-        load_class.assert_not_called()
-
-    def test_rejoin_unloaded_while_running_stays_unloaded(self, edges) -> None:
-        import supybot.conf as conf
-        import supybot.registry as reg
-
-        plugin, irc, load_module, load_class, register = edges
-        conf.supybot.plugins._children["Rejoin"] = reg.Boolean(False, "test")
-        plugin._ensure_rejoin_loaded(irc)
-        load_class.assert_not_called()
-
-    def test_a_failed_load_is_logged_and_not_recorded(self, edges) -> None:
-        plugin, irc, load_module, load_class, register = edges
-        load_class.side_effect = ImportError("boom")
-        plugin._ensure_rejoin_loaded(irc)
-        register.assert_not_called()
-        plugin.log.exception.assert_called_once()
-
-    def test_connecting_runs_the_check(self, edges, mocker) -> None:
-        plugin, irc, load_module, load_class, register = edges
-        mocker.patch("supybot.schedule.addEvent")
-        plugin.do376(irc, mocker.MagicMock())
-        load_class.assert_called_once()

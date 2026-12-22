@@ -32,9 +32,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-# Route profile identifiers. These were originally declared in
-# ``assistant.py``; this module is now the definition site and
-# ``assistant.py`` re-imports them. The string values match the keys in
+# Route profile identifiers. The string values match the keys in
 # :data:`PROFILES`, in ``prompts.PROMPTS`` for the framework prompts,
 # and in the ``visible_in`` sets on ``assistant.ASSISTANT_TOOL_SPECS``.
 PROFILE_CHAT = "chat"
@@ -47,9 +45,7 @@ PROFILE_REMIND_ACTION = "remind_action"
 class Profile:
     """Bundle of per-mode configuration for an assistant chat-loop request.
 
-    One :class:`Profile` per ``route_profile`` string. Collapses the
-    route-keyed lookups previously scattered across
-    ``service.assistant_completion`` into a single named record.
+    One :class:`Profile` per ``route_profile`` string.
 
     Fields:
         id: Route identifier. Must equal the dict key in :data:`PROFILES`

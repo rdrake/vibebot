@@ -41,10 +41,6 @@ def format_outcome(
     """Render a single human-readable line covering both compaction and
     (optional) aging counts.
 
-    The two halves used to be separate INFO log records — operators had
-    to correlate them by channel name. Folding them into one message
-    keeps a daily-pass channel summary on a single line.
-
     ``ao=None`` is for callers (``@versecompact``) that compact one
     channel without running aging; the aged clause is omitted.
     """

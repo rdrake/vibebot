@@ -197,10 +197,8 @@ class VerseEngine:
         4. The caller must have an avatar in the verse.
         5. Roleplay is entered EXPLICITLY (``force_roleplay=True``: the @rp
            command, a live sticky @rp session, or the one-shot ambient-prose
-           promotion) — a bare keyword/entity mention no longer arms roleplay
-           mode on its own. Mentions instead inject canon *facts* into the chat
-           turn (see :meth:`context_for`). This separates the canon layer
-           (read/write, cheap) from the roleplay persona (explicit, heavy).
+           promotion). Mentioning a name from the story only adds what is
+           known of it to a chat turn (see :meth:`context_for`).
         """
         if not ircutils.isChannel(channel) or not self._host.registryValue("verseEnabled", channel):
             return None

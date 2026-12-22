@@ -462,12 +462,10 @@ def strip_image_failures(
     return _strip_assistant_turns(history, is_image_failure)
 
 
-# Internal bookkeeping markers that some routes used to store in place of the
-# reply the user actually saw: "[Generated image: <url>]", "[Video job: …]".
-# Nothing writes them any more, but they are sitting in every conversation and
-# channel window that predates that change, where a non-reasoning model reads
-# them as the house style for answering a media request and copies one out of
-# its history instead of answering.
+# Markers that older versions stored in place of the reply the user saw:
+# "[Generated image: <url>]", "[Video job: …]". Nothing writes them any more,
+# but stored conversations still hold them, and a model that sees one in its
+# history copies it instead of answering.
 _JOB_MARKER_RE = re.compile(
     r"\[\s*(?:video\s+job|generated\s+image|image|video)\s*:[^\]]*\]",
     re.IGNORECASE,
@@ -775,14 +773,9 @@ def strip_degraded(
 # merely thematic reply (sharing a couple of words) stays under the
 # threshold.
 #
-# There used to be a five-word floor here, so short functional answers
-# ("Done.") could recur unjudged. It cost more than it saved. It hid a
-# three-word image-failure report well enough that a whole separate guard had
-# to be written to catch it (see _IMAGE_FAILURE_RE), and it hid "fc42, you
-# absolute wanker." — four words — which then went out nine times in ninety
-# seconds (#afternet, 2026-08-24 21:48). What it bought was one avoided retry
-# on a repeated "Done."; what it cost was every short stuck record the bot
-# has ever had. Judge everything; a wasted re-roll is cheaper than a parrot.
+# Short replies are judged too. Sparing them would save one retry on a repeated
+# "Done."; one four-word insult that was spared went out nine times in ninety
+# seconds.
 _REPEAT_OVERLAP_THRESHOLD = 0.6
 _MAX_REPEAT_RETRIES = 1
 REPEAT_RETRY_NUDGE = (

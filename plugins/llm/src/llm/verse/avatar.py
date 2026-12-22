@@ -89,7 +89,7 @@ def make_verse_tool_specs(*, max_actors: int = 8, storybook: bool = False) -> li
     """Return OpenAI-format tool specs for the five verse tools.
 
     The tools are model-callable but only meaningful when the @ask path
-    is verse-routed (see plugin._verse_route_for + C7d dispatch).
+    is verse-routed (see ``VerseEngine.route_for``).
 
     ``max_actors`` controls the JSON-schema ``maxItems`` on
     ``verse_record.actors`` so the model is told the per-call cap up
@@ -816,7 +816,7 @@ def dispatch_verse_edit(store, *, op, payload, authorized, account):
 
 
 # ---------------------------------------------------------------------------
-# C7d: verse tool dispatch
+# Verse tool dispatch
 # ---------------------------------------------------------------------------
 
 
@@ -842,8 +842,8 @@ def dispatch_verse_tool_call(
     returns ``ok=False`` without raising.  Call order is the caller's
     responsibility.
 
-    This function is the core of C7d's failure-handling contract:
-    - B2-level business failures (bad move target) are handled INSIDE
+    Failures are handled at two levels:
+    - Failures within the story (bad move target) are handled INSIDE
       verse_act and return normally (event row written).
     - Exception-level failures (retired avatar, DB gone) are caught here
       and logged at WARNING; no event row is written.
@@ -1045,14 +1045,12 @@ def make_verse_denial_handlers(
     can be unavailable, because this call site cannot tell them apart: the
     speaker may not have joined the verse, or they may have joined and simply
     be on an ordinary chat turn (the live handlers are only wired on a
-    roleplay route). The message used to assert the first reason alone, which
-    sent opted-in users off to re-run @verse opt-in and never mentioned the
-    route that actually works.
+    roleplay route).
     """
     message = (
         "This verse tool is not available on this turn, for one of two "
         "reasons. Either the speaker has not joined the forest-verse on this "
-        "channel (they opt in with: @verse opt-in <persona>), or they have "
+        "channel (they join with: @verseopt in), or they have "
         "joined but this is an ordinary chat turn — the verse tools only run "
         "on the roleplay route (@rp <text>), and canon edits can also be made "
         "directly with the @versedit command. Say which applies, suggest the "

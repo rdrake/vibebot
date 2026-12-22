@@ -18,7 +18,7 @@ from llm.assistant import (
     get_tools_for_profile,
 )
 from llm.identity import Caller, Identity
-from llm.plugin import LLM, PreflightResult
+from llm.plugin import LLM
 from llm.profile import PROFILE_CHAT, PROFILE_REMIND_ACTION
 from llm.prompts import CHAT_SYSTEM_PROMPT, PENDING_TASKS_GUIDANCE
 from llm.reply_guards import (
@@ -3284,9 +3284,7 @@ class TestInvalidCommandRouting:
         msg.args = ["#test"]
 
         plugin.answers._answer = mocker.MagicMock()
-        plugin._run_preflight = mocker.MagicMock(
-            return_value=PreflightResult(False, Caller(Identity("testuser", None), "#test"))
-        )
+        plugin._admit = mocker.MagicMock(return_value=Caller(Identity("testuser", None), "#test"))
 
         mocker.patch("llm.plugin.ircdb.checkCapability", return_value=True)
         plugin._is_old_message = mocker.MagicMock(return_value=False)
@@ -3342,10 +3340,8 @@ class TestInvalidCommandRouting:
         mocker.patch("llm.plugin.world.SupyThread", _FakeThread)
         plugin.answers.ask = mocker.MagicMock()
 
-        preflight = PreflightResult(False, Caller(Identity("u", None), "#c"))
-        plugin._dispatch_addressed_async(
-            mock_irc, msg, "hi there", preflight, entry_route="addressed"
-        )
+        caller = Caller(Identity("u", None), "#c")
+        plugin._dispatch_addressed_async(mock_irc, msg, "hi there", caller, entry_route="addressed")
 
         # Created as a started daemon thread; dispatch has NOT run inline on
         # the calling (driver) thread.
@@ -3380,8 +3376,8 @@ class TestInvalidCommandRouting:
         plugin.answers.ask = mocker.MagicMock()
         plugin._llm_executor = mocker.MagicMock(closing=True)
 
-        preflight = PreflightResult(False, Caller(Identity("u", None), "#c"))
-        plugin._dispatch_addressed_async(mock_irc, msg, "hi", preflight, entry_route="addressed")
+        caller = Caller(Identity("u", None), "#c")
+        plugin._dispatch_addressed_async(mock_irc, msg, "hi", caller, entry_route="addressed")
 
         captured["target"]()  # run the worker
         plugin.answers.ask.assert_not_called()
@@ -3393,8 +3389,6 @@ class TestInvalidCommandRouting:
         get a dispatch. In a PM msg.args[0] is the bot's own nick, so keying
         the filter on it put every PM sender in one bucket; the reply target
         is the sender."""
-        from llm.plugin import PreflightResult
-
         started: list[str] = []
 
         class _FakeThread:
@@ -3407,8 +3401,8 @@ class TestInvalidCommandRouting:
         mocker.patch("llm.plugin.world.SupyThread", _FakeThread)
         for nick in ("alice", "bob", "alice"):
             msg = mocker.MagicMock(nick=nick)
-            preflight = PreflightResult(blocked=False, caller=Caller(Identity(nick, None), None))
-            plugin._dispatch_addressed_async(mock_irc, msg, "hi", preflight, entry_route="pm")
+            caller = Caller(Identity(nick, None), None)
+            plugin._dispatch_addressed_async(mock_irc, msg, "hi", caller, entry_route="pm")
 
         # alice, bob; alice's repeat is the duplicate.
         assert len(started) == 2

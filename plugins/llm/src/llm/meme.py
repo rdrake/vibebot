@@ -26,6 +26,7 @@ from typing import Any
 from .json_reply import extract_json_object
 from .meme_render import FONT_FILES, TOP_BOTTOM, Box, Slot
 from .meme_topics import PICTURE_SLOT
+from .safe_fetch import validate_external_url
 
 # A caption past this length renders as unreadable four-point text anyway.
 MAX_CAPTION_CHARS = 200
@@ -88,8 +89,6 @@ def is_http_url(text: str) -> bool:
 
 
 def _safe_background(url: str) -> bool:
-    from .safe_fetch import validate_external_url
-
     return is_http_url(url) and validate_external_url(url)
 
 

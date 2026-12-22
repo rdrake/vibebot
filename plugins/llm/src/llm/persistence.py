@@ -368,14 +368,8 @@ class LLMDatabase:
             conn.commit()
 
         if current_version < 12:
-            # B0.5 strategy: graceful degradation. Existing rows have NULL
-            # recurrence_seconds/recurrence_rrule and watch_mode=0; the
-            # legacy LLM-tool reschedule path keeps them firing via
-            # parenthetical parsing in action_prompt until they exhaust
-            # naturally. New rows populate the structured columns directly
-            # (B2 parser, B4 mechanical reschedule). The 30-day chain TTL
-            # is also retired here — the 50-fire chain_position cap remains
-            # the sole runaway guard.
+            # Recurrence in columns of its own. Rows from before have NULL
+            # there and their recurrence written into action_prompt.
             self._drop_column_if_present(conn, "reminders", "chain_started_at")
             self._add_column_if_missing(
                 conn, "reminders", "recurrence_seconds", "recurrence_seconds INTEGER"
@@ -389,7 +383,6 @@ class LLMDatabase:
             conn.commit()
 
         if current_version < 13:
-            # Task 3 (Limnoria bridge Phase 2): native LLM tool
             # ``schedule_llm_task`` and friends. One row per active
             # schedule. Persists wire-format msg so the fire closure can
             # rebuild a fresh IrcMsg without relying on pickle (msg.tags
@@ -423,10 +416,8 @@ class LLMDatabase:
             conn.commit()
 
         if current_version < 14:
-            # Phase 2 follow-up B: optional cross-target delivery for
-            # scheduled tasks. NULL = deliver to the originating channel
-            # (legacy behavior); non-empty string = override target nick or
-            # channel.
+            # Where a scheduled task answers: a nick or channel, or NULL for
+            # the channel it was set in.
             self._add_column_if_missing(
                 conn, "scheduled_llm_tasks", "reply_target", "reply_target TEXT"
             )
@@ -454,9 +445,8 @@ class LLMDatabase:
 
         if current_version < 16:
             # Avatar persona is the verse-only counterpart to
-            # user_instructions. Split out so a user's @instruct (which
-            # shapes %ask everywhere) no longer bleeds into the verse
-            # system prompt. See @avatar / _verse_route_for in plugin.py.
+            # user_instructions, kept apart so that a user's @instruct,
+            # which shapes @ask everywhere, stays out of the verse prompt.
             conn.executescript("""
                 CREATE TABLE IF NOT EXISTS user_avatar_personas (
                     nick TEXT PRIMARY KEY,

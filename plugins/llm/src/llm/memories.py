@@ -253,11 +253,7 @@ def extract_memories(
     """
     # Per-user state (known facts, pending candidates) lives in the user
     # message so the system prompt stays byte-identical across every call.
-    # The xAI prefix cache keys off the leading bytes; previously the
-    # appended existing/candidates sections varied per call and kept
-    # ``cached_tokens`` pinned at the ~64-token provider baseline. With
-    # the constant system prompt, follow-up extractions can actually hit
-    # the cache.
+    # A provider's prefix cache matches from the first byte on.
     candidate_count = 0
     user_sections: list[str] = []
     if existing_memories:
