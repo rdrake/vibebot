@@ -778,6 +778,28 @@ class TestStripNickAddress:
 
         assert LLM._strip_nick_address("bot", "bot!") is None
 
+    @pytest.mark.parametrize(
+        ("line", "asked"),
+        [
+            ("bot? you there", "you there"),
+            ("bot! help", "help"),
+            ("bot?!, help", "help"),
+            ("what do you think @bot", "what do you think"),
+            ("what do you think, @bot?", "what do you think"),
+            ("@bot hello", "hello"),
+        ],
+    )
+    def test_punctuation_or_an_at_sign_on_the_nick_still_addresses(self, line, asked) -> None:
+        from llm.plugin import LLM
+
+        assert LLM._strip_nick_address("bot", line) == asked
+
+    @pytest.mark.parametrize("line", ["bot?", "@bot", "bot?you there", "mail me@bot", "bot's idea"])
+    def test_a_bare_nick_or_part_of_a_word_does_not_address(self, line) -> None:
+        from llm.plugin import LLM
+
+        assert LLM._strip_nick_address("bot", line) is None
+
 
 class TestSafeQueue:
     def test_safe_queue_drops_when_closing(self, plugin_env, mocker) -> None:
