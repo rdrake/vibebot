@@ -123,7 +123,7 @@ class TestUsageExtraction:
 
     def test_image_result_has_usage_fields(self) -> None:
         """GIVEN ImageResult WHEN created with usage THEN fields accessible."""
-        from llm.service import ImageResult
+        from llm.artist import ImageResult
 
         result = ImageResult(
             content="http://example.com/img.png",
@@ -137,7 +137,7 @@ class TestUsageExtraction:
 
     def test_image_result_defaults(self) -> None:
         """GIVEN ImageResult WHEN created with just content THEN defaults to zero."""
-        from llm.service import ImageResult
+        from llm.artist import ImageResult
 
         result = ImageResult(content="error message")
         assert result.prompt_tokens == 0

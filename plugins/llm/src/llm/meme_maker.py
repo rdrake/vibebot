@@ -26,9 +26,10 @@ if TYPE_CHECKING:
 
     from PIL import Image
 
+    from .artist import MemePicture
     from .identity import Caller
     from .persistence import LLMDatabase
-    from .service import LLMService, MemePicture
+    from .service import LLMService
 
 _ = PluginInternationalization("LLM")
 
@@ -375,7 +376,7 @@ class MemeMaker:
         def one(drawing: str) -> MemePicture:
             width, height = meme_render.slot_size(base, template.slots[first_slot[drawing]])
             ratio = meme.nearest_aspect_ratio(width, height)
-            return self._host.llm_service.image_generate(drawing, aspect_ratio=ratio)
+            return self._host.llm_service.artist.picture(drawing, aspect_ratio=ratio)
 
         unique = list(first_slot)
         workers = min(PICTURE_WORKERS, len(unique))
@@ -418,7 +419,7 @@ class MemeMaker:
         own row goes into the usage table under the edit model, beside the
         $0 render row, at what xAI reported (or the list price).
         """
-        result = self._host.llm_service.image_edit(hosted, draw, channel=caller.reply_target)
+        result = self._host.llm_service.artist.edit(hosted, draw)
         self._log_usage(caller, result.model, prompt=draw, error=result.error, cost=result.cost)
         self._host.log.info("meme_edit: draw=%r -> %s", draw[:120], result.error or result.url)
         if result.error or not result.url:

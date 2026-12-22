@@ -73,7 +73,7 @@ from .profile import (
     PROFILES,
 )
 from .reply_guards import REMINDER_MUTATION_CONTEXT_NOTES
-from .service import ImageResult, LLMService, account_from_server_tags
+from .service import LLMService, account_from_server_tags
 from .tracing import TraceFilter, generate_request_id, request_id
 from .turn import SILENT_TOOLS, AssistantRequestContext, AssistantResult
 from .usertz import (
@@ -91,6 +91,7 @@ from .verse.upkeep import VerseUpkeep
 if TYPE_CHECKING:
     from supybot.ircmsgs import IrcMsg
 
+    from .artist import ImageResult
     from .assistant import ToolCallbackResult, ToolResult
 _ = PluginInternationalization("LLM")
 
@@ -2983,7 +2984,7 @@ class LLM(callbacks.Plugin):
         """
         from .assistant import ToolCallbackResult as _ToolCallbackResult
 
-        result = self.llm_service.image_generation(prompt, irc=irc, msg=msg, aspect=aspect)
+        result = self.llm_service.artist.draw(prompt, irc=irc, msg=msg, aspect=aspect)
         self._log_image_usage(msg, prompt, result)
         return _ToolCallbackResult(
             not bool(result.error),
@@ -4236,7 +4237,7 @@ class LLM(callbacks.Plugin):
         # Skip ZNC playback messages
         if self._is_old_message(msg):
             return
-        off = self.llm_service.draw_unavailable_reason()
+        off = self.llm_service.artist.unavailable_reason()
         if off:
             irc.reply(off)
             return

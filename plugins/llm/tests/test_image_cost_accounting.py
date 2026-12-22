@@ -116,7 +116,7 @@ class TestBilledRefusals:
         )
         mocker.patch("llm.service.provider.draw", side_effect=_refusal())
 
-        result = service.image_generation("bunga bunga party")
+        result = service.artist.draw("bunga bunga party")
 
         assert result.error is not None
         assert result.cost == PRICE
@@ -136,7 +136,7 @@ class TestBilledRefusals:
             return_value=make_completion_response("something milder"),
         )
 
-        result = service.image_generation("bunga bunga party")
+        result = service.artist.draw("bunga bunga party")
 
         assert result.error is not None
         assert result.cost == pytest.approx(PRICE * 2)
@@ -219,7 +219,7 @@ def test_service_price_lookup_is_used_for_successful_generations(
     mocker.patch("llm.service.provider.draw", return_value=_picture())
     mocker.patch.object(service.web, "save_image", return_value=SAVED)
 
-    result = service.image_generation("a party")
+    result = service.artist.draw("a party")
 
     assert result.error is None
     assert result.cost == PRICE
@@ -259,7 +259,7 @@ class TestRefusedAttemptsSurviveTheRewriteLoop:
         )
         mocker.patch.object(service.web, "save_image", return_value=SAVED)
 
-        result = service.image_generation("bunga bunga party")
+        result = service.artist.draw("bunga bunga party")
 
         assert result.error is None
         assert len(result.blocked_attempts) == 1
@@ -283,7 +283,7 @@ class TestRefusedAttemptsSurviveTheRewriteLoop:
             return_value=make_completion_response("something milder"),
         )
 
-        result = service.image_generation("bunga bunga party")
+        result = service.artist.draw("bunga bunga party")
 
         assert result.error is not None
         assert len(result.blocked_attempts) == 1
@@ -294,7 +294,7 @@ class TestRefusedAttemptsSurviveTheRewriteLoop:
         service = self._service(make_service, 0)
         mocker.patch("llm.service.provider.draw", side_effect=_refusal())
 
-        result = service.image_generation("bunga bunga party")
+        result = service.artist.draw("bunga bunga party")
 
         assert result.error is not None
         assert result.blocked_attempts == ()
@@ -319,7 +319,7 @@ class TestRefusedAttemptsSurviveTheRewriteLoop:
         )
         mocker.patch.object(service.web, "save_image", return_value=SAVED)
 
-        result = service.image_generation("bunga bunga party")
+        result = service.artist.draw("bunga bunga party")
 
         assert result.error is None
         assert len(result.blocked_attempts) == 1
@@ -343,7 +343,7 @@ class TestRefusedAttemptsSurviveTheRewriteLoop:
             return_value=make_completion_response("something milder"),
         )
 
-        result = service.image_generation("bunga bunga party")
+        result = service.artist.draw("bunga bunga party")
 
         assert result.error is not None
         assert len(result.blocked_attempts) == 1
@@ -361,12 +361,12 @@ class TestRewordedImagesAreMarked:
     """
 
     def test_the_callback_reports_a_reword(self, mocker: MockerFixture) -> None:
-        from llm.service import BlockedAttempt, ImageResult
+        from llm.artist import BlockedAttempt, ImageResult
 
         from .test_assistant_helpers import make_draw_plugin
 
         plugin = make_draw_plugin(mocker)
-        plugin.llm_service.image_generation.return_value = ImageResult(
+        plugin.llm_service.artist.draw.return_value = ImageResult(
             content="https://img.example/cat.png",
             model="xai/grok-imagine-image",
             cost=0.0403,
@@ -382,12 +382,12 @@ class TestRewordedImagesAreMarked:
         assert result.reworded is True
 
     def test_a_first_try_image_is_not_marked(self, mocker: MockerFixture) -> None:
-        from llm.service import ImageResult
+        from llm.artist import ImageResult
 
         from .test_assistant_helpers import make_draw_plugin
 
         plugin = make_draw_plugin(mocker)
-        plugin.llm_service.image_generation.return_value = ImageResult(
+        plugin.llm_service.artist.draw.return_value = ImageResult(
             content="https://img.example/cat.png",
             model="xai/grok-imagine-image",
             cost=0.02,

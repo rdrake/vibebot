@@ -14,8 +14,8 @@ from typing import TYPE_CHECKING
 
 import pytest
 from llm.identity import Caller, Identity
-from llm.service import StorybookResult
 from llm.turn import AssistantResult, Spend
+from llm.verse.story_writer import StorybookResult
 
 from .conftest import assistant_result, make_caller, make_registry_side_effect
 
@@ -115,7 +115,7 @@ class TestDeliveryGoesToTheNick:
         to alice and the spend is booked under her storage key."""
         plugin, irc, msg = plugin_env
         caller = make_caller(irc, msg, NICK, account=ACCOUNT)
-        plugin.llm_service.generate_storybook.return_value = StorybookResult(
+        plugin._storybooks.writer.write.return_value = StorybookResult(
             url="http://h/llm/story_x.html", title="A Tale", image_count=0, dropped=0
         )
         mocker.patch.object(plugin._llm_executor, "submit", side_effect=lambda _l, fn, *a: fn(*a))

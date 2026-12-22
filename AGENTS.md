@@ -49,6 +49,7 @@ For `plugins/llm/src/llm/`:
 - `addressing.py`: pure text rules for whether a line is meant for the bot, plus the duplicate-line guard
 - `delivery.py`: shapes replies into IRC lines, and `Delivery`, the only path a worker thread may send through
 - `service.py`: business logic: completions, media, sanitisation, output shaping
+- `artist.py`: `Artist` — every picture: `@draw` with its rewording loop, one-shot draws for storybooks, meme edits and slots
 - `webroot.py`: `WebRoot` — stores the pages and images the bot links to, locally or on the network's file host; `pages.py` renders the HTML and `pictures.py` handles image bytes
 - `turn.py`: `AssistantTurn` — one assistant turn: the prompt, the tool loop, the reply checks and the ways a turn ends
 - `provider.py`: the only code that talks to model providers: stdlib HTTP to Anthropic (`anthropic/`) and xAI (`xai/`), wire formats, prices, error mapping
@@ -79,7 +80,7 @@ For `plugins/llm/src/llm/`:
 - `polling.py`: `Poller`, the self-re-arming background poll that the status page and the storm announcer run on
 - `redirects.py`: the one urllib opener that refuses redirects; every outbound fetch that carries a key or a checked URL uses it
 - `tracing.py`: per-request trace ids (`request_id` ContextVar, `generate_request_id`, and `TraceFilter`, which prefixes log lines with the id)
-- `verse/`: the shared-story subsystem. `engine.py` decides what a message means in a verse channel; `stores.py` opens each channel's `store.py` database; `avatar.py` writes the prompts and tools; `storybooks.py` makes illustrated pages; `upkeep.py` runs `aging.py` and `compaction.py` daily; `operator.py` is `@versedit`, `@versedump` and `@versepurge`. The plugin holds only the commands
+- `verse/`: the shared-story subsystem. `engine.py` decides what a message means in a verse channel; `stores.py` opens each channel's `store.py` database; `avatar.py` writes the prompts and tools; `storybooks.py` runs storybook jobs and `story_writer.py` makes the page; `upkeep.py` runs `aging.py` and `compaction.py` daily; `operator.py` is `@versedit`, `@versedump` and `@versepurge`. The plugin holds only the commands
 
 Keep those boundaries intact:
 

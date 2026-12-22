@@ -171,7 +171,7 @@ class TestRateLimitFullFlow:
         plugin.registryValue = mocker.MagicMock(side_effect=registry)
         plugin._MetaSynchronized_rlock = threading.RLock()
         plugin.llm_service.sanitize_output.side_effect = lambda x: x
-        plugin.llm_service.draw_unavailable_reason.return_value = None
+        plugin.llm_service.artist.unavailable_reason.return_value = None
         # Subject research finds nobody real, so it books no usage row.
         plugin.llm_service.subject_dossier.return_value = SubjectDossier(text="")
 
@@ -271,7 +271,7 @@ class TestMemoryIntegration:
         plugin.registryValue = mocker.MagicMock(side_effect=registry)
         plugin._MetaSynchronized_rlock = threading.RLock()
         plugin.llm_service.sanitize_output.side_effect = lambda x: x
-        plugin.llm_service.draw_unavailable_reason.return_value = None
+        plugin.llm_service.artist.unavailable_reason.return_value = None
 
         return plugin, mock_irc
 

@@ -4157,7 +4157,7 @@ class TestVerseStorybook:
 
         out = json.loads(handler({"brief": "a tale"}).content)
         assert out["status"] == "error"
-        plugin.llm_service.generate_storybook.assert_not_called()
+        plugin._storybooks.writer.write.assert_not_called()
         submit.assert_not_called()
 
     def test_missing_draw_capability_returns_error(self, plugin_env, mocker):
@@ -4171,7 +4171,7 @@ class TestVerseStorybook:
 
         out = json.loads(handler({"brief": "a tale"}).content)
         assert out["status"] == "error"
-        plugin.llm_service.generate_storybook.assert_not_called()
+        plugin._storybooks.writer.write.assert_not_called()
         submit.assert_not_called()
 
     def test_cooldown_active_returns_error(self, plugin_env, mocker):
@@ -4186,7 +4186,7 @@ class TestVerseStorybook:
 
         out = json.loads(handler({"brief": "a tale"}).content)
         assert out["status"] == "error"
-        plugin.llm_service.generate_storybook.assert_not_called()
+        plugin._storybooks.writer.write.assert_not_called()
         submit.assert_not_called()
 
     def test_per_turn_cap_blocks_second_call(self, plugin_env, mocker):
@@ -4252,7 +4252,7 @@ class TestVerseStorybook:
         assert submit.call_count == 1
         assert submit.call_args[0][0] == "verse_storybook"
         # generate_storybook is NOT invoked synchronously in the handler.
-        plugin.llm_service.generate_storybook.assert_not_called()
+        plugin._storybooks.writer.write.assert_not_called()
 
     def test_job_delivers_to_irc_nick_not_account(self, plugin_env, mocker):
         """GIVEN alice authenticated as acct WHEN verse_storybook runs THEN the
@@ -4271,12 +4271,12 @@ class TestVerseStorybook:
 
     def test_job_delivers_url_to_channel(self, plugin_env, mocker):
         """The scheduled job posts the storybook URL via the world.ircs path."""
-        from llm.service import StorybookResult
+        from llm.verse.story_writer import StorybookResult
 
         plugin, mock_irc, mock_msg = plugin_env
         self._enable_storybook(plugin, mocker)
         mocker.patch("llm.plugin.ircdb.checkCapability", return_value=True)
-        plugin.llm_service.generate_storybook.return_value = StorybookResult(
+        plugin._storybooks.writer.write.return_value = StorybookResult(
             url="http://h/x.md", title="A Tale", image_count=2, dropped=0
         )
         # Run the executor job inline so we can observe delivery.
@@ -4294,7 +4294,7 @@ class TestVerseStorybook:
         handler({"brief": "a grand tale"})
 
         assert submit.call_count == 1
-        plugin.llm_service.generate_storybook.assert_called_once()
+        plugin._storybooks.writer.write.assert_called_once()
         # Delivered the URL to the channel, not PM'd to the requester.
         line = safe_queue.call_args.args[1]
         assert line.command == "PRIVMSG"

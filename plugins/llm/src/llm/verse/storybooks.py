@@ -20,6 +20,7 @@ from ..identity import Caller
 from .avatar import _VerseToolResult, build_story_world_context
 from .engine import ambient_intent
 from .stores import find_avatar
+from .story_writer import StoryWriter
 
 if TYPE_CHECKING:
     from supybot.ircmsgs import IrcMsg
@@ -49,6 +50,7 @@ class Storybooks:
     def __init__(self, host: StorybookHost, engine: VerseEngine) -> None:
         self._host = host
         self._engine = engine
+        self.writer = StoryWriter(host.llm_service)
         self._last_story: dict[str, float] = {}
         self._lock = threading.Lock()
 
@@ -183,7 +185,7 @@ class Storybooks:
 
         def _job(b: str) -> None:
             try:
-                res = self._host.llm_service.generate_storybook(
+                res = self.writer.write(
                     b,
                     channel=channel,
                     persona=persona,
@@ -201,8 +203,8 @@ class Storybooks:
                             channel=channel,
                             command="story",
                             model=res.model,
-                            prompt_tokens=res.prompt_tokens,
-                            completion_tokens=res.completion_tokens,
+                            prompt_tokens=0,
+                            completion_tokens=0,
                             cost=res.cost,
                             prompt=b[:200],
                         )
