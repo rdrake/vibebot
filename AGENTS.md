@@ -63,6 +63,8 @@ For `plugins/llm/src/llm/`:
 - `agenda.py`: the agenda — when reminders and scheduled LLM tasks fire: the one-minute cadence floor, next-fire anchoring, per-kind chain caps, the row-is-the-cancel-truth check, restart recovery, and the next due time the plugin's single wakeup timer is armed for; free of Limnoria imports, tested against real SQLite and a fake clock
 - `statuspage.py`: Atlassian Statuspage v2 model — fetch, strict parse, incident classification, sanitisation, line rendering; deliberately free of Limnoria and `service` imports
 - `status_monitor.py`: which status pages are read, their cached readings, the `check_service_status` answer (`StatusPages`) and the incident announcer (`StatusAnnouncer`)
+- `meme_maker.py`: `MemeMaker` — picks, renders, illustrates and hosts a meme for `@meme` and the `make_meme` tool; `meme.py` resolves names and `meme_render.py` draws
+- `irc_lookup.py`: `IrcLookup` — sends LIST/NAMES/WHOIS and friends, waits for the answer, and serves the `irc_lookup` tool; `ircquery.py` matches replies to queries
 - `spaceweather.py` and `aurora.py`: the first parses NOAA feeds and does the astronomy, free of Limnoria; the second holds the cached feeds, the `aurora` tool and the storm announcer
 - `weather.py` and `weather_tools.py`: the forecast and aviation model, and the two tools built on it
 - `polling.py`: `Poller`, the self-re-arming background poll that the status page and the storm announcer run on

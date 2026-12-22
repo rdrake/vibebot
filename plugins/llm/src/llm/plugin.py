@@ -14,8 +14,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable, Mapping
-from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta, timezone, tzinfo
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
@@ -41,11 +40,11 @@ from . import (
     apikeys,
     aurora,
     delivery,
+    irc_lookup,
     ircquery,
     limnoria_bridge,
     meme,
-    meme_render,
-    meme_topics,
+    meme_maker,
     status_monitor,
     weather,
     weather_tools,
@@ -56,6 +55,7 @@ from .context import ContextConfig, ConversationContext, Role
 from .delivery import irc_has_caps
 from .executor import LLMExecutor, RecursiveSubmitError
 from .identity import UNAUTHENTICATED_KEY_PREFIX, Caller, Identity
+from .irc_lookup import network_of
 from .persistence import (
     LLMDatabase,
     ReminderRow,
@@ -107,11 +107,9 @@ from .verse.compaction import CompactionOutcome
 from .verse.store import VerseStore, db_path_for_channel
 
 if TYPE_CHECKING:
-    from PIL import Image
     from supybot.ircmsgs import IrcMsg
 
     from .assistant import ToolCallbackResult, ToolResult
-    from .service import MemePicture
 
 _ = PluginInternationalization("LLM")
 
@@ -211,9 +209,6 @@ _REPLY_BURST_SECONDS = 5.0
 _WATCHES_PER_REQUESTER = 5
 _WATCH_MAX_AGE = 7 * 86400
 
-# WHOX query token for irc_lookup kind=who. Limnoria's own join-time WHO
-# uses "1" (irclib do354); a different token keeps the two from mixing.
-_WHO_LOOKUP_TOKEN = "7"
 
 # The stored react-only note ("[reacted 👍 to bob's message]"), as the model
 # reproduces it in plain text; see _dispatch_assistant_reply.
@@ -979,10 +974,6 @@ class LLM(callbacks.Plugin):
         # (network, channel) -> (model, time) of the last assistant reply, for
         # @model. In memory only: a restart forgets it, which @model says.
         self._served_models: dict[tuple[str, str], tuple[str, float]] = {}
-        # Pending LIST / NAMES queries: fed by do322/do353 et al. on the
-        # driver thread, awaited by @channels/@names and the irc_lookup tool.
-        self._irc_queries = ircquery.IrcQueryRegistry()
-
         # Channels already warned about an empty verseModel (warn once per channel).
         self._verse_model_warned: set[str] = set()
 
@@ -1012,6 +1003,9 @@ class LLM(callbacks.Plugin):
 
         # Every send from a worker thread goes through this.
         self.delivery = delivery.Delivery(self)
+        # Pending LIST / NAMES queries: fed by do322/do353 et al. on the
+        # driver thread, awaited by @channels/@names and the irc_lookup tool.
+        self._lookup = irc_lookup.IrcLookup(self.delivery, self.log)
         # One TOKEN GENERATE in flight: replies carry no id, and ircquery would
         # hand one single-use token to every caller waiting on the same key.
         self._filehost_token_lock = threading.Lock()
@@ -1059,6 +1053,7 @@ class LLM(callbacks.Plugin):
             self._flush_last_msgids, 60, name="llm_last_msgids_flush", now=False
         )
 
+        self._memes = meme_maker.MemeMaker(self)
         self.status_pages = status_monitor.StatusPages(self)
         self._status_announcer = status_monitor.StatusAnnouncer(self, self.status_pages)
         self._status_announcer.poller.arm()
@@ -1394,10 +1389,10 @@ class LLM(callbacks.Plugin):
         here costs nothing: the reply is already arriving.
         """
         args = getattr(msg, "args", ())
-        if len(args) == 9 and args[1] == _WHO_LOOKUP_TOKEN:
+        if len(args) == 9 and args[1] == irc_lookup.WHO_TOKEN:
             # irc_lookup kind=who: <me> 7 <chan> <user> <host> <nick> <flags>
             # <account> :<realname>
-            self._irc_queries.feed("who", self._network_of(irc), args[2], tuple(args[3:]))
+            self._lookup.replies.feed("who", network_of(irc), args[2], tuple(args[3:]))
             return
         if len(args) != 9 or args[1] != "1":
             return
@@ -1408,15 +1403,6 @@ class LLM(callbacks.Plugin):
     # ------------------------------------------------------------------
     # LIST / NAMES numerics → ircquery.IrcQueryRegistry
     # ------------------------------------------------------------------
-    # How long @channels / @names / irc_lookup wait for the closing numeric.
-    # A LIST on a mid-sized network completes in well under a second; the
-    # margin covers a server that is throttling us.
-    _IRC_QUERY_TIMEOUT = 15.0
-
-    @staticmethod
-    def _network_of(irc: callbacks.Irc) -> str:
-        return str(getattr(irc, "network", "") or "")
-
     # ------------------------------------------------------------------
     # File host tokens (IRCv3 draft/FILEHOST + draft/authtoken)
     # ------------------------------------------------------------------
@@ -1447,7 +1433,7 @@ class LLM(callbacks.Plugin):
         if irc is None or irc.state.supported["draft/FILEHOST"] != endpoint:
             return None
         with self._filehost_token_lock:
-            got = self._query_collect(
+            got = self._lookup.collect(
                 irc,
                 "filehost_token",
                 "FILEHOST",
@@ -1465,9 +1451,9 @@ class LLM(callbacks.Plugin):
     def doToken(self, irc: callbacks.Irc, msg: IrcMsg) -> None:  # noqa: N802
         """``TOKEN GENERATE FILEHOST :<token>``."""
         if msg.args[:2] == ("GENERATE", "FILEHOST") and len(msg.args) > 2:
-            network = self._network_of(irc)
-            self._irc_queries.feed("filehost_token", network, "FILEHOST", msg.args[2])
-            self._irc_queries.close("filehost_token", network, "FILEHOST")
+            network = network_of(irc)
+            self._lookup.replies.feed("filehost_token", network, "FILEHOST", msg.args[2])
+            self._lookup.replies.close("filehost_token", network, "FILEHOST")
 
     def doFail(self, irc: callbacks.Irc, msg: IrcMsg) -> None:  # noqa: N802
         """``FAIL <command> <code> [context] :<description>`` ends a wait on it.
@@ -1482,11 +1468,9 @@ class LLM(callbacks.Plugin):
             return
         error = f"{msg.args[1]}: {msg.args[-1]}"
         if msg.args[0] == "TOKEN":
-            self._irc_queries.close(
-                "filehost_token", self._network_of(irc), "FILEHOST", error=error
-            )
+            self._lookup.replies.close("filehost_token", network_of(irc), "FILEHOST", error=error)
         elif msg.args[0] == "METADATA":
-            self._irc_queries.close("metadata", self._network_of(irc), _BOT_AVATAR_KEY, error=error)
+            self._lookup.replies.close("metadata", network_of(irc), _BOT_AVATAR_KEY, error=error)
 
     def do322(self, irc: callbacks.Irc, msg: IrcMsg) -> None:  # noqa: N802
         """RPL_LIST: ``<me> <channel> <count> :<topic>``."""
@@ -1498,23 +1482,23 @@ class LLM(callbacks.Plugin):
         except ValueError:
             users = 0
         topic = args[3] if len(args) > 3 else ""
-        self._irc_queries.on_list_row(self._network_of(irc), args[1], users, topic)
+        self._lookup.replies.on_list_row(network_of(irc), args[1], users, topic)
 
     def do323(self, irc: callbacks.Irc, msg: IrcMsg) -> None:  # noqa: N802
         """RPL_LISTEND."""
-        self._irc_queries.on_list_end(self._network_of(irc))
+        self._lookup.replies.on_list_end(network_of(irc))
 
     def do353(self, irc: callbacks.Irc, msg: IrcMsg) -> None:  # noqa: N802
         """RPL_NAMREPLY: ``<me> <symbol> <channel> :<nicks>``."""
         args = msg.args
         if len(args) < 4:
             return
-        self._irc_queries.on_names_row(self._network_of(irc), args[2], args[3].split())
+        self._lookup.replies.on_names_row(network_of(irc), args[2], args[3].split())
 
     def do366(self, irc: callbacks.Irc, msg: IrcMsg) -> None:  # noqa: N802
         """RPL_ENDOFNAMES: ``<me> <channel> :End of /NAMES list``."""
         if len(msg.args) >= 2:
-            self._irc_queries.on_names_end(self._network_of(irc), msg.args[1])
+            self._lookup.replies.on_names_end(network_of(irc), msg.args[1])
 
     def do403(self, irc: callbacks.Irc, msg: IrcMsg) -> None:  # noqa: N802
         """ERR_NOSUCHCHANNEL / ERR_NOSUCHNICK / RPL_TRYAGAIN: ``<me> <target> :<text>``.
@@ -1523,7 +1507,7 @@ class LLM(callbacks.Plugin):
         error for something nobody asked about is dropped by the registry.
         """
         if len(msg.args) >= 3:
-            self._irc_queries.on_error(self._network_of(irc), msg.args[1], msg.args[2])
+            self._lookup.replies.on_error(network_of(irc), msg.args[1], msg.args[2])
 
     def do404(self, irc: callbacks.Irc, msg: IrcMsg) -> None:  # noqa: N802
         """ERR_CANNOTSENDTOCHAN: ``<me> <channel> :Cannot send to channel``.
@@ -1547,12 +1531,12 @@ class LLM(callbacks.Plugin):
     def do311(self, irc: callbacks.Irc, msg: IrcMsg) -> None:  # noqa: N802
         """WHOIS body lines: ``<me> <nick> ...`` — parsed in ircquery."""
         if len(msg.args) >= 2:
-            self._irc_queries.on_whois_numeric(self._network_of(irc), msg.command, msg.args[1:])
+            self._lookup.replies.on_whois_numeric(network_of(irc), msg.command, msg.args[1:])
             if msg.command in ("312", "301"):
                 # WHOWAS reuses 312 (server + signoff time) and 301 (away).
-                self._irc_queries.feed(
+                self._lookup.replies.feed(
                     "whowas",
-                    self._network_of(irc),
+                    network_of(irc),
                     msg.args[1],
                     (msg.command, tuple(msg.args[1:])),
                 )
@@ -1567,13 +1551,13 @@ class LLM(callbacks.Plugin):
     def do318(self, irc: callbacks.Irc, msg: IrcMsg) -> None:  # noqa: N802
         """RPL_ENDOFWHOIS."""
         if len(msg.args) >= 2:
-            self._irc_queries.on_whois_end(self._network_of(irc), msg.args[1])
+            self._lookup.replies.on_whois_end(network_of(irc), msg.args[1])
 
     # -- generic collectors (see IrcQueryRegistry.collect) ------------------
 
     def _feed_query(self, irc: callbacks.Irc, kind: str, target: str, msg: IrcMsg) -> bool:
-        return self._irc_queries.feed(
-            kind, self._network_of(irc), target, (msg.command, tuple(msg.args[1:]))
+        return self._lookup.replies.feed(
+            kind, network_of(irc), target, (msg.command, tuple(msg.args[1:]))
         )
 
     def do314(self, irc: callbacks.Irc, msg: IrcMsg) -> None:  # noqa: N802
@@ -1584,7 +1568,7 @@ class LLM(callbacks.Plugin):
     def do369(self, irc: callbacks.Irc, msg: IrcMsg) -> None:  # noqa: N802
         """RPL_ENDOFWHOWAS."""
         if len(msg.args) >= 2:
-            self._irc_queries.close("whowas", self._network_of(irc), msg.args[1])
+            self._lookup.replies.close("whowas", network_of(irc), msg.args[1])
 
     def do332(self, irc: callbacks.Irc, msg: IrcMsg) -> None:  # noqa: N802
         """RPL_TOPIC: ``<me> <channel> :<topic>``."""
@@ -1594,13 +1578,13 @@ class LLM(callbacks.Plugin):
     def do333(self, irc: callbacks.Irc, msg: IrcMsg) -> None:  # noqa: N802
         """RPL_TOPICWHOTIME: ``<me> <channel> <setter> <ts>`` — ends a TOPIC."""
         if len(msg.args) >= 2 and self._feed_query(irc, "topic", msg.args[1], msg):
-            self._irc_queries.close("topic", self._network_of(irc), msg.args[1])
+            self._lookup.replies.close("topic", network_of(irc), msg.args[1])
 
     def do331(self, irc: callbacks.Irc, msg: IrcMsg) -> None:  # noqa: N802
         """RPL_NOTOPIC."""
         if len(msg.args) >= 2:
-            self._irc_queries.close(
-                "topic", self._network_of(irc), msg.args[1], error="no topic is set"
+            self._lookup.replies.close(
+                "topic", network_of(irc), msg.args[1], error="no topic is set"
             )
 
     def do251(self, irc: callbacks.Irc, msg: IrcMsg) -> None:  # noqa: N802
@@ -1608,7 +1592,7 @@ class LLM(callbacks.Plugin):
         self._feed_query(irc, "network", "*", msg)
         if msg.command in ("259", "423"):
             # ADMIN is sent last, so its end (or "no admin info") ends it all.
-            self._irc_queries.close("network", self._network_of(irc), "*")
+            self._lookup.replies.close("network", network_of(irc), "*")
 
     do252 = do251
     do253 = do251
@@ -1623,34 +1607,6 @@ class LLM(callbacks.Plugin):
     do351 = do251
     do423 = do251
 
-    def _query_collect(
-        self,
-        irc: callbacks.Irc,
-        kind: str,
-        target: str,
-        *lines: ircmsgs.IrcMsg,
-        timeout: float | None = None,
-        partial: bool = False,
-    ) -> tuple[list, str | None] | None:
-        """Send ``lines`` and wait for the rows a ``(kind, target)`` collects."""
-
-        def send() -> None:
-            with self.delivery.send_lock:
-                for line in lines:
-                    irc.queueMsg(line)
-
-        return self._irc_queries.collect(
-            kind,
-            self._network_of(irc),
-            target,
-            send,
-            timeout=self._IRC_QUERY_TIMEOUT if timeout is None else timeout,
-            partial=partial,
-        )
-
-    # CTCP replies come from a user's client, which may ignore them entirely.
-    _CTCP_TIMEOUT = 6.0
-
     def _capture_ctcp_reply(self, irc: callbacks.Irc, msg: IrcMsg) -> None:
         """Hand a CTCP VERSION / PING reply NOTICE to the lookup waiting on it."""
         if len(msg.args) < 2 or not ircutils.strEqual(msg.args[0], irc.nick):
@@ -1659,9 +1615,9 @@ class LLM(callbacks.Plugin):
         for kind in ("VERSION", "PING"):
             if text.startswith(f"\x01{kind} "):
                 body = text[len(kind) + 2 :].rstrip("\x01")
-                net = self._network_of(irc)
-                if self._irc_queries.feed(f"ctcp-{kind}", net, msg.nick or "", body):
-                    self._irc_queries.close(f"ctcp-{kind}", net, msg.nick or "")
+                net = network_of(irc)
+                if self._lookup.replies.feed(f"ctcp-{kind}", net, msg.nick or "", body):
+                    self._lookup.replies.close(f"ctcp-{kind}", net, msg.nick or "")
                 return
 
     # CHATHISTORY: the server answers with a ``chathistory`` BATCH of
@@ -1690,12 +1646,12 @@ class LLM(callbacks.Plugin):
         whether or not a lookup was still waiting for it: nothing in this
         plugin should act on a line from an hour ago.
         """
-        net = self._network_of(irc)
+        net = network_of(irc)
         if msg.command == "BATCH":
             if msg.args and msg.args[0].startswith("-"):
                 batch = msg.tagged("batch")
                 if batch is not None and batch.type == "chathistory" and batch.arguments:
-                    self._irc_queries.close("history", net, batch.arguments[0])
+                    self._lookup.replies.close("history", net, batch.arguments[0])
             return False
         if msg.command not in ("PRIVMSG", "NOTICE") or len(msg.args) < 2:
             return False
@@ -1705,43 +1661,8 @@ class LLM(callbacks.Plugin):
         if batch.arguments:
             tags = getattr(msg, "server_tags", None) or {}
             row = (tags.get("time", ""), msg.nick or "", msg.args[1], tags.get("msgid", ""))
-            self._irc_queries.feed("history", net, batch.arguments[0], row)
+            self._lookup.replies.feed("history", net, batch.arguments[0], row)
         return True
-
-    def _query_channels(self, irc: callbacks.Irc) -> list[ircquery.ChannelRow] | None:
-        """Fetch (or reuse the cached) LIST for this network; None on silence."""
-
-        def send() -> None:
-            with self.delivery.send_lock:
-                irc.queueMsg(ircmsgs.IrcMsg(command="LIST"))
-
-        return self._irc_queries.list_channels(
-            self._network_of(irc), send, timeout=self._IRC_QUERY_TIMEOUT
-        )
-
-    def _query_names(self, irc: callbacks.Irc, channel: str) -> ircquery.NamesResult | None:
-        """Ask the server who is visible in ``channel``; None on silence."""
-
-        def send() -> None:
-            with self.delivery.send_lock:
-                irc.queueMsg(ircmsgs.names(channel))
-
-        return self._irc_queries.names(
-            self._network_of(irc), channel, send, timeout=self._IRC_QUERY_TIMEOUT
-        )
-
-    def _query_whois(self, irc: callbacks.Irc, nick: str) -> ircquery.WhoisResult | None:
-        """Remote WHOIS (``WHOIS nick nick``) so idle/signon come back; None on silence."""
-
-        def send() -> None:
-            with self.delivery.send_lock:
-                irc.queueMsg(ircmsgs.whois(nick, nick))
-
-        return self._irc_queries.whois(
-            self._network_of(irc), nick, send, timeout=self._IRC_QUERY_TIMEOUT
-        )
-
-    _IRC_QUERY_SILENT = "The server did not answer in time."
 
     def _known_bot(self, irc: callbacks.Irc, nick: str) -> bool | None:
         """True/False once the network has told us, None until it has."""
@@ -1893,7 +1814,7 @@ class LLM(callbacks.Plugin):
         notified yet, send the startup notification.
         """
         channel = msg.args[1]
-        self._irc_queries.close("who", self._network_of(irc), channel)
+        self._lookup.replies.close("who", network_of(irc), channel)
         self._pending_channels.discard(channel)
 
         if not self._pending_channels and not self._startup_notified:
@@ -2708,375 +2629,11 @@ class LLM(callbacks.Plugin):
             return nick
         return Identity(nick, account or None).key
 
-    def _build_irc_lookup_tool(self, irc: callbacks.Irc, channel: str = ""):
-        """Build the per-request ``irc_lookup`` tool schema + handler.
-
-        Same shape as :meth:`_build_bridge_tool` and injected the same way:
-        the handler closes over the live ``irc`` so it can send LIST / NAMES
-        and wait on the numerics. ``channel`` is where the request came from:
-        kind=history reads only that channel. Returns
-        ``([schema], {"irc_lookup": fn})``.
-        """
-        from .assistant import ToolResult
-
-        # kind=history ships channel chatter to the provider, so
-        # privacyOptInOnly keeps it out of the schema entirely.
-        history_on = bool(channel) and not self.registryValue("privacyOptInOnly", channel)
-        schema = {
-            "type": "function",
-            "function": {
-                "name": "irc_lookup",
-                "description": (
-                    "Look up live IRC network state. kind='channels' lists "
-                    "public channels with user counts and topics (target is an "
-                    "optional channel name or glob like '#linux*'; omit it to "
-                    "see the busiest channels). kind='names' lists who is "
-                    "currently in one channel (target required, must start "
-                    "with #), including channels the bot has not joined. "
-                    "kind='whois' looks up one user by nick (target required): "
-                    "their host, real name, server, channels, account, idle "
-                    "time and whether they are an IRC operator. Use it whenever "
-                    "someone asks who a nick is, whether they are online, or "
-                    "what channels they are in. kind='whowas' is for a nick "
-                    "that is gone: when they left, their host and quit-time "
-                    "server. kind='who' lists a channel's members with who is "
-                    "away, an oper, an op/voice, a bot, and their account. "
-                    "kind='topic' gives a channel's topic and who set it when. "
-                    "kind='network' gives user/oper/channel counts, the server "
-                    "software and the admin contact. kind='ctcp_version' asks a "
-                    "nick's IRC client what it is; kind='ctcp_ping' measures "
-                    "their lag (many clients ignore both)."
-                    + (
-                        " kind='history' returns the recent lines of THIS "
-                        "channel from the server's history, newest last (count "
-                        "up to 100, default 50): use it for 'what did I miss', "
-                        "'summarize the last hour', or what someone said earlier."
-                        if history_on
-                        else ""
-                    )
-                ),
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "kind": {
-                            "type": "string",
-                            "enum": [
-                                "channels",
-                                "names",
-                                "whois",
-                                "whowas",
-                                "who",
-                                "topic",
-                                "network",
-                                "ctcp_version",
-                                "ctcp_ping",
-                                *(["history"] if history_on else []),
-                            ],
-                        },
-                        "target": {
-                            "type": "string",
-                            "description": (
-                                "Channel name or glob (channels), channel (names, "
-                                "who, topic), or nick (whois, whowas, ctcp_*). "
-                                + (
-                                    "Omit for network and history."
-                                    if history_on
-                                    else "Omit for network."
-                                )
-                            ),
-                        },
-                        **(
-                            {
-                                "count": {
-                                    "type": "integer",
-                                    "description": "Lines of history to fetch (1-100).",
-                                }
-                            }
-                            if history_on
-                            else {}
-                        ),
-                    },
-                    "required": ["kind"],
-                },
-            },
-        }
-
-        def handler(arguments: dict[str, Any]) -> ToolResult:
-            kind = str(arguments.get("kind", "")).strip().lower()
-            target = str(arguments.get("target", "") or "").strip()
-            # One grep answers "did the model call the tool?" — the timing
-            # line only says tool_calls=N, not which.
-            self.log.info(
-                "irc_lookup: kind=%s target=%r network=%s", kind, target, self._network_of(irc)
-            )
-            if kind == "whois":
-                if not target or len(target) > 64 or not ircutils.isNick(target, strictRfc=False):
-                    return ToolResult(content=json.dumps({"error": "target must be a nick"}))
-                who = self._query_whois(irc, target)
-                if who is None:
-                    return ToolResult(content=json.dumps({"error": self._IRC_QUERY_SILENT}))
-                if who.error is not None:
-                    return ToolResult(content=json.dumps({"error": who.error}))
-                envelope = {
-                    "status": "ok",
-                    "nick": who.nick,
-                    "user": who.user,
-                    "host": who.host,
-                    "realname": ircquery.clean_text(who.realname, 120),
-                    "server": who.server,
-                    "server_info": ircquery.clean_text(who.server_info, 120),
-                    "channels": who.channels[:50],
-                    "account": who.account,
-                    "oper": who.oper,
-                    "away": ircquery.clean_text(who.away, 120) if who.away else None,
-                    "idle_seconds": who.idle_seconds,
-                    "signon": who.signon,
-                }
-                return ToolResult(content=json.dumps(envelope))
-            if kind == "channels":
-                rows = self._query_channels(irc)
-                if rows is None:
-                    err = self._irc_queries.last_error(self._network_of(irc), "LIST")
-                    return ToolResult(content=json.dumps({"error": err or self._IRC_QUERY_SILENT}))
-                if target:
-                    rows = [r for r in rows if ircquery.match_channel(r.name, target)]
-                rows.sort(key=lambda r: (-r.users, r.name.lower()))
-                envelope = {
-                    "status": "ok",
-                    "total": len(rows),
-                    "channels": [
-                        {
-                            "name": r.name,
-                            "users": r.users,
-                            "topic": ircquery.clean_text(r.topic, 120),
-                        }
-                        for r in rows[:25]
-                    ],
-                }
-                return ToolResult(content=json.dumps(envelope))
-            if kind == "names":
-                if not ircutils.isChannel(target):
-                    return ToolResult(
-                        content=json.dumps({"error": "target must be a channel name like #chan"})
-                    )
-                result = self._query_names(irc, target)
-                if result is None:
-                    return ToolResult(content=json.dumps({"error": self._IRC_QUERY_SILENT}))
-                if result.error is not None:
-                    return ToolResult(content=json.dumps({"error": result.error}))
-                envelope = {
-                    "status": "ok",
-                    "channel": target,
-                    "count": len(result.nicks),
-                    "nicks": result.nicks[:100],
-                }
-                return ToolResult(content=json.dumps(envelope))
-            if kind == "history" and not history_on:
-                return ToolResult(
-                    content=json.dumps(
-                        {"error": "history lookup is off: this channel is privacyOptInOnly"}
-                    )
-                )
-            extra = self._irc_lookup_more(irc, kind, target, channel, arguments.get("count"))
-            if extra is not None:
-                return ToolResult(content=json.dumps(extra))
-            return ToolResult(content=json.dumps({"error": "unknown kind"}))
-
-        return [schema], {"irc_lookup": handler}
-
-    def _irc_lookup_more(
-        self, irc: callbacks.Irc, kind: str, target: str, channel: str, count: Any
-    ) -> dict[str, Any] | None:
-        """irc_lookup kinds past channels/names/whois; None for an unknown kind."""
-        silent = {"error": self._IRC_QUERY_SILENT}
-        needs_nick = kind in ("whowas", "ctcp_version", "ctcp_ping")
-        # PRIVMSG/NOTICE/WHOWAS targets are comma-separated: "a,b" would hit two.
-        if needs_nick and (
-            not target
-            or len(target) > 64
-            or "," in target
-            or not ircutils.isNick(target, strictRfc=False)
-        ):
-            return {"error": "target must be a nick"}
-        if kind in ("who", "topic") and not ircutils.isChannel(target):
-            return {"error": "target must be a channel name like #chan"}
-
-        if kind == "whowas":
-            got = self._query_collect(
-                irc, "whowas", target, ircmsgs.IrcMsg(command="WHOWAS", args=(target, "3"))
-            )
-            if got is None:
-                return silent
-            rows, error = got
-            if error:
-                return {"error": error}
-            entries: list[dict[str, Any]] = []
-            for numeric, args in rows:
-                if numeric == "314" and len(args) >= 5:
-                    entries.append(
-                        {
-                            "nick": args[0],
-                            "user": args[1],
-                            "host": args[2],
-                            "realname": ircquery.clean_text(args[4], 120),
-                        }
-                    )
-                elif numeric == "312" and entries and len(args) >= 3:
-                    entries[-1]["server"] = args[1]
-                    entries[-1]["last_seen"] = args[2]
-                elif numeric == "301" and entries and len(args) >= 2:
-                    entries[-1]["away"] = ircquery.clean_text(args[1], 120)
-            return {"status": "ok", "nick": target, "entries": entries}
-
-        if kind == "who":
-            got = self._query_collect(
-                irc,
-                "who",
-                target,
-                ircmsgs.IrcMsg(command="WHO", args=(target, f"%tcuhnfar,{_WHO_LOOKUP_TOKEN}")),
-            )
-            if got is None:
-                return silent
-            rows, error = got
-            if error:
-                return {"error": error}
-            members = []
-            for user, host, nick, flags, account, realname in (r for r in rows if len(r) == 6):
-                members.append(
-                    {
-                        "nick": nick,
-                        "away": flags.startswith("G"),
-                        "oper": "*" in flags,
-                        "status": "".join(c for c in flags if c in "@%+"),
-                        "bot": "B" in flags,
-                        "account": None if account == "0" else account,
-                        "host": f"{user}@{host}",
-                        "realname": ircquery.clean_text(realname, 60),
-                    }
-                )
-            return {
-                "status": "ok",
-                "channel": target,
-                "count": len(members),
-                "members": members[:100],
-            }
-
-        if kind == "topic":
-            if target in irc.state.channels:
-                got = self._query_collect(
-                    irc, "topic", target, ircmsgs.IrcMsg(command="TOPIC", args=(target,))
-                )
-                if got is None:
-                    return silent
-                rows, error = got
-                if error:
-                    return {"status": "ok", "channel": target, "topic": None, "note": error}
-                out: dict[str, Any] = {"status": "ok", "channel": target}
-                for numeric, args in rows:
-                    if numeric == "332" and len(args) >= 2:
-                        out["topic"] = ircquery.clean_text(args[1], 300)
-                    elif numeric == "333" and len(args) >= 3:
-                        out["set_by"] = args[1].split("!", 1)[0]
-                        with contextlib.suppress(ValueError):
-                            out["set_at"] = datetime.fromtimestamp(int(args[2]), UTC).isoformat()
-                return out
-            # Not joined: Limnoria's state would throw on the 332, and LIST
-            # carries the topic (without the setter) for any public channel.
-            listed = self._query_channels(irc)
-            if listed is None:
-                return silent
-            for r in listed:
-                if ircutils.strEqual(r.name, target):
-                    return {
-                        "status": "ok",
-                        "channel": r.name,
-                        "topic": ircquery.clean_text(r.topic, 300),
-                        "note": "setter unknown: the bot is not in this channel",
-                    }
-            return {"error": "no such public channel"}
-
-        if kind == "network":
-            got = self._query_collect(
-                irc,
-                "network",
-                "*",
-                ircmsgs.IrcMsg(command="LUSERS"),
-                ircmsgs.IrcMsg(command="VERSION"),
-                ircmsgs.IrcMsg(command="ADMIN"),
-                partial=True,
-            )
-            if got is None:
-                return silent
-            rows, _ = got
-            lines: dict[str, list[str]] = {"users": [], "server": [], "admin": []}
-            for numeric, args in rows:
-                if numeric in ("251", "255", "265", "266") and args:
-                    lines["users"].append(args[-1])
-                elif numeric in ("252", "253", "254") and len(args) >= 2:
-                    lines["users"].append(f"{args[0]} {args[1]}")
-                elif numeric == "351" and len(args) >= 2:
-                    lines["server"].append(f"{args[0]} on {args[1]}")
-                elif numeric in ("257", "258", "259") and args:
-                    lines["admin"].append(ircquery.clean_text(args[-1], 120))
-            return {"status": "ok", "network": self._network_of(irc), **lines}
-
-        if kind in ("ctcp_version", "ctcp_ping"):
-            what = "VERSION" if kind == "ctcp_version" else "PING"
-            stamp = str(int(time.time() * 1000))
-            payload = f"\x01{what}\x01" if what == "VERSION" else f"\x01PING {stamp}\x01"
-            got = self._query_collect(
-                irc,
-                f"ctcp-{what}",
-                target,
-                ircmsgs.privmsg(target, payload),
-                timeout=self._CTCP_TIMEOUT,
-            )
-            if got is None or not got[0]:
-                return {
-                    "status": "ok",
-                    "nick": target,
-                    "reply": None,
-                    "note": "no reply: the client ignores CTCP or the nick is offline",
-                }
-            body = str(got[0][0])
-            if what == "VERSION":
-                return {"status": "ok", "nick": target, "client": ircquery.clean_text(body, 200)}
-            try:
-                lag_ms = int(time.time() * 1000) - int(body.split()[0])
-            except ValueError, IndexError:
-                return {"status": "ok", "nick": target, "reply": ircquery.clean_text(body, 60)}
-            return {"status": "ok", "nick": target, "lag_ms": lag_ms}
-
-        if kind == "history":
-            if not ircutils.isChannel(channel):
-                return {"error": "history works in a channel, not a private message"}
-            if target and not ircutils.strEqual(target, channel):
-                return {"error": f"history only covers this channel ({channel})"}
-            try:
-                n = max(1, min(100, int(count))) if count is not None else 50
-            except TypeError, ValueError:
-                n = 50
-            if "draft/chathistory" not in getattr(irc.state, "capabilities_ack", set()):
-                return {"error": "the server has not granted chat history to the bot"}
-            got = self._query_collect(
-                irc,
-                "history",
-                channel,
-                ircmsgs.IrcMsg(command="CHATHISTORY", args=("LATEST", channel, "*", str(n))),
-            )
-            if got is None:
-                return silent
-            rows, _ = got
-            out_lines = []
-            for ts, nick, text, _msgid in rows:
-                hhmm = ts[11:16] if len(ts) >= 16 else "?"
-                body = text
-                if body.startswith("\x01ACTION ") and body.endswith("\x01"):
-                    body = f"* {body[8:-1]}"
-                out_lines.append(f"{hhmm} <{nick}> {ircquery.clean_text(body, 300)}")
-            return {"status": "ok", "channel": channel, "times": "UTC", "lines": out_lines}
-
-        return None
+    def _build_irc_lookup_tool(self, irc: callbacks.Irc, channel: str | None):
+        # Channel history goes to the model's provider, so privacyOptInOnly
+        # keeps it out of the schema entirely.
+        history = channel is not None and not self.registryValue("privacyOptInOnly", channel)
+        return self._lookup.build_tool(irc, channel or "", history=history)
 
     @staticmethod
     def _valid_react_emoji(emoji: str) -> bool:
@@ -3092,7 +2649,7 @@ class LLM(callbacks.Plugin):
     def _build_react_tool(self, irc: callbacks.Irc, msg: IrcMsg, caller: Caller):
         """Build the per-request ``react`` tool schema + handler.
 
-        Same shape as :meth:`_build_irc_lookup_tool`. With no ``nick`` the
+        With no ``nick`` the
         reaction lands on the message the request replied to (``+draft/reply``)
         or, without one, on the request itself; with a nick, on that nick's
         latest line in this channel (see _remember_last_msgid).
@@ -3132,7 +2689,7 @@ class LLM(callbacks.Plugin):
         def handler(arguments: dict[str, Any]) -> ToolResult:
             emoji = str(arguments.get("emoji", "") or "").strip()
             nick = str(arguments.get("nick", "") or "").strip()
-            self.log.info("react: emoji=%r nick=%r network=%s", emoji, nick, self._network_of(irc))
+            self.log.info("react: emoji=%r nick=%r network=%s", emoji, nick, network_of(irc))
             if not self._valid_react_emoji(emoji):
                 return ToolResult(
                     content=json.dumps({"error": "emoji must be one emoji character, like 👍"})
@@ -3222,7 +2779,7 @@ class LLM(callbacks.Plugin):
 
         def handler(arguments: dict[str, Any]) -> ToolResult:
             target = caller.reply_target
-            self.log.info("delete_last_reply: target=%r network=%s", target, self._network_of(irc))
+            self.log.info("delete_last_reply: target=%r network=%s", target, network_of(irc))
             if "draft/message-redaction" not in getattr(irc.state, "capabilities_ack", set()):
                 return ToolResult(
                     content=json.dumps({"error": "the server has not granted message deletion"})
@@ -3293,7 +2850,7 @@ class LLM(callbacks.Plugin):
         def handler(arguments: dict[str, Any]) -> ToolResult:
             action = str(arguments.get("action", "") or "watch").strip().lower()
             nick = str(arguments.get("nick", "") or "").strip()
-            net = self._network_of(irc)
+            net = network_of(irc)
             requester = caller.identity.raw_nick
             target = caller.reply_target
             self.log.info("notify_when_online: action=%s nick=%r network=%s", action, nick, net)
@@ -3325,7 +2882,7 @@ class LLM(callbacks.Plugin):
             mine = self.db.list_nick_watches(net, requester, max_age=_WATCH_MAX_AGE)
             if nick.lower() not in mine and len(mine) >= _WATCHES_PER_REQUESTER:
                 return result({"error": f"you already watch {len(mine)} nicks; cancel one first"})
-            got = self._query_collect(
+            got = self._lookup.collect(
                 irc, "monitor", nick, ircmsgs.IrcMsg(command="MONITOR", args=("+", nick))
             )
             status = got[0][0] if got and got[0] else None
@@ -3360,7 +2917,7 @@ class LLM(callbacks.Plugin):
         if "draft/metadata-2" not in getattr(irc.state, "capabilities_ack", set()):
             return False, "the server has not granted draft/metadata-2"
         with self._bot_avatar_lock:
-            got = self._query_collect(
+            got = self._lookup.collect(
                 irc,
                 "metadata",
                 _BOT_AVATAR_KEY,
@@ -3390,7 +2947,7 @@ class LLM(callbacks.Plugin):
         self.log.info(
             "bot avatar: %s network=%s ok=%s",
             "set" if url is not None else "clear",
-            self._network_of(irc),
+            network_of(irc),
             ok,
         )
         if not ok:
@@ -3468,10 +3025,10 @@ class LLM(callbacks.Plugin):
         if len(args) < 3 or not ircutils.strEqual(args[1], irc.nick):
             return
         key = args[2]
-        net = self._network_of(irc)
+        net = network_of(irc)
         value = args[4] if msg.command == "761" and len(args) > 4 else None
-        if self._irc_queries.feed("metadata", net, key, value):
-            self._irc_queries.close("metadata", net, key)
+        if self._lookup.replies.feed("metadata", net, key, value):
+            self._lookup.replies.close("metadata", net, key)
 
     do761 = _bot_avatar_reply
     do766 = _bot_avatar_reply
@@ -3487,10 +3044,10 @@ class LLM(callbacks.Plugin):
 
     def do730(self, irc: callbacks.Irc, msg: IrcMsg) -> None:  # noqa: N802
         """RPL_MONONLINE: answer a pending watch, or deliver the sign-on."""
-        net = self._network_of(irc)
+        net = network_of(irc)
         for nick in self._monitor_nicks(msg):
-            if self._irc_queries.feed("monitor", net, nick, msg.command):
-                self._irc_queries.close("monitor", net, nick)
+            if self._lookup.replies.feed("monitor", net, nick, msg.command):
+                self._lookup.replies.close("monitor", net, nick)
                 continue
             if msg.command != "730":
                 continue
@@ -3516,14 +3073,14 @@ class LLM(callbacks.Plugin):
         """ERR_MONLISTFULL: ``<me> <limit> <targets> :<text>``."""
         if len(msg.args) >= 3:
             for nick in msg.args[2].split(","):
-                self._irc_queries.close(
-                    "monitor", self._network_of(irc), nick, error="the bot's watch list is full"
+                self._lookup.replies.close(
+                    "monitor", network_of(irc), nick, error="the bot's watch list is full"
                 )
 
     def _resend_monitors(self, irc: callbacks.Irc) -> None:
         """MONITOR lists die with the connection: re-add every stored watch."""
         try:
-            nicks = self.db.list_nick_watches(self._network_of(irc), max_age=_WATCH_MAX_AGE)
+            nicks = self.db.list_nick_watches(network_of(irc), max_age=_WATCH_MAX_AGE)
         except Exception:
             self.log.exception("notify_when_online: could not reload watches")
             return
@@ -3739,7 +3296,7 @@ class LLM(callbacks.Plugin):
             served = getattr(self, "_served_models", None)
             if served is None:
                 served = self._served_models = {}
-            served[(self._network_of(irc), caller.channel.lower())] = (
+            served[(network_of(irc), caller.channel.lower())] = (
                 result.model,
                 time.time(),
             )
@@ -5724,12 +5281,12 @@ class LLM(callbacks.Plugin):
                 # like it they are advertised to every speaker so the
                 # channel's cacheable prompt prefix stays byte-stable.
                 for extra_schemas, extra_handlers in (
-                    self._build_irc_lookup_tool(irc, caller.channel or ""),
+                    self._build_irc_lookup_tool(irc, caller.channel),
                     self._build_react_tool(irc, msg, caller),
                     self._build_redact_tool(irc, msg, caller),
                     self._build_notify_tool(irc, msg, caller),
                     self._build_bot_avatar_tool(irc, msg),
-                    self._build_meme_tool(msg),
+                    self._memes.build_tool(caller),
                     self._aurora.build(),
                     weather_tools.build(self._weather, self.log),
                 ):
@@ -5958,425 +5515,6 @@ class LLM(callbacks.Plugin):
 
     draw = wrap(draw, [("checkCapability", "llm.draw"), "text"])
 
-    def _meme_catalog(self) -> meme.MemeCatalog | None:
-        """The bundled template catalog plus topic tags and aliases. None
-        only when ``memes/templates.json`` is missing from the install."""
-        catalog = meme.bundled_catalog()
-        if catalog is None:
-            self.log.warning("meme: templates unavailable: %s missing", meme.CATALOG_PATH)
-            return None
-        catalog = catalog.with_keywords(meme_topics.TOPICS)
-        aliases = meme.parse_aliases(self.registryValue("memeAliases") or [])
-        return catalog.with_aliases(aliases) if aliases else catalog
-
-    def _meme_names(self, query: str, *, has_lines: bool) -> bool:
-        """True when the user chose the template, so the picker stays out.
-
-        An image URL or an exact id/name always counts. A fuzzy match
-        ("willy wonka" → Condescending Wonka) counts only when captions came
-        with it: "@meme y'all got any more of them flamethrowers" also
-        fuzzy-matches yallgot, and it is a request, not a name.
-
-        With no catalog there is nothing to pick from either: True sends the
-        request straight to ``_make_meme``, which says so once, instead of
-        spending a grounding call on a picker that cannot run.
-        """
-        if meme.is_http_url(query.strip()):
-            return True
-        catalog = self._meme_catalog()
-        if catalog is None:
-            return True
-        if catalog.exact(query) is not None:
-            return True
-        return has_lines and catalog.resolve(query) is not None
-
-    def _make_meme(
-        self,
-        msg: IrcMsg,
-        template_query: str,
-        lines: list[str],
-        options: meme.MemeOptions | None = None,
-    ) -> tuple[str | None, str]:
-        """Resolve, render, host. ``(url, error)``; one is set.
-
-        Shared by @meme and the make_meme tool so an unknown name or a wrong
-        caption count reads the same in both places.
-
-        Writes one $0 usage row per render, under model ``meme-render``:
-        free, but media generation is attributable, and @usage should count a
-        meme the way it counts a draw. A resolver miss never renders and gets
-        no row, same as a draw prompt that fails validation.
-        """
-        options = options or meme.MemeOptions()
-        catalog = self._meme_catalog()
-        if catalog is None:
-            return None, _("Meme templates are unavailable right now.")
-        plan = meme.plan_meme(catalog, template_query, lines, options)
-        if plan.error or plan.lines is None or plan.template is None:
-            return None, plan.error or _("Could not build that meme.")
-        self.log.info("meme: template=%s lines=%s", plan.template.id, len(lines))
-        # A template with picture slots gets generated pictures masked into
-        # its blanks before the captions go on; any other template keeps the
-        # whole-image edit below.
-        pictures: list[Image.Image | None] = []
-        picture_note = ""
-        if options.draw and plan.template.slots:
-            pictures, picture_note = self._slot_pictures(msg, plan.template, options.draw)
-        hosted, error = self._render_meme(plan.template, plan.lines, options, pictures)
-        try:
-            self.db.log_usage(
-                ircutils.nickFromHostmask(msg.prefix),
-                Caller.from_msg(msg).reply_target,
-                "meme",
-                "meme-render",
-                0,
-                0,
-                0.0,
-                prompt=" | ".join([plan.template.id, *lines])[:200],
-                status="success" if hosted else "error",
-                error_detail=error[:200],
-            )
-        except Exception:
-            self.log.exception("meme usage logging failed")
-        if not hosted:
-            return None, error
-        if picture_note:
-            return f"{hosted} — {picture_note}", ""
-        if options.draw and not plan.template.slots:
-            return self._edit_meme(msg, hosted, options.draw), ""
-        return hosted, ""
-
-    # Parallel picture generations for one meme; the starter pack has four.
-    _MEME_PICTURE_WORKERS = 4
-
-    def _slot_pictures(
-        self, msg: IrcMsg, template: meme.MemeTemplate, draw: str
-    ) -> tuple[list[Image.Image | None], str]:
-        """One generated picture per slot, and a note if any failed.
-
-        Each slot's picture is generated at the aspect ratio nearest its
-        box, in parallel, and booked as its own ``meme`` usage row under the
-        image model. A failed slot stays blank and the note says why: the
-        captions are the meme, the pictures are extras.
-        """
-        assert template.image is not None
-        base = meme_render.load_image(template.image)
-        drawings = meme.slot_drawings(draw, len(template.slots))
-        # One generation per distinct description, reused for every slot
-        # that asks for it: "same" must show the same picture twice.
-        first_slot: dict[str, int] = {}
-        for index, drawing in enumerate(drawings):
-            first_slot.setdefault(drawing, index)
-
-        def one(drawing: str) -> MemePicture:
-            width, height = meme_render.slot_size(base, template.slots[first_slot[drawing]])
-            ratio = meme.nearest_aspect_ratio(width, height)
-            return self.llm_service.image_generate(drawing, aspect_ratio=ratio)
-
-        unique = list(first_slot)
-        workers = min(self._MEME_PICTURE_WORKERS, len(unique))
-        with ThreadPoolExecutor(max_workers=workers) as pool:
-            results = dict(zip(unique, pool.map(one, unique), strict=True))
-        made: dict[str, Image.Image | None] = {}
-        errors: list[str] = []
-        for drawing, result in results.items():
-            try:
-                self.db.log_usage(
-                    ircutils.nickFromHostmask(msg.prefix),
-                    Caller.from_msg(msg).reply_target,
-                    "meme",
-                    result.model,
-                    0,
-                    0,
-                    result.cost,
-                    prompt=drawing[:200],
-                    status="error" if result.error else "success",
-                    error_detail=(result.error or "")[:200],
-                )
-            except Exception:
-                self.log.exception("meme usage logging failed")
-            picture = None
-            if result.data:
-                try:
-                    picture = meme_render.load_image(result.data)
-                except Exception:
-                    self.log.exception("meme: generated picture unreadable")
-            if picture is None:
-                errors.append(result.error or "no picture")
-            made[drawing] = picture
-        self.log.info(
-            "meme_pictures: template=%s slots=%s generated=%s failed=%s",
-            template.id,
-            len(template.slots),
-            len(made),
-            len(errors),
-        )
-        pictures = [made[drawing] for drawing in drawings]
-        if not errors:
-            return pictures, ""
-        if len(errors) == len(made):
-            return pictures, f"picture not added: {errors[0]}"
-        return pictures, f"{len(errors)} of {len(made)} pictures not added: {errors[0]}"
-
-    def _render_meme(
-        self,
-        template: meme.MemeTemplate,
-        lines: list[str],
-        options: meme.MemeOptions,
-        pictures: list[Image.Image | None] | None = None,
-    ) -> tuple[str | None, str]:
-        """Draw the captions and host the PNG. ``(url, error)``; one is set.
-
-        ``pictures`` go into the template's slots first, so the captions sit
-        on top. A custom template's image is fetched through the same
-        guarded downloader as any untrusted URL.
-        """
-        source: Path | bytes | None = template.image
-        if template.background:
-            fetched = self.llm_service._download_image_bytes(template.background)
-            if fetched is None:
-                return None, _("Could not fetch that image.")
-            source = fetched[0]
-        if source is None:
-            return None, _("That template has no image.")
-        try:
-            image = meme_render.load_image(source)
-            if pictures and template.slots:
-                image = meme_render.insert_pictures(image, template.slots, pictures)
-            png = meme_render.render(
-                image,
-                template.boxes,
-                lines,
-                font=options.font,
-                layout_top=options.layout_top,
-            )
-        except Exception:
-            self.log.exception("meme: render failed for %s", template.id)
-            return None, _("Could not draw that meme.")
-        hosted = self.llm_service._save_image_bytes(png, "png")
-        return (hosted, "") if hosted else (None, _("Could not save that meme."))
-
-    def _edit_meme(self, msg: IrcMsg, hosted: str, draw: str) -> str:
-        """Send the captioned meme through the edit model; the line to post.
-
-        The captions are already pixels, so a refusal costs the picture and
-        not the meme: the reply is the captioned URL with a note. The edit's
-        own row goes into the usage table under the edit model, beside the
-        $0 render row, at what xAI reported (or the list price).
-        """
-        channel = Caller.from_msg(msg).reply_target
-        result = self.llm_service.image_edit(hosted, draw, channel=channel)
-        try:
-            self.db.log_usage(
-                ircutils.nickFromHostmask(msg.prefix),
-                channel,
-                "meme",
-                result.model,
-                0,
-                0,
-                result.cost,
-                prompt=draw[:200],
-                status="error" if result.error else "success",
-                error_detail=(result.error or "")[:200],
-            )
-        except Exception:
-            self.log.exception("meme usage logging failed")
-        self.log.info("meme_edit: draw=%r -> %s", draw[:120], result.error or result.url)
-        if result.error or not result.url:
-            return f"{hosted} — picture not added: {result.error or 'no image'}"
-        return result.url
-
-    def _meme_or_infer(
-        self,
-        msg: IrcMsg,
-        template_query: str,
-        lines: list[str],
-        options: meme.MemeOptions | None = None,
-        *,
-        named: bool = True,
-        context: str | None = None,
-    ) -> tuple[str | None, str]:
-        """Render a named template, or let the picker choose one.
-
-        The picker runs only when ``template_query`` names nothing the
-        catalog knows — '@meme waiting for CI', or a miss with captions
-        ('@meme how did you get so strong | ...'). When the picker declines
-        and the user had ``named`` a template, the resolver's did-you-mean
-        list follows its reason; a brief gets the reason alone.
-        """
-        if self._meme_names(template_query, has_lines=any(x.strip() for x in lines)):
-            return self._make_meme(msg, template_query, lines, options)
-        request = " | ".join(x for x in [template_query, *lines] if x)
-        if options and options.draw:
-            # The chat model's picture instruction is the subject of the
-            # meme; without it the picker captioned a costume "My Meme".
-            request = f"{request}\nPicture: {options.draw}"
-        hosted, error = self._infer_meme(msg, request, options, context=context)
-        if hosted is None and named:
-            _hosted, resolver_error = self._make_meme(msg, template_query, lines, options)
-            error = f"{error} {resolver_error}"
-        return hosted, error
-
-    def _infer_meme(
-        self,
-        msg: IrcMsg,
-        request: str,
-        options: meme.MemeOptions | None = None,
-        *,
-        context: str | None = None,
-    ) -> tuple[str | None, str]:
-        """Let the meme model pick the template and captions, then render.
-
-        Runs only when the user named no template the catalog knows. The
-        pick is validated by :func:`meme.parse_pick` before anything renders;
-        the picker's own completion is booked as a ``meme`` usage row under
-        its model, beside the $0 row the render writes. Success is
-        ``url — id | line | line`` so the channel sees what was chosen and
-        can redo it by hand.
-        """
-        catalog = self._meme_catalog()
-        if catalog is None:
-            return None, _("Meme templates are unavailable right now.")
-        channel = Caller.from_msg(msg).reply_target
-        pick = self.llm_service.meme_pick(
-            request,
-            catalog_brief=meme.catalog_brief(
-                catalog,
-                request,
-                popular=meme.SEARCH_BRIEF_POPULAR,
-                matches=meme.SEARCH_BRIEF_MATCHES,
-            ),
-            channel=channel,
-            context=context,
-            search=lambda query: meme.search_brief(catalog, query),
-        )
-        try:
-            self.db.log_usage(
-                ircutils.nickFromHostmask(msg.prefix),
-                channel,
-                "meme",
-                pick.model,
-                pick.prompt_tokens,
-                pick.completion_tokens,
-                pick.cost,
-                prompt=request[:200],
-                status="error" if pick.error else "success",
-                error_detail=(pick.error or "")[:200],
-            )
-        except Exception:
-            self.log.exception("meme usage logging failed")
-        if pick.error:
-            return None, pick.error
-        choice = meme.parse_pick(pick.content, catalog)
-        self.log.info("meme_pick: request=%r -> %s", request[:120], choice)
-        if isinstance(choice, str):
-            return None, choice
-        options = options or meme.MemeOptions()
-        if choice.draw and not options.draw:
-            options = replace(options, draw=choice.draw)
-        hosted, error = self._make_meme(msg, choice.template.id, choice.lines, options)
-        if hosted is None:
-            return None, error
-        return f"{hosted} — {' | '.join([choice.template.id, *choice.lines])}", ""
-
-    def _build_meme_tool(self, msg: IrcMsg):
-        """Build the ``make_meme`` tool schema + handler.
-
-        Same shape as :meth:`_build_irc_lookup_tool`. The model transcribes
-        the template name the user said; resolution is :mod:`meme`'s job, and
-        a miss comes back as an error with suggestions for the model to relay.
-        """
-        from .assistant import ToolResult
-
-        schema = {
-            "type": "function",
-            "function": {
-                "name": "make_meme",
-                "description": (
-                    "Make a meme and return the image URL. Two "
-                    "modes: the user names a template and gives captions "
-                    "(template + lines), or the user asks for a meme about "
-                    "something (brief) and the tool picks the template and "
-                    "writes the captions. Returns an error listing similar "
-                    "template names when a named template is unknown."
-                ),
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "template": {
-                            "type": "string",
-                            "description": (
-                                "The meme's name exactly as the user wrote it, e.g. "
-                                "'drake', 'distracted boyfriend', 'this is fine' — or "
-                                "an image URL the user pasted, to caption that image. "
-                                "Do not choose one yourself."
-                            ),
-                        },
-                        "lines": {
-                            "type": "array",
-                            "items": {"type": "string"},
-                            "description": (
-                                "The captions in order, top to bottom / left to "
-                                "right, verbatim from the user. Empty when the user "
-                                "gave none."
-                            ),
-                        },
-                        "brief": {
-                            "type": "string",
-                            "description": (
-                                "What the meme should be about, in the user's words, "
-                                "when they did not name a template. Leave template "
-                                "empty in that case."
-                            ),
-                        },
-                        "draw": {
-                            "type": "string",
-                            "description": (
-                                "Only if the user asked to change the picture itself: "
-                                "what to put in a blank photo area, or who/what to "
-                                "swap in ('make the boyfriend a sysadmin'). For a "
-                                "template with several picture areas, one description "
-                                "per area separated by ' | '. Costs a draw per "
-                                "picture; omit otherwise."
-                            ),
-                        },
-                    },
-                    "required": [],
-                },
-            },
-        }
-
-        def handler(arguments: dict[str, Any]) -> ToolResult:
-            template = arguments.get("template") or ""
-            lines = arguments.get("lines") or []
-            brief = arguments.get("brief") or ""
-            if not (
-                isinstance(template, str) and isinstance(lines, list) and isinstance(brief, str)
-            ):
-                return ToolResult(
-                    content=json.dumps(
-                        {"error": "template and brief must be strings and lines a list"}
-                    )
-                )
-            lines = [str(line) for line in lines][: meme.MAX_LINES]
-            draw = arguments.get("draw")
-            options = meme.MemeOptions(
-                draw=draw.strip() if isinstance(draw, str) and draw.strip() else None,
-            )
-            self.log.info(
-                "make_meme: template=%r brief=%r lines=%s", template, brief[:80], len(lines)
-            )
-            if not (template.strip() or brief.strip()):
-                return ToolResult(content=json.dumps({"error": "Give a template or a brief."}))
-            hosted, error = self._meme_or_infer(
-                msg, template.strip() or brief.strip(), lines, options, named=bool(template.strip())
-            )
-            if hosted is None:
-                return ToolResult(content=json.dumps({"error": error}))
-            return ToolResult(content=json.dumps({"status": "ok", "message": hosted}))
-
-        return [schema], {"make_meme": handler}
-
     def meme(
         self,
         irc: callbacks.Irc,
@@ -6418,7 +5556,7 @@ class LLM(callbacks.Plugin):
 
         head, _sep, word = template_query.partition(" ")
         if head.lower() == "list" and not lines:
-            catalog = self._meme_catalog()
+            catalog = self._memes.catalog()
             if catalog is None:
                 self.delivery.error(irc, _("Meme templates are unavailable right now."))
                 return
@@ -6448,7 +5586,9 @@ class LLM(callbacks.Plugin):
         # there too — the same canon block and subject dossier @draw feeds
         # its planner, so "@meme spirit costume of <real person>" carries what
         # they look like into the edit.
-        picks = not self._meme_names(template_query, has_lines=any(x.strip() for x in lines))
+        picks = not self._memes.names_template(
+            template_query, has_lines=any(x.strip() for x in lines)
+        )
         stop_typing = self.llm_service._begin_typing(irc, msg) if picks else None
         # One permit for the whole picker path: dossier, meme_pick, the slot
         # pictures and the edit. Nothing inside may take another (no nesting).
@@ -6456,8 +5596,8 @@ class LLM(callbacks.Plugin):
         try:
             with self._allow_concurrent(), permit:
                 context = self._meme_grounding(pf, text) if picks else None
-                hosted, error = self._meme_or_infer(
-                    msg, template_query, lines, options, context=context
+                hosted, error = self._memes.make(
+                    pf.caller, template_query, lines, options, context=context
                 )
         finally:
             if stop_typing:
@@ -6525,10 +5665,9 @@ class LLM(callbacks.Plugin):
         for opt, value in optlist:
             if opt == "min":
                 min_users = int(value)
-        rows = self._query_channels(irc)
+        rows = self._lookup.channels(irc)
         if rows is None:
-            err = self._irc_queries.last_error(self._network_of(irc), "LIST")
-            self.delivery.error(irc, err or self._IRC_QUERY_SILENT)
+            self.delivery.error(irc, self._lookup.channels_error(irc))
             return
         self.delivery.reply(
             irc, ircquery.format_channels(rows, pattern=pattern, min_users=min_users)
@@ -6547,7 +5686,7 @@ class LLM(callbacks.Plugin):
             return
         configured = self.registryValue("assistantModel", channel) or "unset"
         served = (getattr(self, "_served_models", None) or {}).get(
-            (self._network_of(irc), channel.lower())
+            (network_of(irc), channel.lower())
         )
         if served is None:
             self.delivery.reply(
@@ -6617,9 +5756,9 @@ class LLM(callbacks.Plugin):
         if not target or not ircutils.isChannel(target):
             self.delivery.error(irc, _("Give a channel name, like #chan."))
             return
-        result = self._query_names(irc, target)
+        result = self._lookup.names(irc, target)
         if result is None:
-            self.delivery.error(irc, self._IRC_QUERY_SILENT)
+            self.delivery.error(irc, irc_lookup.SILENT)
             return
         if result.error is not None:
             self.delivery.error(irc, f"{target}: {result.error}")

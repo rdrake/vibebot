@@ -85,7 +85,7 @@ class TestChannelsCommand:
 
     def test_server_silence_is_reported_not_hung(self, lookup_env, mocker) -> None:
         plugin, irc, msg = lookup_env
-        mocker.patch.object(plugin, "_IRC_QUERY_TIMEOUT", 0.01)
+        mocker.patch("llm.irc_lookup.QUERY_TIMEOUT", 0.01)
 
         plugin.channels(irc, msg, [])
 
@@ -161,7 +161,7 @@ class TestIrcLookupTool:
     def test_schema_offers_channels_and_names(self, lookup_env) -> None:
         plugin, irc, _msg = lookup_env
 
-        schemas, handlers = plugin._build_irc_lookup_tool(irc)
+        schemas, handlers = plugin._build_irc_lookup_tool(irc, None)
 
         assert [s["function"]["name"] for s in schemas] == ["irc_lookup"]
         params = schemas[0]["function"]["parameters"]
@@ -171,7 +171,7 @@ class TestIrcLookupTool:
     def test_channels_returns_structured_rows(self, lookup_env) -> None:
         plugin, irc, _msg = lookup_env
         serve_list(plugin, irc, [("#a", 3, "\x02Alpha\x02"), ("#b", 12, "")])
-        _, handlers = plugin._build_irc_lookup_tool(irc)
+        _, handlers = plugin._build_irc_lookup_tool(irc, None)
 
         result = handlers["irc_lookup"]({"kind": "channels"})
 
@@ -186,7 +186,7 @@ class TestIrcLookupTool:
     def test_channels_filters_by_target_glob(self, lookup_env) -> None:
         plugin, irc, _msg = lookup_env
         serve_list(plugin, irc, [("#linux", 3, ""), ("#bsd", 12, "")])
-        _, handlers = plugin._build_irc_lookup_tool(irc)
+        _, handlers = plugin._build_irc_lookup_tool(irc, None)
 
         payload = json.loads(
             handlers["irc_lookup"]({"kind": "channels", "target": "#lin*"}).content
@@ -197,7 +197,7 @@ class TestIrcLookupTool:
     def test_channels_caps_rows_but_reports_total(self, lookup_env) -> None:
         plugin, irc, _msg = lookup_env
         serve_list(plugin, irc, [(f"#c{i}", i, "") for i in range(60)])
-        _, handlers = plugin._build_irc_lookup_tool(irc)
+        _, handlers = plugin._build_irc_lookup_tool(irc, None)
 
         payload = json.loads(handlers["irc_lookup"]({"kind": "channels"}).content)
 
@@ -208,7 +208,7 @@ class TestIrcLookupTool:
     def test_names_returns_nicks(self, lookup_env) -> None:
         plugin, irc, _msg = lookup_env
         serve_names(plugin, irc, "#chan", ["@alice +bob", "carol"])
-        _, handlers = plugin._build_irc_lookup_tool(irc)
+        _, handlers = plugin._build_irc_lookup_tool(irc, None)
 
         payload = json.loads(handlers["irc_lookup"]({"kind": "names", "target": "#chan"}).content)
 
@@ -221,7 +221,7 @@ class TestIrcLookupTool:
 
     def test_names_requires_a_channel_target(self, lookup_env) -> None:
         plugin, irc, _msg = lookup_env
-        _, handlers = plugin._build_irc_lookup_tool(irc)
+        _, handlers = plugin._build_irc_lookup_tool(irc, None)
 
         payload = json.loads(handlers["irc_lookup"]({"kind": "names", "target": "alice"}).content)
 
@@ -231,7 +231,7 @@ class TestIrcLookupTool:
     def test_names_server_error_is_passed_through(self, lookup_env) -> None:
         plugin, irc, _msg = lookup_env
         serve_names(plugin, irc, "#nope", [], error="No such channel")
-        _, handlers = plugin._build_irc_lookup_tool(irc)
+        _, handlers = plugin._build_irc_lookup_tool(irc, None)
 
         payload = json.loads(handlers["irc_lookup"]({"kind": "names", "target": "#nope"}).content)
 
@@ -239,8 +239,8 @@ class TestIrcLookupTool:
 
     def test_timeout_is_an_error_payload(self, lookup_env, mocker) -> None:
         plugin, irc, _msg = lookup_env
-        mocker.patch.object(plugin, "_IRC_QUERY_TIMEOUT", 0.01)
-        _, handlers = plugin._build_irc_lookup_tool(irc)
+        mocker.patch("llm.irc_lookup.QUERY_TIMEOUT", 0.01)
+        _, handlers = plugin._build_irc_lookup_tool(irc, None)
 
         payload = json.loads(handlers["irc_lookup"]({"kind": "channels"}).content)
 
@@ -293,7 +293,7 @@ class TestIrcLookupWhois:
     def test_whois_sends_remote_whois_and_returns_fields(self, lookup_env) -> None:
         plugin, irc, _msg = lookup_env
         serve_whois(plugin, irc, "eck")
-        _, handlers = plugin._build_irc_lookup_tool(irc)
+        _, handlers = plugin._build_irc_lookup_tool(irc, None)
 
         payload = json.loads(handlers["irc_lookup"]({"kind": "whois", "target": "eck"}).content)
 
@@ -318,7 +318,7 @@ class TestIrcLookupWhois:
     def test_whois_no_such_nick(self, lookup_env) -> None:
         plugin, irc, _msg = lookup_env
         serve_whois(plugin, irc, "nobody", error="No such nick/channel")
-        _, handlers = plugin._build_irc_lookup_tool(irc)
+        _, handlers = plugin._build_irc_lookup_tool(irc, None)
 
         payload = json.loads(handlers["irc_lookup"]({"kind": "whois", "target": "nobody"}).content)
 
@@ -326,7 +326,7 @@ class TestIrcLookupWhois:
 
     def test_whois_rejects_a_non_nick_target_without_sending(self, lookup_env) -> None:
         plugin, irc, _msg = lookup_env
-        _, handlers = plugin._build_irc_lookup_tool(irc)
+        _, handlers = plugin._build_irc_lookup_tool(irc, None)
 
         for bad in ("", "#chan", "two words", "a" * 80):
             payload = json.loads(handlers["irc_lookup"]({"kind": "whois", "target": bad}).content)
@@ -337,8 +337,8 @@ class TestIrcLookupWhois:
         """One grep answers 'did the model call the tool?' next time."""
         plugin, irc, _msg = lookup_env
         serve_whois(plugin, irc, "eck")
-        log = mocker.patch.object(plugin, "log")
-        _, handlers = plugin._build_irc_lookup_tool(irc)
+        log = mocker.patch.object(plugin._lookup, "_log")
+        _, handlers = plugin._build_irc_lookup_tool(irc, None)
 
         handlers["irc_lookup"]({"kind": "whois", "target": "eck"})
 

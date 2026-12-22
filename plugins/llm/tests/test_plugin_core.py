@@ -8,7 +8,7 @@ import time
 from typing import TYPE_CHECKING
 
 import pytest
-from llm import addressing, agenda, delivery, ircquery
+from llm import addressing, agenda, delivery, irc_lookup
 from llm.delivery import Delivery
 from llm.identity import Caller, Identity
 from llm.service import AssistantResult, Spend
@@ -1156,7 +1156,7 @@ class TestStartupNotification:
         mocker.patch.object(LLM, "__init__", lambda self, irc: None)
         plugin = LLM.__new__(LLM)
         plugin._pending_channels = set()
-        plugin._irc_queries = ircquery.IrcQueryRegistry()
+        plugin._lookup = irc_lookup.IrcLookup(mocker.Mock(), mocker.Mock())
         plugin._startup_notified = False
         plugin.log = mocker.MagicMock()
 

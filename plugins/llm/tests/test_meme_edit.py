@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 from llm import meme, provider
+from llm.identity import Caller
 from llm.service import ImageResult, LLMService
 
 from .conftest import make_registry_side_effect
@@ -233,7 +234,7 @@ class TestPictureFromThePicker:
 
     def test_tool_draw_parameter(self, meme_plugin) -> None:
         plugin, _, mock_msg = meme_plugin
-        _, handlers = plugin._build_meme_tool(mock_msg)
+        _, handlers = plugin._memes.build_tool(Caller.from_msg(mock_msg))
 
         payload = json.loads(
             handlers["make_meme"](
@@ -255,7 +256,7 @@ class TestPictureFromThePicker:
         if picker_draw:
             pick["draw"] = picker_draw
         plugin.llm_service.meme_pick.return_value = MemePick(json.dumps(pick), "test-model")
-        _, handlers = plugin._build_meme_tool(mock_msg)
+        _, handlers = plugin._memes.build_tool(Caller.from_msg(mock_msg))
 
         handlers["make_meme"]({"brief": "drake on ci", "draw": "make drake a sysadmin"})
 
@@ -277,7 +278,7 @@ class TestPictureFromThePicker:
 
     def test_tool_draw_with_a_brief_reaches_the_picker(self, meme_plugin) -> None:
         plugin, _, mock_msg = meme_plugin
-        _, handlers = plugin._build_meme_tool(mock_msg)
+        _, handlers = plugin._memes.build_tool(Caller.from_msg(mock_msg))
 
         handlers["make_meme"]({"brief": "spirit costume", "draw": "an Irish republican"})
 

@@ -33,7 +33,7 @@ def env(plugin_env, mocker):
     irc.network = "afternet"
     irc.state.capabilities_ack = {"draft/metadata-2"}
     plugin.registryValue.side_effect = make_registry_side_effect({})
-    mocker.patch.object(plugin, "_IRC_QUERY_TIMEOUT", 0.2)
+    mocker.patch("llm.irc_lookup.QUERY_TIMEOUT", 0.2)
     return plugin, irc, msg
 
 
