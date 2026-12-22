@@ -136,7 +136,3 @@ The five default labels are used as-is: `needs-triage`, `needs-info`, `ready-for
 ### Domain docs
 
 Single-context: `GLOSSARY.md` and `docs/adr/` at the repo root (`docs/adr/` is created when the first decision is recorded). See `docs/agents/domain.md`.
-
-## Go rewrite (v9)
-
-The Go rewrite lives in `go/` with its own Makefile: build and test with `cd go && make all`. Specs and plans live under `docs/superpowers/`. The Python tree in `plugins/` remains the production bot.

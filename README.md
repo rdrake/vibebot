@@ -161,7 +161,6 @@ vibebot/
 │   │   └── verse/           # verse world store, avatars, compaction, tooling
 │   └── tests/               # unit + Hypothesis property tests
 ├── plugins/rejoin/          # Rejoin after kicks, bans and forced parts
-├── go/                      # v9 Go rewrite (in progress)
 ├── docs/guide/              # MkDocs source for the published guide
 ├── docs/plans/              # Design and implementation plans
 ├── scripts/                 # Maintenance and compatibility scripts
