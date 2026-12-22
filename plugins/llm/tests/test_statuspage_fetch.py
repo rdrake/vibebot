@@ -205,7 +205,7 @@ class TestConditionalGet:
 
 
 class TestRealOpenerRefusesRedirects:
-    """Exercises _default_opener_factory itself, not a FakeOpener.
+    """Exercises no_redirect_opener itself, not a FakeOpener.
 
     Redirect refusal is the canonical SSRF escape: a 302 to a link-local
     address would otherwise land instance metadata in the poller cache and

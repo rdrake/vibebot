@@ -1269,17 +1269,8 @@ class TestConversationPersistence:
 
     Round-trip, upsert (no duplicates), and case-insensitive
     save/delete are covered by ``test_persistence_conversation_properties.py``.
-    What remains here exercises paths the property tests do not cover:
-    the bulk ``delete_all_conversations`` and the corrupt-JSON load path.
+    What remains here exercises the corrupt-JSON load path.
     """
-
-    def test_delete_all_conversations(self, test_db: LLMDatabase) -> None:
-        """GIVEN multiple conversations WHEN delete_all THEN all are removed."""
-        test_db.save_conversation("user1", "#chan", [], 1000.0)
-        test_db.save_conversation("user2", "#chan", [], 1000.0)
-        test_db.delete_all_conversations()
-
-        assert len(test_db.load_conversations()) == 0
 
     def test_load_removes_multiple_corrupt_rows_atomically(self, test_db: LLMDatabase) -> None:
         """GIVEN several corrupt rows interleaved with valid ones WHEN load THEN
@@ -1465,13 +1456,6 @@ class TestMemoryCandidates:
         assert removed == 1
         remaining = [c.id for c in test_db.get_memory_candidates("user1")]
         assert remaining == [fresh]
-
-    def test_delete_all_candidates(self, test_db: LLMDatabase) -> None:
-        """GIVEN multiple candidates WHEN delete_all THEN every one is removed."""
-        test_db.add_memory_candidate("user1", "a", "#test")
-        test_db.add_memory_candidate("user1", "b", "#test")
-        assert test_db.delete_all_memory_candidates("user1") == 2
-        assert test_db.get_memory_candidates("user1") == []
 
 
 class TestUserInstructions:

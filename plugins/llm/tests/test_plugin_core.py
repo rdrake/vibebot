@@ -1470,24 +1470,30 @@ def test_known_channels_span_every_connected_network(plugin_env, mocker) -> None
 class TestDoCapNewRequestsExperimentalCaps:
     """AfterNET's bouncer advertises draft/multiline by CAP NEW after SASL.
 
-    Stock Limnoria filters CAP NEW through REQUEST_CAPABILITIES only, so
-    without the patch draft/multiline is never requested and long replies
-    fall back to @more. With experimentalExtensions on, the patched handler
-    must register the new caps and request the ones the bot wants.
+    Limnoria's CAP NEW handler requests from REQUEST_CAPABILITIES only, so
+    unless that set is widened draft/multiline is never requested and long
+    replies fall back to @more. These run Limnoria's own handler.
     """
 
     @pytest.fixture
     def cap_new(self, mocker: MockerFixture):
-        from llm.plugin import _patch_irc_docapnew
+        from llm.plugin import _patch_request_caps
         from supybot import conf, irclib, ircmsgs
 
-        _patch_irc_docapnew()
+        # Limnoria's CAP LS handler updates this set in place, so start from a
+        # known one rather than whatever an earlier test left behind.
+        mocker.patch.object(irclib.Irc, "REQUEST_CAPABILITIES", {"message-tags", "sasl"})
+        mocker.patch.object(irclib.Irc, "REQUEST_EXPERIMENTAL_CAPABILITIES", {"draft/multiline"})
         setting = conf.supybot.protocols.irc.experimentalExtensions
         original = setting()
-        setting.setValue(True)
 
-        def send(caps: str, *, acked: set[str] | None = None, state=None):
+        def send(
+            caps: str, *, acked: set[str] | None = None, state=None, experimental: bool = True
+        ):
+            setting.setValue(experimental)
+            _patch_request_caps()
             irc = mocker.MagicMock()
+            irc.REQUEST_CAPABILITIES = irclib.Irc.REQUEST_CAPABILITIES
             irc.state.capabilities_ls = {
                 "draft/multiline": None,
                 "message-tags": None,
@@ -1509,6 +1515,11 @@ class TestDoCapNewRequestsExperimentalCaps:
 
         irc._addCapabilities.assert_called_once_with("draft/multiline", msg)
         irc.requestCapabilities.assert_called_once_with({"draft/multiline"})
+
+    def test_draft_caps_stay_unrequested_without_experimental_extensions(self, cap_new) -> None:
+        irc, _ = cap_new("draft/multiline", experimental=False)
+
+        irc.requestCapabilities.assert_not_called()
 
     def test_an_already_acked_cap_is_not_requested_again(self, cap_new) -> None:
         irc, _ = cap_new("draft/multiline", acked={"message-tags", "draft/multiline"})

@@ -75,12 +75,6 @@ class ConversationContextMachine(RuleBasedStateMachine):
         self.ctx.clear_channel(channel)
         self.channel.pop(channel.lower(), None)
 
-    @rule()
-    def clear_all(self) -> None:
-        self.ctx.clear_all()
-        self.personal.clear()
-        self.channel.clear()
-
     # ---- invariants ----
 
     @invariant()

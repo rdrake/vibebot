@@ -749,11 +749,6 @@ class LLMDatabase:
                 (nick.lower(), channel.lower()),
             )
 
-    def delete_all_conversations(self) -> None:
-        """Delete all conversations from the database."""
-        with self._write_txn() as conn:
-            conn.execute("DELETE FROM conversations")
-
     def load_conversations(self) -> list[tuple[str, str, list[dict[str, str]], float]]:
         """Load all conversations from the database.
 
@@ -1763,22 +1758,14 @@ class LLMDatabase:
         # dimension is always a hardcoded column name from our own code,
         # never user input, so string interpolation is safe here.
         conn = self._connect()
-        if since is not None:
-            rows = conn.execute(
-                f"SELECT {dimension}, COUNT(*), COALESCE(SUM(prompt_tokens), 0), "
-                f"COALESCE(SUM(completion_tokens), 0), COALESCE(SUM(cost), 0.0) "
-                f"FROM usage WHERE timestamp >= ? "
-                f"GROUP BY {dimension} ORDER BY SUM(cost) DESC LIMIT ?",
-                (since, limit),
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                f"SELECT {dimension}, COUNT(*), COALESCE(SUM(prompt_tokens), 0), "
-                f"COALESCE(SUM(completion_tokens), 0), COALESCE(SUM(cost), 0.0) "
-                f"FROM usage "
-                f"GROUP BY {dimension} ORDER BY SUM(cost) DESC LIMIT ?",
-                (limit,),
-            ).fetchall()
+        where, params = ("WHERE timestamp >= ? ", (since,)) if since is not None else ("", ())
+        rows = conn.execute(
+            f"SELECT {dimension}, COUNT(*), COALESCE(SUM(prompt_tokens), 0), "
+            f"COALESCE(SUM(completion_tokens), 0), COALESCE(SUM(cost), 0.0) "
+            f"FROM usage {where}"
+            f"GROUP BY {dimension} ORDER BY SUM(cost) DESC LIMIT ?",
+            (*params, limit),
+        ).fetchall()
         return [
             UsageBreakdown(
                 name=row[0],
@@ -2176,15 +2163,6 @@ class LLMDatabase:
             cursor = conn.execute(
                 "DELETE FROM memory_candidates WHERE nick = ? AND last_seen < ?",
                 (nick.lower(), older_than),
-            )
-            return cursor.rowcount
-
-    def delete_all_memory_candidates(self, nick: str) -> int:
-        """Delete every candidate for a user."""
-        with self._write_txn() as conn:
-            cursor = conn.execute(
-                "DELETE FROM memory_candidates WHERE nick = ?",
-                (nick.lower(),),
             )
             return cursor.rowcount
 

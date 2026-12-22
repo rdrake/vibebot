@@ -24,7 +24,6 @@ from llm.prompts import CHAT_SYSTEM_PROMPT, PENDING_TASKS_GUIDANCE
 from llm.service import (
     _REPEAT_RETRY_NUDGE,
     LLMService,
-    _depoison_verse_history,
     _is_degraded_reply,
     _is_echo_reply,
     _is_verse_denial,
@@ -2582,32 +2581,6 @@ class TestVerseDegradedGuard:
         assert _trim_history_window(short, max_messages) == short
         assert _trim_history_window(None, max_messages) is None
         assert _trim_history_window([], max_messages) == []
-
-    def test_depoison_verse_history_strips_both_and_windows(self) -> None:
-        """GIVEN a thread with a denial, a collapse, clean turns, and more
-        than the window WHEN de-poisoned THEN both poisoned assistant turns
-        are gone and the result is capped at the verse window."""
-        history = [
-            {"role": "user", "content": "what happened at alton towers"},
-            {"role": "assistant", "content": "That never happened, pure fiction not in the canon."},
-            {"role": "user", "content": "and the science lab"},
-            {"role": "assistant", "content": self.LOOPING},
-            *(
-                msg
-                for i in range(12)
-                for msg in (
-                    {"role": "user", "content": f"then what {i}"},
-                    {"role": "assistant", "content": f"The lads charged onward, scene {i}."},
-                )
-            ),
-        ]
-        result = _depoison_verse_history(history)
-        assert result is not None
-        # Windowed to the verse cap.
-        assert len(result) == 10
-        # Neither poisoned turn survives.
-        assert all(_is_verse_denial(m["content"]) is False for m in result)
-        assert all(_is_degraded_reply(m["content"]) is False for m in result)
 
     def test_chat_profile_retries_and_recovers_when_reply_collapses(
         self, service: LLMService, mocker: MockerFixture

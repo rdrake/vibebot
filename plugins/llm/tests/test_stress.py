@@ -158,7 +158,8 @@ class TestMultiUserContextIsolation:
             try:
                 for _ in range(20):
                     time.sleep(0.01)
-                    ctx.clear_all()
+                    for n in range(10):
+                        ctx.clear(f"user{n}", "#test")
             except Exception as e:
                 with lock:
                     errors.append(e)

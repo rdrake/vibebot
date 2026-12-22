@@ -12,7 +12,7 @@ import contextlib
 import logging
 import time
 from collections.abc import Callable
-from typing import Any, NamedTuple, Protocol
+from typing import Any, NamedTuple
 
 _LOG = logging.getLogger("llm.verse.compaction")
 SECONDS_PER_DAY = 86400
@@ -250,12 +250,6 @@ class VerseCallUsage(NamedTuple):
     prompt_tokens: int
     completion_tokens: int
     cost: float
-
-
-class VerseModelClient(Protocol):
-    def call(
-        self, *, op: str, model: str, messages: list[dict[str, str]]
-    ) -> tuple[str, VerseCallUsage]: ...
 
 
 class ProviderVerseClient:
