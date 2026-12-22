@@ -23,7 +23,8 @@ from llm.context import Role
 from llm.identity import Caller, Identity
 from llm.persistence import UsageBreakdown, UsageRank, UsageSummary
 from llm.plugin import LLM, PreflightResult
-from llm.service import AssistantResult, ReminderParseResult, Spend
+from llm.service import ReminderParseResult
+from llm.turn import AssistantResult, Spend
 
 from .conftest import (
     assistant_result,

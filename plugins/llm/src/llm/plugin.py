@@ -74,15 +74,9 @@ from .profile import (
     PROFILES,
 )
 from .reply_guards import REMINDER_MUTATION_CONTEXT_NOTES
-from .service import (
-    SILENT_TOOLS,
-    AssistantRequestContext,
-    AssistantResult,
-    ImageResult,
-    LLMService,
-    account_from_server_tags,
-)
+from .service import ImageResult, LLMService, account_from_server_tags
 from .tracing import TraceFilter, generate_request_id, request_id
+from .turn import SILENT_TOOLS, AssistantRequestContext, AssistantResult
 from .usertz import (
     SOURCE_SET,
     UserTz,

@@ -57,7 +57,8 @@ plugins/llm/src/llm/
 ├── plugin.py          # IRC command surface + Limnoria glue
 ├── addressing.py      # Is a line meant for the bot?
 ├── delivery.py        # Line shaping and thread-safe sending
-├── service.py         # Completions, tool loop, sanitisation, output shaping
+├── service.py         # Completions, media, sanitisation, output shaping
+├── turn.py            # One assistant turn: ask, run tools, check the reply
 ├── provider.py        # Stdlib HTTP to Anthropic and xAI
 ├── assistant.py       # Tool schemas and per-route visibility (function calling)
 ├── profile.py         # Route profiles: model, prompt, overlay, and caps per mode

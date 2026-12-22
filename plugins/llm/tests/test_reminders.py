@@ -12,7 +12,8 @@ from zoneinfo import ZoneInfo
 import pytest
 from llm.identity import Caller, Identity
 from llm.reminders import MAX_PENDING_PER_USER, format_reminders
-from llm.service import AssistantResult, ReminderParseResult, Spend, seconds_until_local
+from llm.service import ReminderParseResult, seconds_until_local
+from llm.turn import AssistantResult, Spend
 from llm.usertz import SOURCE_SET, UserTz
 
 from .conftest import (

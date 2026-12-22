@@ -690,7 +690,7 @@ def test_handlers_validate_and_pass_arguments(plugin_env, mocker) -> None:
 
 
 def test_weather_tools_are_advertised_on_ask(plugin_env) -> None:
-    from llm.service import AssistantResult, Spend
+    from llm.turn import AssistantResult, Spend
 
     plugin, irc, msg = plugin_env
     plugin.registryValue.side_effect = make_registry_side_effect()

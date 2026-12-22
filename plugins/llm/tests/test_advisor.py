@@ -15,7 +15,7 @@ import pytest
 from llm import provider
 from llm.assistant import ToolResult
 from llm.profile import PROFILE_VERSE
-from llm.service import ADVISOR_TIMEOUT
+from llm.turn import ADVISOR_TIMEOUT
 
 from .conftest import make_completion_response, make_tool_call
 

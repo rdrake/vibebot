@@ -385,7 +385,7 @@ class TestMakeMemeTool:
 
 class TestChatWiring:
     def _result(self):
-        from llm.service import AssistantResult, Spend
+        from llm.turn import AssistantResult, Spend
 
         return AssistantResult(
             content="ok",

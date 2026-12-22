@@ -186,7 +186,7 @@ class TestRateLimitFullFlow:
         3. After window expires, user can draw again
         4. Unflag flow works independently of rate limiting
         """
-        from llm.service import AssistantResult, Spend
+        from llm.turn import AssistantResult, Spend
 
         plugin, mock_irc = plugin_with_real_db
 

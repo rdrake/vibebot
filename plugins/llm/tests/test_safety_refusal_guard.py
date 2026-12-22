@@ -26,7 +26,8 @@ from llm.reply_guards import (
     is_safety_refusal,
     strip_safety_refusals,
 )
-from llm.service import REFUSAL_FALLBACK_MODEL, LLMService
+from llm.service import LLMService
+from llm.turn import REFUSAL_FALLBACK_MODEL
 
 from .conftest import make_completion_response, make_tool_call
 

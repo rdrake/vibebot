@@ -7,7 +7,7 @@ from typing import TYPE_CHECKING
 import pytest
 from llm.identity import Caller, Identity
 from llm.plugin import _VERSE_COMPACTION_MODEL, PreflightResult
-from llm.service import AssistantResult, Spend
+from llm.turn import AssistantResult, Spend
 
 from .conftest import make_completion_response
 from .verse.conftest import link_avatar

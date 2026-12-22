@@ -11,7 +11,7 @@ import pytest
 from llm import addressing, agenda, delivery, irc_lookup
 from llm.delivery import Delivery
 from llm.identity import Caller, Identity
-from llm.service import AssistantResult, Spend
+from llm.turn import AssistantResult, Spend
 
 from .conftest import make_caller, make_registry_side_effect, make_reminder_row
 
