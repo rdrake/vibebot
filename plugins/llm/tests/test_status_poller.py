@@ -176,55 +176,6 @@ class TestDisabled:
         assert plugin._fetch_calls == before
 
 
-class TestArming:
-    def test_arms_even_when_url_is_empty(self, status_plugin, mocker):
-        """Re-enabling statusPageUrls must resume polling without a reload."""
-        sched = mocker.patch("llm.plugin.schedule")
-        status_plugin._registry["statusPageUrls"] = []
-        status_plugin._schedule_status_poll()
-        assert sched.addEvent.called, "an empty URL must not disarm the timer forever"
-
-    def test_the_next_poll_is_one_interval_ahead(self, status_plugin, mocker):
-        sched = mocker.patch("llm.plugin.schedule")
-        status_plugin._now = 1000.0
-
-        status_plugin._schedule_status_poll()
-
-        assert sched.addEvent.call_args.kwargs["name"] == "llm_status_poll"
-        assert sched.addEvent.call_args.args[1] == 1000.0 + 120
-
-    def test_does_not_arm_when_closing(self, status_plugin, mocker):
-        sched = mocker.patch("llm.plugin.schedule")
-        status_plugin._llm_executor.closing = True
-        status_plugin._schedule_status_poll()
-        assert not sched.addEvent.called
-
-
-class TestInflightDedup:
-    def test_second_enqueue_while_inflight_submits_nothing(self, status_plugin, mocker):
-        mocker.patch("llm.plugin.schedule")
-        status_plugin._status_poll_inflight.set()
-        status_plugin._enqueue_status_poll()
-        assert not status_plugin._llm_executor.submit.called
-
-    def test_idle_enqueue_submits_one_poll(self, status_plugin, mocker):
-        mocker.patch("llm.plugin.schedule")
-
-        status_plugin._enqueue_status_poll()
-
-        assert status_plugin._llm_executor.submit.call_count == 1
-        assert status_plugin._llm_executor.submit.call_args.args[0] == "status_poll"
-        assert status_plugin._status_poll_inflight.is_set()
-
-    def test_closing_enqueue_submits_nothing(self, status_plugin, mocker):
-        mocker.patch("llm.plugin.schedule")
-        status_plugin._llm_executor.closing = True
-
-        status_plugin._enqueue_status_poll()
-
-        assert not status_plugin._llm_executor.submit.called
-
-
 class TestNotModified:
     def test_304_with_cache_returns_cached_snapshot_with_new_timestamp(self, status_plugin, mocker):
         cached = green_snapshot(1000.0)

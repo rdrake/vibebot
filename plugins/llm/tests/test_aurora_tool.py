@@ -99,7 +99,7 @@ def window(mocker):
 
 
 def _payload(plugin, place="Toronto", now=NOW) -> dict:
-    return plugin._aurora_payload(place, now=now)
+    return plugin._aurora.payload(place, now=now)
 
 
 def test_payload_shape(env) -> None:
@@ -239,19 +239,23 @@ def test_cloud_cache_one_hour_per_place(env) -> None:
 def test_expired_cloud_entries_evicted(env) -> None:
     plugin, _feeds, geo, _clouds = env
     _payload(plugin, now=NOW)
-    assert [k for k in plugin._sw_cache if k.startswith("clouds:")] == ["clouds:43.7,-79.4"]
+    assert [k for k in plugin._aurora._feeds._cache if k.startswith("clouds:")] == [
+        "clouds:43.7,-79.4"
+    ]
 
     geo.return_value = Place("Ottawa, Ontario", 45.42, -75.7, "America/Toronto")
     _payload(plugin, "Ottawa", now=NOW + timedelta(minutes=30))
-    assert len([k for k in plugin._sw_cache if k.startswith("clouds:")]) == 2  # both fresh
+    assert (
+        len([k for k in plugin._aurora._feeds._cache if k.startswith("clouds:")]) == 2
+    )  # both fresh
 
     geo.return_value = Place("Hamilton, Ontario", 43.26, -79.87, "America/Toronto")
     _payload(plugin, "Hamilton", now=NOW + timedelta(hours=1, seconds=1))
-    assert sorted(k for k in plugin._sw_cache if k.startswith("clouds:")) == [
+    assert sorted(k for k in plugin._aurora._feeds._cache if k.startswith("clouds:")) == [
         "clouds:43.26,-79.87",
         "clouds:45.42,-75.7",
     ]
-    assert "ovation" in plugin._sw_cache  # other feeds untouched
+    assert "ovation" in plugin._aurora._feeds._cache  # other feeds untouched
 
 
 def test_failed_fetch_not_cached(env) -> None:
@@ -304,9 +308,8 @@ def test_one_failing_feed_is_alone_in_unavailable(env, feed) -> None:
 
 def test_announcer_and_tool_share_alerts_cache(env, mocker) -> None:
     plugin, feeds, _geo, _clouds = env
-    mocker.patch.object(plugin, "_sw_announce_channels", return_value=["#a"])
-    mocker.patch.object(plugin, "_sw_now", return_value=NOW)
-    plugin._run_spaceweather_poll()
+    mocker.patch.object(plugin._storms, "_channels", return_value=["#a"])
+    plugin._storms.announce(NOW)
     assert feeds.count(spaceweather.ALERTS_PATH) == 1
     assert feeds.count(spaceweather.MAG_PATH) == 1
 
@@ -358,7 +361,7 @@ def test_active_watch_reported(env, mocker) -> None:
 
 def test_handler_returns_tool_result(env, mocker) -> None:
     plugin, _feeds, _geo, _clouds = env
-    schemas, handlers = plugin._build_aurora_tool()
+    schemas, handlers = plugin._aurora.build()
 
     assert schemas[0]["function"]["name"] == "aurora"
     assert schemas[0]["function"]["parameters"]["required"] == ["place"]

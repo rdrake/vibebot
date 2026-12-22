@@ -67,6 +67,9 @@ plugins/llm/src/llm/
 ├── agenda.py          # When reminders and scheduled tasks fire: cadence, caps, restart
 ├── limnoria_bridge.py # Allowlisted "Limnoria as tools" surface
 ├── statuspage.py      # Statuspage v2 polling, parsing, and rendering
+├── spaceweather.py    # Space-weather feeds, parsing and astronomy
+├── aurora.py          # Aurora tool and storm announcer
+├── polling.py         # Named timers and the background poller
 ├── context.py         # Conversation history with TTL
 ├── config.py          # Limnoria registry options
 ├── apikeys.py         # Provider-scoped API keys and secret redaction
