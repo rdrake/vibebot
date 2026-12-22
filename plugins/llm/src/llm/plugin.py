@@ -162,6 +162,8 @@ _ACTION_RE = re.compile(r"^\x01ACTION\s+(.*)\x01$", re.DOTALL)
 # line.
 _ADDRESS_SEPARATORS = " \t,:;"
 _NICK_TOKEN_RE = re.compile(r"[^\s,;:]+")
+# Sentence punctuation that may follow the nick: "vibebot? you there".
+_NICK_PUNCTUATION = "?.!"
 
 # Selector name for a status page in statusPageUrls. ASCII-only, so plain
 # .lower() is sufficient for case-insensitive uniqueness.
@@ -4167,12 +4169,13 @@ class LLM(callbacks.Plugin):
         Matches Limnoria's nick-addressing rules at BOTH ends of the line:
 
         - leading (``supybot.reply.whenAddressedBy.nick``) — ``vibebot: hi``,
-          ``vibebot, hi``, ``vibebot hi`` all yield ``hi``.
+          ``vibebot, hi``, ``vibebot hi``, ``vibebot? hi`` all yield ``hi``.
         - trailing (``supybot.reply.whenAddressedBy.nick.atEnd``) — ``hi,
           vibebot``, ``prods vibebot``, ``what time is it vibebot?``. Sentence
           punctuation after the nick is allowed; Limnoria's own matcher stops
           at it.
 
+        An ``@`` in front of the nick is ignored, as in ``thoughts @vibebot``.
         The nick must sit on a non-alnum boundary at both ends, so neither
         ``vibebotter`` (leading) nor ``reboot`` for nick ``bot`` (trailing) is
         an address. A mention with running text on both sides is
@@ -4183,17 +4186,18 @@ class LLM(callbacks.Plugin):
             return None
         nick_len = len(bot_nick)
 
-        if ircutils.strEqual(stripped[:nick_len], bot_nick):
-            rest = stripped[nick_len:]
+        lead = stripped.removeprefix("@")
+        if ircutils.strEqual(lead[:nick_len], bot_nick):
+            rest = lead[nick_len:].lstrip(_NICK_PUNCTUATION)
             if not rest:
                 return None
             if rest[0] in _ADDRESS_SEPARATORS:
                 return rest.lstrip(_ADDRESS_SEPARATORS).strip() or None
 
-        head = stripped.rstrip(_ADDRESS_SEPARATORS + ".!?")
+        head = stripped.rstrip(_ADDRESS_SEPARATORS + _NICK_PUNCTUATION)
         if not ircutils.strEqual(head[-nick_len:], bot_nick):
             return None
-        rest = head[:-nick_len]
+        rest = head[:-nick_len].removesuffix("@")
         if not rest or rest[-1] not in _ADDRESS_SEPARATORS:
             return None
         return rest.rstrip(_ADDRESS_SEPARATORS).strip() or None
@@ -4204,13 +4208,17 @@ class LLM(callbacks.Plugin):
 
         ``can you, vibebot, help`` yields ``can you, help``: the separator
         before the nick stays, the one after it goes. The nick must be a word
-        of its own between separators, with text on both sides; a trailing
-        ``?``, ``.`` or ``!`` is ignored. Cut in place rather than moved to
-        the front, so ``/me asks vibebot for a beer`` keeps its subject.
+        of its own between separators, with text on both sides; a leading
+        ``@`` and a trailing ``?``, ``.`` or ``!`` are ignored. Cut in place
+        rather than moved to the front, so ``/me asks vibebot for a beer``
+        keeps its subject.
         """
         for match in _NICK_TOKEN_RE.finditer(text):
             start, end = match.span()
-            if not any(ircutils.nickEqual(match.group(0).rstrip("?.!"), n) for n in nicks):
+            if not any(
+                ircutils.nickEqual(match.group(0).removeprefix("@").rstrip(_NICK_PUNCTUATION), n)
+                for n in nicks
+            ):
                 continue
             before = text[:start].strip()
             after = text[end:].lstrip(_ADDRESS_SEPARATORS).rstrip()

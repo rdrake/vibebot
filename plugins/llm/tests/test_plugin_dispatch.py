@@ -1392,6 +1392,7 @@ class TestNickInMiddle:
             ("ok so botname: what now", "ok so what now"),
             ("why is that, botname?  what's up", "why is that, what's up"),
             ("can you, BotName, help", "can you, help"),
+            ("ask @botname about it", "ask about it"),
             # Third-person talk is not told apart from a request.
             ("I asked botname about it", "I asked about it"),
         ],
@@ -1411,8 +1412,7 @@ class TestNickInMiddle:
         [
             "hey mybotnamefriend do stuff",
             "is botname's answer right",
-            "ask @botname about it",
-            "botname? are you there",
+            "mail me@botname about it",
             ", botname, hello",
         ],
     )
