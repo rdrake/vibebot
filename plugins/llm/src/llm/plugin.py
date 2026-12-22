@@ -48,7 +48,9 @@ from . import (
     meme,
     meme_maker,
     reminders,
+    scheduled_tasks,
     status_monitor,
+    unattended,
     weather,
     weather_tools,
 )
@@ -68,7 +70,6 @@ from .polling import drop_event
 from .profile import (
     PROFILE_CHAT,
     PROFILE_DRAW,
-    PROFILE_REMIND_ACTION,
     PROFILE_VERSE,
     PROFILES,
 )
@@ -980,6 +981,8 @@ class LLM(callbacks.Plugin):
         self.agenda = agenda.Agenda(self.db, owner_tz=self.clock.owner_zone)
         self.agenda_runner = agenda_runner.AgendaRunner(self)
         self.reminders = reminders.Reminders(self)
+        self.scheduled_tasks = scheduled_tasks.ScheduledTasks(self)
+        self.unattended = unattended.UnattendedTurns(self)
         # Pending LIST / NAMES queries: fed by do322/do353 et al. on the
         # driver thread, awaited by @channels/@names and the irc_lookup tool.
         self._lookup = irc_lookup.IrcLookup(self.delivery, self.log)
@@ -1917,137 +1920,6 @@ class LLM(callbacks.Plugin):
             ContextConfig with channel-specific values
         """
         return ContextConfig(timeout_minutes=self.registryValue("contextTimeoutMinutes", channel))
-
-    def _unattended_ask_rate_limited(self, *, account: str | None, nick: str, now: float) -> bool:
-        """Silent ask rate-limit PEEK for fires that bypass command preflight.
-
-        ``silent=True`` suppresses the user-facing error and the
-        ``rate_limited`` usage row — callers deliver their own skip notice.
-        ``record=False`` means the fire is skipped when the user has maxed
-        their own interactive use but never consumes an interactive slot
-        itself. Shared by reminder action fires and scheduled LLM tasks.
-        """
-        rl_account = account if account else nick
-        rl_tier = "registered" if account else "unregistered"
-        return self._check_rate_limit(
-            None,
-            "ask",
-            rl_account,
-            "",
-            "",
-            "",
-            tier=rl_tier,
-            silent=True,
-            record=False,
-            now=now,
-        )
-
-    def _run_unattended_assistant(
-        self,
-        *,
-        irc: callbacks.Irc,
-        msg: IrcMsg,
-        prompt: str,
-        caller: Caller,
-        bot_nick: str,
-        entry_route: str,
-        exclude_tools: frozenset[str] = frozenset(),
-    ) -> AssistantResult:
-        """Fire an LLM action outside the normal command preflight.
-
-        Shared plumbing for reminder action fires (``AgendaRunner``)
-        and scheduled LLM tasks (``service._dispatch_scheduled_task``): both
-        dispatch ``assistant_completion`` from a worker thread with no live
-        command context, so the synthetic request context, the
-        history/memory/instruction gathering, and the standard tool-callback
-        wiring live here. Callers keep their own rate-limit/capability
-        policy, delivery, usage logging, and reschedule logic.
-
-        The user's @instruct rides as user-role data (assistant_completion
-        ``user_instruction``), never inside the system prompt, and the channel
-        overlay is always the system prompt.
-        """
-        request_context = AssistantRequestContext(
-            entry_route=entry_route,
-            profile=PROFILE_REMIND_ACTION,
-            caller=caller,
-            is_owner=False,
-            # Same per-feature caps as @ask/@draw; owner/admin excluded.
-            capabilities=frozenset({"llm.ask", "llm.draw"}),
-        )
-        channel = caller.reply_target
-        history, channel_history = self._gather_history(caller)
-        personal_key = caller.identity.personal_key
-        memories = self._get_user_memories(personal_key) if personal_key else []
-        user_instruction = self.db.get_instruction(personal_key) if personal_key else None
-        system_prompt = self.registryValue(PROFILES[PROFILE_REMIND_ACTION].overlay_setting, channel)
-        return self.llm_service.assistant_completion(
-            prompt=prompt,
-            **request_context.completion_kwargs(),
-            db=self.db,
-            context=self.context,
-            bot_nick=bot_nick,
-            history=history,
-            channel_history=channel_history,
-            irc=irc,
-            msg=msg,
-            memories=memories,
-            user_instruction=user_instruction,
-            system_prompt=system_prompt,
-            search_fn=lambda q: self.llm_service.search_completion(q, channel=channel),
-            fetch_fn=lambda u: self.llm_service.url_completion(u, channel=channel),
-            draw_fn=lambda p, _irc=irc, _msg=msg, **kw: self._draw_for_assistant(
-                _irc, _msg, p, **kw
-            ),
-            cleanup_fn=lambda n: self._run_memory_cleanup(n, channel),
-            exclude_tools=exclude_tools,
-            **self.reminders.tool_callbacks(
-                caller=caller,
-                irc=irc,
-                msg=msg,
-                pass_irc_msg_to_callbacks=False,
-            ),
-        )
-
-    def _log_unattended_usage(
-        self,
-        *,
-        nick: str,
-        account: str | None,
-        channel: str,
-        command: str,
-        prompt: str,
-        result: AssistantResult,
-        silent: bool,
-        log_context: str,
-    ) -> None:
-        """Best-effort usage logging for fires that bypass command preflight.
-
-        Attributes the fire's LLM cost to the chain owner (account, falling
-        back to nick). Never raises — a logging failure must not break
-        delivery or rescheduling. An empty reply counts as undelivered, the
-        same as on the command path (see ``_usage_status``).
-        """
-        if silent:
-            status, error_detail = "silent", (result.error or "")[:200]
-        else:
-            delivered = bool((result.content or "").strip())
-            status, error_detail = self._usage_status(result, delivered=delivered)
-        try:
-            self.db.log_usage(
-                Identity(nick, account).key,
-                channel,
-                command,
-                result.model,
-                result.prompt_tokens,
-                result.completion_tokens,
-                result.cost,
-                prompt=prompt,
-                status=status,
-                error_detail=error_detail,
-            )
-        except Exception:
-            self.log.exception("%s usage log failed: %s", command, log_context)
 
     @contextlib.contextmanager
     def _allow_concurrent(self):

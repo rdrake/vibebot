@@ -665,7 +665,7 @@ _TOOL_SPEC_OVERRIDES: dict[str, dict[str, Any]] = {
     # Phase 2 Task 3 / C2 — schedule_llm_task fires "as you" later, under the
     # creator's identity and rate-limit bucket with nobody present to stop it,
     # so creating a schedule must require an authenticated account. The fire
-    # gets no bridge tools: plugin._run_unattended_assistant passes no
+    # gets no bridge tools: UnattendedTurns.run passes no
     # extra_tools. list/cancel inherit capability=llm.ask and
     # require_account=False and are visible in chat and remind_action; verse
     # hides them with the rest of PENDING_TASK_TOOLS.

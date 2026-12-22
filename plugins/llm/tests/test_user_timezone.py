@@ -18,6 +18,7 @@ from llm import agenda
 from llm.agenda import next_rrule_fire
 from llm.client_clock import ClientClock
 from llm.identity import Caller, Identity
+from llm.scheduled_tasks import ScheduledTasks
 from llm.service import ReminderParseResult
 from llm.usertz import SOURCE_CTCP, SOURCE_DEFAULT, SOURCE_SET, UTC_DEFAULT, UserTz
 
@@ -463,7 +464,9 @@ class TestScheduledTaskUsesZone:
         msg = mocker.MagicMock()
         msg.tagged.return_value = None
 
-        service.schedule_llm_task(
+        host = service.plugin
+        host.llm_service = service
+        ScheduledTasks(host).schedule(
             irc=mocker.MagicMock(),
             msg=msg,
             creator_nick="rdrake",

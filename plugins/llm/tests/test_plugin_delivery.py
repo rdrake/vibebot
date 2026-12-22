@@ -122,7 +122,7 @@ class TestPendingTaskFns:
         right backend by id prefix."""
         from llm.identity import Caller, Identity
         from llm.persistence import ScheduledLlmTaskRow
-        from llm.service import ScheduleLlmTaskResult
+        from llm.scheduled_tasks import ScheduleLlmTaskResult
 
         stand_in = mocker.MagicMock()
         reminders = Reminders(stand_in)
@@ -134,14 +134,14 @@ class TestPendingTaskFns:
         ):
             mocker.patch.object(reminders, name)
         stand_in.llm_service = mocker.MagicMock()
-        stand_in.llm_service.schedule_llm_task.return_value = ScheduleLlmTaskResult(
+        stand_in.scheduled_tasks.schedule.return_value = ScheduleLlmTaskResult(
             status="ok",
             event_name="llm_task_xyz",
             fire_at=1700000000.0,
             message="Scheduled.",
             note=None,
         )
-        stand_in.llm_service.list_scheduled_llm_tasks.return_value = [
+        stand_in.scheduled_tasks.owned_by.return_value = [
             ScheduledLlmTaskRow(
                 id=1,
                 event_name="llm_task_ev1",
@@ -159,7 +159,7 @@ class TestPendingTaskFns:
                 watch_mode=False,
             ),
         ]
-        stand_in.llm_service.cancel_scheduled_llm_task.return_value = ScheduleLlmTaskResult(
+        stand_in.scheduled_tasks.cancel.return_value = ScheduleLlmTaskResult(
             status="ok",
             event_name="llm_task_ev1",
             fire_at=0.0,
@@ -201,7 +201,7 @@ class TestPendingTaskFns:
         out = fns["schedule_llm_task_fn"](when_natural="at 9am", prompt="ping me")
         assert out["status"] == "ok"
         assert out["event_name"] == "llm_task_xyz"
-        stand_in.llm_service.schedule_llm_task.assert_called_once_with(
+        stand_in.scheduled_tasks.schedule.assert_called_once_with(
             irc=irc,
             msg=msg,
             creator_nick="rdrake",
@@ -233,7 +233,7 @@ class TestPendingTaskFns:
         cancelled = fns["cancel_pending_task_fn"]("llm_task_ev1")
         assert cancelled["status"] == "ok"
         assert cancelled["kind"] == "scheduled_task"
-        stand_in.llm_service.cancel_scheduled_llm_task.assert_called_once_with(
+        stand_in.scheduled_tasks.cancel.assert_called_once_with(
             event_name="llm_task_ev1",
             creator_nick="rdrake",
             account="rdrake_a",
@@ -249,7 +249,7 @@ class TestPendingTaskFns:
         A task whose cancel failed still fires, and must not be counted.
         """
         from llm.identity import Caller, Identity
-        from llm.service import ScheduleLlmTaskResult
+        from llm.scheduled_tasks import ScheduleLlmTaskResult
 
         stand_in = mocker.MagicMock()
         reminders = Reminders(stand_in)
@@ -260,10 +260,10 @@ class TestPendingTaskFns:
             "clear_for_assistant",
         ):
             mocker.patch.object(reminders, name)
-        stand_in.llm_service.list_scheduled_llm_tasks.return_value = [
+        stand_in.scheduled_tasks.owned_by.return_value = [
             mocker.MagicMock(event_name=f"llm_task_{n}") for n in ("a", "b", "c")
         ]
-        stand_in.llm_service.cancel_scheduled_llm_task.side_effect = [
+        stand_in.scheduled_tasks.cancel.side_effect = [
             ScheduleLlmTaskResult(status=status, event_name=f"llm_task_{n}", message="")
             for n, status in (("a", "ok"), ("b", "error"), ("c", "ok"))
         ]
@@ -291,7 +291,7 @@ class TestPendingTaskFns:
             "clear_for_assistant",
         ):
             mocker.patch.object(reminders, name)
-        stand_in.llm_service.list_scheduled_llm_tasks.return_value = []
+        stand_in.scheduled_tasks.owned_by.return_value = []
         reminders.clear_for_assistant.return_value = "No reminders."
         fns = reminders.tool_callbacks(
             caller=Caller(Identity(raw_nick="rdrake", account="rdrake_a"), "#t"),

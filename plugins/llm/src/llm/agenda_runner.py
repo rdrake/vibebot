@@ -3,7 +3,7 @@
 ``agenda`` decides what is due and when a chain moves on. This module holds the
 Limnoria timer that wakes it, and delivers a due reminder: its text, or the
 model's answer to the question it carries. A due scheduled task is handed to
-the service.
+``scheduled_tasks``.
 """
 
 from __future__ import annotations
@@ -11,7 +11,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
-from typing import TYPE_CHECKING, Any, Protocol
+from typing import TYPE_CHECKING, Protocol
 
 import supybot.ircmsgs as ircmsgs
 import supybot.schedule as schedule
@@ -28,7 +28,9 @@ if TYPE_CHECKING:
     import supybot.callbacks as callbacks
 
     from .executor import LLMExecutor
-    from .service import AssistantResult, LLMService
+    from .scheduled_tasks import ScheduledTasks
+    from .service import LLMService
+    from .unattended import UnattendedTurns
 
 WAKEUP_EVENT = "llm_agenda_wakeup"
 
@@ -40,13 +42,9 @@ class RunnerHost(Protocol):
     agenda: agenda.Agenda
     delivery: delivery.Delivery
     llm_service: LLMService
+    scheduled_tasks: ScheduledTasks
+    unattended: UnattendedTurns
     _llm_executor: LLMExecutor
-
-    def _unattended_ask_rate_limited(
-        self, *, account: str | None, nick: str, now: float
-    ) -> bool: ...
-    def _run_unattended_assistant(self, **kwargs: Any) -> AssistantResult: ...
-    def _log_unattended_usage(self, **kwargs: Any) -> None: ...
 
 
 class AgendaRunner:
@@ -115,7 +113,7 @@ class AgendaRunner:
                 if isinstance(due.row, ReminderRow):
                     self.fire_reminder(due.row, fired_at)
                 else:
-                    self._host.llm_service.fire_scheduled_llm_task(due.row, fired_at)
+                    self._host.scheduled_tasks.fire(due.row, fired_at)
             except Exception:
                 self._host.log.exception(
                     "agenda_fire_failed kind=%s event=%s", due.kind, due.row.event_name
@@ -196,7 +194,7 @@ class AgendaRunner:
                 self._send_text(active_irc, target, nick, message, reply_msgid=reply_msgid)
                 return
 
-            if self._host._unattended_ask_rate_limited(account=account, nick=nick, now=fired_at):
+            if self._host.unattended.rate_limited(account=account, nick=nick, now=fired_at):
                 self._send_text(
                     active_irc,
                     target,
@@ -263,7 +261,7 @@ class AgendaRunner:
 
             # The user's @instruct rides as user-role data (see assistant_completion
             # user_instruction), not prepended to the system overlay.
-            result = self._host._run_unattended_assistant(
+            result = self._host.unattended.run(
                 irc=active_irc,
                 msg=synthetic_msg,
                 # Without the frame, "check if you reminded me" reads as a
@@ -282,7 +280,7 @@ class AgendaRunner:
             is_silent = response == "[silent]"
             # Booked before delivery, so a send that raises cannot lose the
             # spend. Attributes the action fire's LLM cost to the chain owner.
-            self._host._log_unattended_usage(
+            self._host.unattended.log_usage(
                 nick=nick,
                 account=account,
                 channel=channel,

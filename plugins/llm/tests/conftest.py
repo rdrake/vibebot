@@ -625,7 +625,8 @@ def plugin_env(mocker: MockerFixture, tmp_path: Path):
 
     # No scheduled tasks unless a test seeds them. @remind list/clear iterate
     # this, and the bare mock would hand them a non-iterable MagicMock.
-    plugin.llm_service.list_scheduled_llm_tasks.return_value = []
+    plugin.scheduled_tasks = mocker.MagicMock()
+    plugin.scheduled_tasks.owned_by.return_value = []
 
     try:
         yield plugin, mock_irc, mock_msg
