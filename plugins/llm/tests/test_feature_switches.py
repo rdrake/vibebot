@@ -48,7 +48,7 @@ class TestDrawSwitch:
 class TestCommandsRefuse:
     def test_draw_command_replies_with_the_reason(self, plugin_env) -> None:
         plugin, irc, msg = plugin_env
-        plugin.llm_service.draw_unavailable_reason.return_value = "Drawing is off."
+        plugin.llm_service.artist.unavailable_reason.return_value = "Drawing is off."
         plugin.draw(irc, msg, ["a", "sunset"])
         irc.reply.assert_called_once_with("Drawing is off.")
         plugin.llm_service.assistant_completion.assert_not_called()

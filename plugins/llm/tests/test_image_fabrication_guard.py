@@ -279,7 +279,7 @@ class TestFabricationForcesTheTool:
         the fallback line in one step, with no tool_choice naming
         generate_image.
         """
-        mocker.patch.object(service, "draw_unavailable_reason", return_value="no key")
+        mocker.patch.object(service.artist, "unavailable_reason", return_value="no key")
         captured_kwargs: list[dict] = []
 
         def fake_completion(**kwargs: object) -> object:

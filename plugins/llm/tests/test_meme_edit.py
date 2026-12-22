@@ -15,8 +15,9 @@ from typing import TYPE_CHECKING
 
 import pytest
 from llm import meme, provider
+from llm.artist import ImageResult
 from llm.identity import Caller
-from llm.service import ImageResult, LLMService
+from llm.service import LLMService
 
 from .conftest import make_registry_side_effect
 from .test_meme_command import write_catalog
@@ -56,7 +57,7 @@ class TestImageEdit:
             ),
         )
 
-        result = service.image_edit(CAPTIONED, "a tired dad in a lawn chair", channel="#c")
+        result = service.artist.edit(CAPTIONED, "a tired dad in a lawn chair")
 
         assert result.url == EDITED and result.error is None
         assert result.cost == pytest.approx(0.022)
@@ -81,7 +82,7 @@ class TestImageEdit:
         )
         mocker.patch("llm.provider._opener.open", side_effect=err)
 
-        result = service.image_edit(CAPTIONED, "something refused")
+        result = service.artist.edit(CAPTIONED, "something refused")
 
         assert result.url is None and "refused" in result.error
         assert result.cost == pytest.approx(0.02)
@@ -89,7 +90,7 @@ class TestImageEdit:
     def test_network_failure_is_free(self, service, mocker) -> None:
         mocker.patch("llm.provider._opener.open", side_effect=OSError("boom"))
 
-        result = service.image_edit(CAPTIONED, "x")
+        result = service.artist.edit(CAPTIONED, "x")
 
         assert result.error == "The image model failed." and result.cost == 0.0
 
@@ -100,7 +101,7 @@ class TestImageEdit:
     def test_no_picture_back_is_an_error_and_still_billed(self, service, mocker) -> None:
         mocker.patch("llm.provider.draw", return_value=provider.Picture(data=None, cost=0.02))
 
-        result = service.image_edit(CAPTIONED, "x")
+        result = service.artist.edit(CAPTIONED, "x")
 
         assert result.url is None
         assert result.error == "The image model returned no picture."
@@ -110,7 +111,7 @@ class TestImageEdit:
         """Not a ProviderError (a parsing bug, say): still no raise."""
         mocker.patch("llm.provider.draw", side_effect=ValueError("x"))
 
-        result = service.image_edit(CAPTIONED, "x")
+        result = service.artist.edit(CAPTIONED, "x")
 
         assert result.url is None
         assert result.error == "The image model failed."
@@ -124,7 +125,7 @@ class TestImageEdit:
 
         service.web.save_image = _fail
 
-        result = service.image_edit(CAPTIONED, "x")
+        result = service.artist.edit(CAPTIONED, "x")
 
         assert result.url is None
         assert result.error == "Could not host the edited image."
@@ -153,7 +154,7 @@ def meme_plugin(plugin_env, mocker, tmp_path):
     plugin.registryValue.side_effect = make_registry_side_effect()
     mocker.patch.object(meme, "bundled_catalog", return_value=write_catalog(_ENTRIES, tmp_path))
     plugin.llm_service.web.save_image.return_value = CAPTIONED
-    plugin.llm_service.image_edit.return_value = ImageResult(
+    plugin.llm_service.artist.edit.return_value = ImageResult(
         content=EDITED, cost=0.022, model="xai/grok-imagine-image", url=EDITED
     )
     plugin.llm_service.meme_pick.return_value = MemePick(
@@ -179,7 +180,7 @@ class TestPictureFromThePicker:
 
         plugin.meme(mock_irc, mock_msg, ["spirit halloween costume of my dad"])
 
-        assert plugin.llm_service.image_edit.call_args.args == (
+        assert plugin.llm_service.artist.edit.call_args.args == (
             CAPTIONED,
             "a tired dad asleep in a lawn chair",
         )
@@ -199,7 +200,7 @@ class TestPictureFromThePicker:
         plugin.llm_service.meme_pick.return_value = MemePick(
             '{"template": "drake", "lines": ["a", "b"], "draw": "x"}', "test-model"
         )
-        plugin.llm_service.image_edit.return_value = ImageResult(
+        plugin.llm_service.artist.edit.return_value = ImageResult(
             content="",
             cost=0.02,
             model="xai/grok-imagine-image",
@@ -222,7 +223,7 @@ class TestPictureFromThePicker:
 
         plugin.meme(mock_irc, mock_msg, ["waiting for ci"])
 
-        plugin.llm_service.image_edit.assert_not_called()
+        plugin.llm_service.artist.edit.assert_not_called()
 
     def test_named_template_with_captions_never_edits(self, meme_plugin) -> None:
         plugin, mock_irc, mock_msg = meme_plugin
@@ -230,7 +231,7 @@ class TestPictureFromThePicker:
         plugin.meme(mock_irc, mock_msg, ["drake | a | b"])
 
         plugin.llm_service.meme_pick.assert_not_called()
-        plugin.llm_service.image_edit.assert_not_called()
+        plugin.llm_service.artist.edit.assert_not_called()
 
     def test_tool_draw_parameter(self, meme_plugin) -> None:
         plugin, _, mock_msg = meme_plugin
@@ -242,7 +243,7 @@ class TestPictureFromThePicker:
             ).content
         )
 
-        assert plugin.llm_service.image_edit.call_args.args == (CAPTIONED, "make drake a sysadmin")
+        assert plugin.llm_service.artist.edit.call_args.args == (CAPTIONED, "make drake a sysadmin")
         assert payload == {"status": "ok", "message": EDITED}
 
     @pytest.mark.parametrize("picker_draw", ["a different picture", None])
@@ -260,7 +261,7 @@ class TestPictureFromThePicker:
 
         handlers["make_meme"]({"brief": "drake on ci", "draw": "make drake a sysadmin"})
 
-        assert plugin.llm_service.image_edit.call_args.args == (CAPTIONED, "make drake a sysadmin")
+        assert plugin.llm_service.artist.edit.call_args.args == (CAPTIONED, "make drake a sysadmin")
 
     def test_a_picked_meme_that_fails_to_render_is_an_error(self, meme_plugin) -> None:
         from llm.service import MemePick
@@ -362,7 +363,8 @@ def _picture_png(colour: str) -> bytes:
 @pytest.fixture
 def slot_plugin(plugin_env, mocker, tmp_path):
     """A two-slot template (left and right halves) with real masks."""
-    from llm.service import MemePick, MemePicture
+    from llm.artist import MemePicture
+    from llm.service import MemePick
     from PIL import Image
 
     plugin, mock_irc, mock_msg = plugin_env
@@ -389,7 +391,7 @@ def slot_plugin(plugin_env, mocker, tmp_path):
     # Keyed on the description, not call order: the slots generate on
     # pool threads.
     pictures = {"a cat": _picture_png("red"), "a dog": _picture_png("blue")}
-    plugin.llm_service.image_generate.side_effect = lambda draw, aspect_ratio: MemePicture(
+    plugin.llm_service.artist.picture.side_effect = lambda draw, aspect_ratio: MemePicture(
         pictures[draw], 0.02, "xai/grok-imagine-image"
     )
     plugin.llm_service.meme_pick.return_value = MemePick(
@@ -413,13 +415,13 @@ class TestSlotPictures:
 
         plugin.meme(mock_irc, mock_msg, ["who would win, a cat or a dog"])
 
-        drawn = [c.args[0] for c in plugin.llm_service.image_generate.call_args_list]
+        drawn = [c.args[0] for c in plugin.llm_service.artist.picture.call_args_list]
         assert sorted(drawn) == ["a cat", "a dog"]
         ratios = {
-            c.kwargs["aspect_ratio"] for c in plugin.llm_service.image_generate.call_args_list
+            c.kwargs["aspect_ratio"] for c in plugin.llm_service.artist.picture.call_args_list
         }
         assert ratios == {"2:3"}  # each half is 100x150
-        plugin.llm_service.image_edit.assert_not_called()
+        plugin.llm_service.artist.edit.assert_not_called()
         saved = _saved_image(plugin).convert("RGB")
         assert saved.getpixel((50, 75))[0] > 200  # red on the left
         assert saved.getpixel((150, 75))[2] > 200  # blue on the right
@@ -433,10 +435,10 @@ class TestSlotPictures:
         ]
 
     def test_a_failed_picture_leaves_its_slot_blank_and_says_so(self, slot_plugin) -> None:
-        from llm.service import MemePicture
+        from llm.artist import MemePicture
 
         plugin, mock_irc, mock_msg = slot_plugin
-        plugin.llm_service.image_generate.side_effect = lambda draw, aspect_ratio: (
+        plugin.llm_service.artist.picture.side_effect = lambda draw, aspect_ratio: (
             MemePicture(_picture_png("red"), 0.02, "xai/grok-imagine-image")
             if draw == "a cat"
             else MemePicture(
@@ -456,13 +458,14 @@ class TestSlotPictures:
         self, slot_plugin
     ) -> None:
         """One description for both slots, refused: blank areas, and the reply says why."""
-        from llm.service import MemePick, MemePicture
+        from llm.artist import MemePicture
+        from llm.service import MemePick
 
         plugin, mock_irc, mock_msg = slot_plugin
         plugin.llm_service.meme_pick.return_value = MemePick(
             '{"template": "www", "lines": ["x", "y"], "draw": "a cat"}', "test-model"
         )
-        plugin.llm_service.image_generate.side_effect = lambda draw, aspect_ratio: MemePicture(
+        plugin.llm_service.artist.picture.side_effect = lambda draw, aspect_ratio: MemePicture(
             None, 0.02, "xai/grok-imagine-image", "The image model refused that picture."
         )
 
@@ -485,7 +488,7 @@ class TestSlotPictures:
 
         plugin.meme(mock_irc, mock_msg, ["a cat twice"])
 
-        assert plugin.llm_service.image_generate.call_count == 1
+        assert plugin.llm_service.artist.picture.call_count == 1
         saved = _saved_image(plugin).convert("RGB")
         assert saved.getpixel((50, 75))[0] > 200 and saved.getpixel((150, 75))[0] > 200
         models = [c.args[3] for c in plugin.db.log_usage.call_args_list]
@@ -496,8 +499,8 @@ class TestSlotPictures:
 
         plugin.meme(mock_irc, mock_msg, ["www | cats | dogs"])
 
-        plugin.llm_service.image_generate.assert_not_called()
-        plugin.llm_service.image_edit.assert_not_called()
+        plugin.llm_service.artist.picture.assert_not_called()
+        plugin.llm_service.artist.edit.assert_not_called()
 
 
 class TestImageGenerate:
@@ -512,7 +515,7 @@ class TestImageGenerate:
             ),
         )
 
-        result = service.image_generate("a tired dad in a lawn chair", aspect_ratio="2:3")
+        result = service.artist.picture("a tired dad in a lawn chair", aspect_ratio="2:3")
 
         assert result.data == PNG and result.error is None
         assert result.cost == pytest.approx(0.02)

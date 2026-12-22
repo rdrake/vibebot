@@ -5,10 +5,11 @@ from __future__ import annotations
 from llm.identity import Caller
 from llm.pages import embed_illustrations, strip_images
 from llm.safe_fetch import resolves_to_public
+from llm.verse.story_writer import StoryWriter, parse_story
 
 
 def test_storybook_illustration_rules_scale_with_budget():
-    from llm.service import _storybook_illustration_rules as rules
+    from llm.verse.story_writer import _illustration_rules as rules
 
     # Text-only: no illustrations at all.
     zero = rules(0)
@@ -32,18 +33,18 @@ def test_generate_storybook_honours_max_images_override(make_service, mocker, tm
     illos = [{"id": i, "caption": f"c{i}", "image_prompt": f"p{i}"} for i in range(1, 6)]
     markers = " ".join(f"[[illustration:{i}]]" for i in range(1, 6))
     struct = mocker.patch.object(
-        service,
-        "_generate_story_struct",
-        return_value={"title": "T", "story_markdown": markers, "illustrations": illos},
+        StoryWriter,
+        "_compose",
+        return_value={"style": "", "title": "T", "story_markdown": markers, "illustrations": illos},
     )
-    from llm.service import ImageResult
+    from llm.artist import ImageResult
 
     gen = mocker.patch.object(
-        service,
-        "_attempt_image_generation",
+        service.artist,
+        "draw_once",
         return_value=ImageResult(content="ok", url="http://h/llm/i.jpg"),
     )
-    service.generate_storybook("b", channel="#c", persona="v", max_images=1)
+    StoryWriter(service).write("b", channel="#c", persona="v", max_images=1)
     # Only one image drawn despite five markers + a config cap of five.
     assert gen.call_count == 1
     # And the struct generation was told the same budget.
@@ -53,14 +54,14 @@ def test_generate_storybook_honours_max_images_override(make_service, mocker, tm
 def test_generate_story_struct_prose_first_prompt_when_budget_low(make_service, mocker):
     service, plugin = make_service(verseStorybookMaxImages=5)
     ask = mocker.patch.object(service, "_ask_completion", return_value="not json")
-    service._generate_story_struct("the lads", channel="#c", persona="v", max_images=1)
+    StoryWriter(service)._compose("the lads", channel="#c", persona="v", max_images=1)
     system_prompt = ask.call_args.args[0]
     assert "PROSE-FIRST" in system_prompt
     assert "GENEROUSLY" not in system_prompt
 
 
 def test_extract_json_object():
-    from llm.service import _extract_json_object as ex
+    from llm.json_reply import extract_json_object as ex
 
     assert ex('{"a": 1}') == {"a": 1}
     assert ex('Here ye go! ```json\n{"a": 2}\n``` enjoy') == {"a": 2}
@@ -112,7 +113,7 @@ def test_generate_story_struct_parses_and_validates(make_service, mocker):
         '"illustrations":[{"id":1,"caption":"a fox","image_prompt":"a tin fox"}]}\n```'
     )
     mocker.patch.object(service, "_ask_completion", return_value=payload)
-    out = service._generate_story_struct(
+    out = StoryWriter(service)._compose(
         "spin a tale",
         channel="#c",
         persona="voice",
@@ -131,7 +132,7 @@ def test_generate_story_struct_injects_world_context(make_service, mocker):
         '"illustrations":[{"id":1,"caption":"c","image_prompt":"p"}]}'
     )
     ask = mocker.patch.object(service, "_ask_completion", return_value=payload)
-    service._generate_story_struct(
+    StoryWriter(service)._compose(
         "the stinky lads",
         channel="#c",
         persona="voice",
@@ -147,7 +148,7 @@ def test_generate_story_struct_no_world_block_when_empty(make_service, mocker):
     no dangling WORLD header."""
     service, plugin = make_service(verseStorybookMaxImages=3)
     ask = mocker.patch.object(service, "_ask_completion", return_value="not json")
-    service._generate_story_struct(
+    StoryWriter(service)._compose(
         "x",
         channel="#c",
         persona="v",
@@ -160,7 +161,7 @@ def test_generate_story_struct_injects_scene_context(make_service, mocker):
     draws on what actually happened. Empty leaves the brief untouched."""
     service, plugin = make_service(verseStorybookMaxImages=3)
     ask = mocker.patch.object(service, "_ask_completion", return_value="not json")
-    service._generate_story_struct(
+    StoryWriter(service)._compose(
         "recap today",
         channel="#c",
         persona="v",
@@ -171,14 +172,14 @@ def test_generate_story_struct_injects_scene_context(make_service, mocker):
     assert "alice: we won the quiz" in user_prompt
 
     ask.reset_mock()
-    service._generate_story_struct("recap today", channel="#c", persona="v")
+    StoryWriter(service)._compose("recap today", channel="#c", persona="v")
     assert "RECENT SCENE" not in ask.call_args.args[1]
 
 
 def test_generate_story_struct_retries_then_fails(make_service, mocker):
     service, plugin = make_service(verseStorybookMaxImages=3)
     m = mocker.patch.object(service, "_ask_completion", return_value="no json here")
-    out = service._generate_story_struct(
+    out = StoryWriter(service)._compose(
         "x",
         channel="#c",
         persona="v",
@@ -188,7 +189,6 @@ def test_generate_story_struct_retries_then_fails(make_service, mocker):
 
 
 def test_validate_story_obj_drops_bad_illustrations():
-    from llm.service import LLMService as S
 
     obj = {
         "title": "T",
@@ -199,28 +199,24 @@ def test_validate_story_obj_drops_bad_illustrations():
             {"id": 2, "caption": "no prompt", "image_prompt": "  "},
         ],
     }
-    out = S._validate_story_obj(obj)
+    out = parse_story(obj)
     assert [i["id"] for i in out["illustrations"]] == [1]
 
 
 def test_validate_story_obj_requires_title_and_story():
-    from llm.service import LLMService as S
 
-    assert S._validate_story_obj({"title": "", "story_markdown": "x"}) is None
-    assert S._validate_story_obj({"title": "T", "story_markdown": "  "}) is None
-    assert S._validate_story_obj("not a dict") is None
+    assert parse_story({"title": "", "story_markdown": "x"}) is None
+    assert parse_story({"title": "T", "story_markdown": "  "}) is None
+    assert parse_story("not a dict") is None
 
 
 def test_validate_story_obj_captures_style():
-    from llm.service import LLMService as S
 
-    out = S._validate_story_obj(
-        {"title": "T", "style": "  muted watercolour  ", "story_markdown": "x"}
-    )
+    out = parse_story({"title": "T", "style": "  muted watercolour  ", "story_markdown": "x"})
     assert out["style"] == "muted watercolour"
     # Missing / non-string style degrades to "" rather than failing.
-    assert S._validate_story_obj({"title": "T", "story_markdown": "x"})["style"] == ""
-    assert S._validate_story_obj({"title": "T", "style": 7, "story_markdown": "x"})["style"] == ""
+    assert parse_story({"title": "T", "story_markdown": "x"})["style"] == ""
+    assert parse_story({"title": "T", "style": 7, "story_markdown": "x"})["style"] == ""
 
 
 def test_generate_storybook_applies_model_style_to_every_image(make_service, mocker, tmp_path):
@@ -228,8 +224,8 @@ def test_generate_storybook_applies_model_style_to_every_image(make_service, moc
     stateless image model stays consistent panel to panel."""
     service, plugin = make_service(httpRoot=str(tmp_path), httpUrlBase="http://h/llm")
     mocker.patch.object(
-        service,
-        "_generate_story_struct",
+        StoryWriter,
+        "_compose",
         return_value={
             "title": "T",
             "style": "muted watercolour, the Lads: three grubby boys",
@@ -240,14 +236,14 @@ def test_generate_storybook_applies_model_style_to_every_image(make_service, moc
             ],
         },
     )
-    from llm.service import ImageResult
+    from llm.artist import ImageResult
 
     gen = mocker.patch.object(
-        service,
-        "_attempt_image_generation",
+        service.artist,
+        "draw_once",
         return_value=ImageResult(content="ok", url="http://h/llm/img.jpg"),
     )
-    service.generate_storybook(
+    StoryWriter(service).write(
         "b",
         channel="#c",
         persona="v",
@@ -262,8 +258,8 @@ def test_generate_storybook_falls_back_to_default_style(make_service, mocker, tm
     """No model style → the generic fairytale prefix, preserving prior behaviour."""
     service, plugin = make_service(httpRoot=str(tmp_path), httpUrlBase="http://h/llm")
     mocker.patch.object(
-        service,
-        "_generate_story_struct",
+        StoryWriter,
+        "_compose",
         return_value={
             "title": "T",
             "style": "",
@@ -271,14 +267,14 @@ def test_generate_storybook_falls_back_to_default_style(make_service, mocker, tm
             "illustrations": [{"id": 1, "caption": "c", "image_prompt": "p"}],
         },
     )
-    from llm.service import ImageResult
+    from llm.artist import ImageResult
 
     gen = mocker.patch.object(
-        service,
-        "_attempt_image_generation",
+        service.artist,
+        "draw_once",
         return_value=ImageResult(content="ok", url="http://h/llm/img.jpg"),
     )
-    service.generate_storybook(
+    StoryWriter(service).write(
         "b",
         channel="#c",
         persona="v",
@@ -289,22 +285,23 @@ def test_generate_storybook_falls_back_to_default_style(make_service, mocker, tm
 def test_generate_storybook_embeds_and_saves(make_service, mocker, tmp_path):
     service, plugin = make_service(httpRoot=str(tmp_path), httpUrlBase="http://h/llm")
     mocker.patch.object(
-        service,
-        "_generate_story_struct",
+        StoryWriter,
+        "_compose",
         return_value={
+            "style": "",
             "title": "The Tin Fox",
             "story_markdown": "Once [[illustration:1]] upon a time.",
             "illustrations": [{"id": 1, "caption": "a fox", "image_prompt": "a tin fox"}],
         },
     )
-    from llm.service import ImageResult
+    from llm.artist import ImageResult
 
     mocker.patch.object(
-        service,
-        "_attempt_image_generation",
+        service.artist,
+        "draw_once",
         return_value=ImageResult(content="ok", url="http://h/llm/img_fox.jpg"),
     )
-    res = service.generate_storybook(
+    res = StoryWriter(service).write(
         "brief",
         channel="#c",
         persona="v",
@@ -317,22 +314,23 @@ def test_generate_storybook_embeds_and_saves(make_service, mocker, tmp_path):
 def test_generate_storybook_image_failure_drops_marker(make_service, mocker, tmp_path):
     service, plugin = make_service(httpRoot=str(tmp_path), httpUrlBase="http://h/llm")
     mocker.patch.object(
-        service,
-        "_generate_story_struct",
+        StoryWriter,
+        "_compose",
         return_value={
+            "style": "",
             "title": "T",
             "story_markdown": "a [[illustration:1]] b",
             "illustrations": [{"id": 1, "caption": "c", "image_prompt": "p"}],
         },
     )
-    from llm.service import ImageResult
+    from llm.artist import ImageResult
 
     mocker.patch.object(
-        service,
-        "_attempt_image_generation",
+        service.artist,
+        "draw_once",
         return_value=ImageResult(content="blocked", url=None, error="safety"),
     )
-    res = service.generate_storybook(
+    res = StoryWriter(service).write(
         "b",
         channel="#c",
         persona="v",
@@ -345,16 +343,17 @@ def test_generate_storybook_image_failure_drops_marker(make_service, mocker, tmp
 def test_generate_storybook_image_none_drops_marker(make_service, mocker, tmp_path):
     service, plugin = make_service(httpRoot=str(tmp_path), httpUrlBase="http://h/llm")
     mocker.patch.object(
-        service,
-        "_generate_story_struct",
+        StoryWriter,
+        "_compose",
         return_value={
+            "style": "",
             "title": "T",
             "story_markdown": "a [[illustration:1]] b",
             "illustrations": [{"id": 1, "caption": "c", "image_prompt": "p"}],
         },
     )
-    mocker.patch.object(service, "_attempt_image_generation", return_value=None)
-    res = service.generate_storybook(
+    mocker.patch.object(service.artist, "draw_once", return_value=None)
+    res = StoryWriter(service).write(
         "b",
         channel="#c",
         persona="v",
@@ -369,18 +368,18 @@ def test_generate_storybook_caps_images(make_service, mocker, tmp_path):
     illos = [{"id": i, "caption": f"c{i}", "image_prompt": f"p{i}"} for i in range(1, 6)]
     markers = " ".join(f"[[illustration:{i}]]" for i in range(1, 6))
     mocker.patch.object(
-        service,
-        "_generate_story_struct",
-        return_value={"title": "T", "story_markdown": markers, "illustrations": illos},
+        StoryWriter,
+        "_compose",
+        return_value={"style": "", "title": "T", "story_markdown": markers, "illustrations": illos},
     )
-    from llm.service import ImageResult
+    from llm.artist import ImageResult
 
     gen = mocker.patch.object(
-        service,
-        "_attempt_image_generation",
+        service.artist,
+        "draw_once",
         return_value=ImageResult(content="ok", url="http://h/llm/i.jpg"),
     )
-    service.generate_storybook(
+    StoryWriter(service).write(
         "b",
         channel="#c",
         persona="v",
@@ -390,9 +389,9 @@ def test_generate_storybook_caps_images(make_service, mocker, tmp_path):
 
 def test_generate_storybook_none_when_story_fails(make_service, mocker):
     service, plugin = make_service()
-    mocker.patch.object(service, "_generate_story_struct", return_value=None)
+    mocker.patch.object(StoryWriter, "_compose", return_value=None)
     assert (
-        service.generate_storybook(
+        StoryWriter(service).write(
             "b",
             channel="#c",
             persona="v",
@@ -483,16 +482,14 @@ def test_storybook_job_non_verse_channel_skips_store(plugin_env, mocker):
 
 
 def test_storybook_job_logs_usage_on_success(plugin_env, mocker):
-    from llm.service import StorybookResult
+    from llm.verse.story_writer import StorybookResult
 
     plugin, irc, msg = plugin_env
-    plugin.llm_service.generate_storybook.return_value = StorybookResult(
+    plugin._storybooks.writer.write.return_value = StorybookResult(
         url="http://h/llm/story_x.html",
         title="A Tale",
         image_count=2,
         dropped=0,
-        prompt_tokens=10,
-        completion_tokens=20,
         cost=0.08,
         model="dall-e-3",
     )
@@ -513,10 +510,10 @@ def test_storybook_job_logs_usage_on_success(plugin_env, mocker):
 
 def test_storybook_job_pm_delivers_to_nick(plugin_env, mocker):
     """A PM @story delivers the link to the requesting nick, not the void."""
-    from llm.service import StorybookResult
+    from llm.verse.story_writer import StorybookResult
 
     plugin, irc, msg = plugin_env
-    plugin.llm_service.generate_storybook.return_value = StorybookResult(
+    plugin._storybooks.writer.write.return_value = StorybookResult(
         url="http://h/llm/story_x.html", title="A Tale", image_count=0, dropped=0
     )
     mocker.patch.object(plugin._llm_executor, "submit", side_effect=lambda label, fn, *a: fn(*a))
@@ -539,9 +536,10 @@ def test_generate_storybook_books_a_refused_draw_that_billed(make_service, mocke
     page is built THEN that refusal's cost is in the page total, not lost."""
     service, _plugin = make_service(httpRoot=str(tmp_path), httpUrlBase="http://h/llm")
     mocker.patch.object(
-        service,
-        "_generate_story_struct",
+        StoryWriter,
+        "_compose",
         return_value={
+            "style": "",
             "title": "T",
             "story_markdown": "a [[illustration:1]] b [[illustration:2]] c",
             "illustrations": [
@@ -550,17 +548,17 @@ def test_generate_storybook_books_a_refused_draw_that_billed(make_service, mocke
             ],
         },
     )
-    from llm.service import ImageResult
+    from llm.artist import ImageResult
 
     def draw(prompt, *_args, **_kwargs):
         if prompt.endswith("refused"):
             raise RuntimeError("moderation: billed")
         return ImageResult(content="ok", url="http://h/llm/img.jpg", cost=0.07)
 
-    mocker.patch.object(service, "_attempt_image_generation", side_effect=draw)
+    mocker.patch.object(service.artist, "draw_once", side_effect=draw)
     billed = mocker.patch.object(service, "_billed_failure_cost", return_value=0.05)
 
-    result = service.generate_storybook("b", channel="#c", persona="v")
+    result = StoryWriter(service).write("b", channel="#c", persona="v")
 
     assert result is not None
     assert result.image_count == 1
@@ -574,10 +572,10 @@ def test_generate_story_struct_sends_the_brief_as_the_request(make_service, mock
     service, _plugin = make_service(verseStorybookMaxImages=3)
     ask = mocker.patch.object(service, "_ask_completion", return_value="not json")
 
-    service._generate_story_struct("spin a tale of the tin fox", channel="#c", persona="v")
+    StoryWriter(service)._compose("spin a tale of the tin fox", channel="#c", persona="v")
     assert ask.call_args.args[1].startswith("spin a tale of the tin fox")
 
-    service._generate_story_struct("", channel="#c", persona="v")
+    StoryWriter(service)._compose("", channel="#c", persona="v")
     assert ask.call_args.args[1] == "Tell an illustrated story drawn from the recent scene."
 
 
@@ -585,13 +583,18 @@ def test_a_story_with_no_illustrations_still_ships(make_service, mocker, tmp_pat
     """Failed or dropped pictures drop their markers; the story still ships."""
     service, _plugin = make_service(httpRoot=str(tmp_path), httpUrlBase="http://h/llm")
     mocker.patch.object(
-        service,
-        "_generate_story_struct",
-        return_value={"title": "Plain", "story_markdown": "Once upon a time.", "illustrations": []},
+        StoryWriter,
+        "_compose",
+        return_value={
+            "style": "",
+            "title": "Plain",
+            "story_markdown": "Once upon a time.",
+            "illustrations": [],
+        },
     )
-    gen = mocker.patch.object(service, "_attempt_image_generation")
+    gen = mocker.patch.object(service.artist, "draw_once")
 
-    res = service.generate_storybook("brief", channel="#c", persona="v")
+    res = StoryWriter(service).write("brief", channel="#c", persona="v")
 
     assert res is not None
     assert res.url
@@ -603,13 +606,13 @@ def test_a_page_that_cannot_be_saved_is_no_story(make_service, mocker, tmp_path)
     """None tells the caller to post the failure line, not a dead link."""
     service, _plugin = make_service(httpRoot=str(tmp_path), httpUrlBase="http://h/llm")
     mocker.patch.object(
-        service,
-        "_generate_story_struct",
-        return_value={"title": "T", "story_markdown": "Once.", "illustrations": []},
+        StoryWriter,
+        "_compose",
+        return_value={"style": "", "title": "T", "story_markdown": "Once.", "illustrations": []},
     )
     mocker.patch.object(service.web, "save_page", return_value=None)
 
-    assert service.generate_storybook("brief", channel="#c", persona="v") is None
+    assert StoryWriter(service).write("brief", channel="#c", persona="v") is None
 
 
 def test_a_zero_image_cap_draws_nothing(make_service, mocker, tmp_path):
@@ -620,13 +623,18 @@ def test_a_zero_image_cap_draws_nothing(make_service, mocker, tmp_path):
     )
     illos = [{"id": 1, "caption": "c", "image_prompt": "p"}]
     struct = mocker.patch.object(
-        service,
-        "_generate_story_struct",
-        return_value={"title": "T", "story_markdown": "[[illustration:1]]", "illustrations": illos},
+        StoryWriter,
+        "_compose",
+        return_value={
+            "style": "",
+            "title": "T",
+            "story_markdown": "[[illustration:1]]",
+            "illustrations": illos,
+        },
     )
-    gen = mocker.patch.object(service, "_attempt_image_generation")
+    gen = mocker.patch.object(service.artist, "draw_once")
 
-    service.generate_storybook("b", channel="#c", persona="v")
+    StoryWriter(service).write("b", channel="#c", persona="v")
 
     assert struct.call_args.kwargs["max_images"] == 0
     gen.assert_not_called()
@@ -639,7 +647,7 @@ def test_a_story_that_fails_to_render_tells_the_requester(plugin_env, mocker):
     mocker.patch("llm.plugin.world.ircs", [irc])
     mocker.patch.object(plugin._llm_executor, "submit", side_effect=lambda _label, fn, *a: fn(*a))
     safe_queue = mocker.patch.object(plugin.delivery, "queue", return_value=True)
-    plugin.llm_service.generate_storybook.return_value = None
+    plugin._storybooks.writer.write.return_value = None
 
     plugin._storybooks.submit(
         caller=Caller.from_row("alice", "alice-acct", "#test"), persona="", brief="a tale"

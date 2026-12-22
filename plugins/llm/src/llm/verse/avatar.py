@@ -664,7 +664,7 @@ def build_story_world_context(store: VerseStore, roster_max_chars: int = 2000) -
     """Compact canon-roster block for the standalone storybook generator.
 
     The storybook model runs OUTSIDE the verse completion (see
-    ``LLMService._generate_story_struct``), so it never sees
+    ``StoryWriter._compose``), so it never sees
     ``build_verse_system_prompt``'s roster. Without grounding it invents fresh
     names for characters that already exist in canon (e.g. spinning wholly new
     people for "the stinky lads"). This returns the durable CANON roster

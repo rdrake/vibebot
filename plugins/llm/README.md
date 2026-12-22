@@ -40,6 +40,8 @@ src/llm/
 ├── reply_guards.py     # Spots bad replies: nudges a retry, keeps them out of history
 ├── safe_fetch.py       # Fetches a supplied URL, never a private address
 ├── client_clock.py     # A user's time zone, stored or asked of their client
+├── artist.py           # Draws: @draw, storybook pictures, meme pictures
+├── json_reply.py       # Finds the JSON object in a model's answer
 ├── webroot.py          # Stores the pages and images the bot links to
 ├── pages.py            # Renders Markdown as a web page
 ├── pictures.py         # Image formats, and fetching a linked image

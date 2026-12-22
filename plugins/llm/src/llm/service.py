@@ -9,7 +9,6 @@ import random
 import re
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, tzinfo
 from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple
 
@@ -20,10 +19,10 @@ import supybot.log as log
 from supybot.i18n import PluginInternationalization
 
 from . import agenda, apikeys, github, pictures, provider
+from .artist import Artist
 from .context import Role
 from .delivery import irc_has_caps, truncate_to_word_boundary
 from .identity import Caller
-from .pages import embed_illustrations, strip_images
 from .prompts import (
     MEME_PICK_PROMPT,
     MEME_SEARCH_NOTE,
@@ -37,46 +36,12 @@ from .typing_holds import TypingHolds
 from .usertz import SOURCE_CTCP, SOURCE_SET, UTC_DEFAULT, UserTz
 from .webroot import WebRoot
 
-# When a safety rewrite has grown enough to be worth a log line. Not a limit --
-# the rewrite is allowed to say the thing another way, and another way is
-# sometimes wordier. It flags padding, the drift where "cinematic, highly
-# detailed, 8k" accretes onto a picture nobody asked for it on.
-#
-# Both conditions, because either alone misfires. The ratio alone punishes
-# short prompts, where swapping one word for a phrase is a large fraction of
-# very little: "a cat on fire" -> "a cat beside a bonfire" is +69% and is
-# exactly the rewording this loop exists to do. The floor alone misses
-# accretion onto an already-long prompt. Together they clear the two prod
-# rewrites of 2026-08-19 that grew by a single character (267->268, 392->394)
-# and still catch a tail of style words on anything.
-# Refusal copy. One flat line for every refusal is what the bot said before, and
-# on a channel that draws a lot it is the line people see most on a bad day.
-# Every variant has to keep the half that changes what the user does next -- a
-# joke that eats "try a different subject" is a worse message than the flat one.
-# None of them repeat the provider's category; that goes to the operator log,
-# because the filter has false positives and the category reads as an accusation
-# of whoever happened to be talking.
-_DRAW_BLOCKED_LINES = (
-    "The image filter took one look at that and said no. Try a different subject.",
-    "Blocked by the image filter. Try a different subject.",
-    "That one did not survive the image filter. Try a different subject.",
-    "The image filter has standards, apparently. Try a different subject.",
-)
-
-_DRAW_REWORDED_LINES = (
-    "Blocked twice: your version and my reworded one. Try a different subject.",
-    "The filter turned down your prompt and my tamer rewording of it. Try a different subject.",
-    "I reworded it and the filter said no to that too. Try a different subject.",
-)
-
 _CHAT_REFUSED_LINES = (
     "The model refused that one outright. Try rewording it.",
     "That one got refused on content grounds. Try rewording it.",
     "The model is not touching that. Try rewording it.",
 )
 
-_REWRITE_PADDING_RATIO = 1.2
-_REWRITE_PADDING_FLOOR_CHARS = 40
 
 _ = PluginInternationalization("LLM")
 
@@ -84,7 +49,6 @@ _ = PluginInternationalization("LLM")
 CHANNEL_MSG_TRUNCATE_LEN = 150
 
 # Models for the jobs that do not run on the channel's assistantModel.
-IMAGE_MODEL = "xai/grok-imagine-image"
 # Web search runs on the channel's assistantModel when that is an anthropic/
 # model (Anthropic's web_search tool), and on this xAI model otherwise (xAI's
 # Responses API; the chat aliases are served by grok-4.3 anyway). See
@@ -94,14 +58,7 @@ SEARCH_MODEL = "xai/grok-4.3"
 # knows. Not the channel's chat model: grok-4-1-fast copies the template's
 # example captions instead of writing its own (measured 2026-09-18).
 MEME_MODEL = "anthropic/claude-haiku-5-5"
-# Draws a meme's picture slots or edits a captioned meme. xai/ only.
-MEME_EDIT_MODEL = "xai/grok-imagine-image"
 MAX_PROMPT_LENGTH = 10_000  # characters
-# Image calls are slower than text, especially with auto-rewrite retries.
-DRAW_TIMEOUT = 120  # seconds
-FILE_CLEANUP_MAX = 1000  # files kept in the HTTP directory
-VERSE_STORYBOOK_MAX_CHARS = 6000  # story length cap before image embedding
-VERSE_STORYBOOK_IMAGE_TIMEOUT = 45  # seconds per storybook illustration
 # Line-break characters that could let untrusted text (e.g. a channel topic)
 # start a new "instruction line" in a prompt. Excludes IRC formatting codes
 # (color/bold/etc.) which are not line separators.
@@ -125,11 +82,6 @@ _CONTROL_TOKEN_PATTERN = re.compile(r"<\|[^|>]*\|>")
 # alone on purpose — \x02/\x03/\x0f/\x1d/\x1f are legitimate IRC formatting, and
 # the real line breaks are handled by delivery.collapse_lines / safeArgument.
 _IRC_STRUCTURAL_CONTROL_RE = re.compile("[\x00\x01]")
-
-
-# The planner's shape words → xAI ``aspect_ratio``. 2:3 / 3:2 rather than the
-# phone-shaped 9:16 / 16:9: a poster or a landscape, not a wallpaper.
-_XAI_ASPECT_RATIOS: dict[str, str] = {"portrait": "2:3", "landscape": "3:2", "square": "1:1"}
 
 
 def account_from_server_tags(msg: IrcMsg) -> str | None:
@@ -165,49 +117,6 @@ class ValidationResult(NamedTuple):
 
     is_valid: bool
     error: str = ""
-
-
-class BlockedAttempt(NamedTuple):
-    """One image call the provider refused, superseded by a later attempt.
-
-    The rewrite loop used to swallow these. A refusal a rewrite recovered from
-    left no trace in the returned :class:`ImageResult`, so the usage table
-    booked a two-call turn as one success at the summed price, and the refused
-    prompt -- the only text known to have tripped the filter -- was never
-    written down. Carrying them out lets the accounting layer file one row per
-    provider call.
-
-    ``cost`` is that attempt's own billed refusal (see ``_billed_failure_cost``),
-    already included in ``ImageResult.cost``; the accounting layer subtracts it
-    rather than adding it, so the rows still sum to what the call spent.
-    """
-
-    prompt: str
-    reason: str
-    cost: float = 0.0
-
-
-class ImageResult(NamedTuple):
-    """Result of image generation API call."""
-
-    content: str
-    prompt_tokens: int = 0
-    completion_tokens: int = 0
-    cost: float = 0.0
-    model: str = ""
-    error: str | None = None
-    rewritten_prompt: str | None = None
-    url: str | None = None
-    blocked_attempts: tuple[BlockedAttempt, ...] = ()
-
-
-class MemePicture(NamedTuple):
-    """A generated picture for a meme's picture slot: bytes, or why not."""
-
-    data: bytes | None
-    cost: float = 0.0
-    model: str = ""
-    error: str | None = None
 
 
 # The dossier is filtered by SHAPE, not by vocabulary: only the lines the
@@ -266,24 +175,6 @@ class SubjectDossier(NamedTuple):
     prompt_tokens: int = 0
     completion_tokens: int = 0
     cost: float = 0.0
-
-
-class StorybookResult(NamedTuple):
-    """Result of an illustrated storybook generation.
-
-    Token/cost fields cover the illustration draws (the dominant spend);
-    the story-text completion goes through ``_ask_completion``, which does
-    not expose usage.
-    """
-
-    url: str
-    title: str
-    image_count: int
-    dropped: int
-    prompt_tokens: int = 0
-    completion_tokens: int = 0
-    cost: float = 0.0
-    model: str = ""
 
 
 class ExtractionResult(NamedTuple):
@@ -363,118 +254,6 @@ if TYPE_CHECKING:
     from .plugin import LLM
 
 
-def _extract_json_object(text: str | None) -> dict | None:
-    """Best-effort extract a single JSON object from possibly-prose model output.
-
-    Finds the first '{' and the matching closing '}' (brace depth), tolerating
-    leading/trailing in-character prose and ```json fences. Returns None if no
-    balanced object parses.
-    """
-    import json as _json
-
-    if not text:
-        return None
-    start = text.find("{")
-    if start < 0:
-        return None
-    depth = 0
-    in_str = False
-    esc = False
-    for i in range(start, len(text)):
-        ch = text[i]
-        if in_str:
-            if esc:
-                esc = False
-            elif ch == "\\":
-                esc = True
-            elif ch == '"':
-                in_str = False
-            continue
-        if ch == '"':
-            in_str = True
-        elif ch == "{":
-            depth += 1
-        elif ch == "}":
-            depth -= 1
-            if depth == 0:
-                try:
-                    obj = _json.loads(text[start : i + 1])
-                except ValueError:
-                    return None
-                return obj if isinstance(obj, dict) else None
-    return None
-
-
-STORYBOOK_SYSTEM_PROMPT = (
-    "You produce an ILLUSTRATED page for the user's brief. Pick the mode that fits:\n"
-    "- STORY: a tale, saga, myth, or recap — tell a vivid illustrated short story "
-    "IN CHARACTER (persona below).\n"
-    "- EXPLAINER: a request to explain, teach, or break down a concept ('explain "
-    "X', 'how does Y work', 'a guide to Z') — write a clear, ACCURATE illustrated "
-    "explainer: short labelled sections, the key ideas or steps depicted as "
-    "diagrams or scenes that make them click. Teach honestly; do NOT fictionalize "
-    "the facts. Use the persona's voice if one is given, but accuracy comes first.\n"
-    "Write the prose, then choose the moments or ideas most worth illustrating.\n\n"
-    "Respond with ONLY a single JSON object, no prose outside it, no code fence:\n"
-    '{{"title": str, "style": str, "story_markdown": str, '
-    '"illustrations": [{{"id": int, "caption": str, "image_prompt": str}}]}}\n'
-    "{illustration_rules} For EACH illustration you DO include, put a matching "
-    "[[illustration:N]] marker INLINE in story_markdown at the moment or idea it "
-    "depicts, AND a corresponding entry in illustrations with the same integer id. "
-    "image_prompt is a concrete, vivid "
-    "visual description — for an explainer, the diagram or scene that makes the "
-    "idea clear; for a story, the setting/characters/action/mood — not a caption. "
-    "\nSTYLE: pick ONE cohesive visual style for the whole page and put it in "
-    "'style' — the art medium and palette (e.g. 'muted watercolour storybook, "
-    "warm earth tones'), PLUS a one-line fixed appearance for each recurring "
-    "character (e.g. 'the Stinky Lads: three grubby teen boys in mud-caked "
-    "football kit'). This exact 'style' string is prepended to EVERY illustration, "
-    "so it is what keeps the art and the characters looking the same panel to "
-    "panel. Do NOT repeat the style or those appearance details inside each "
-    "image_prompt — keep image_prompt about the specific moment only. "
-    "Keep it under {max_chars} characters."
-    "{world}"
-    "\n\nPERSONA:\n{persona}"
-)
-
-#: Injected before PERSONA when the storybook is drawn from a verse channel that
-#: has canon. Grounds the freeform generator in the established cast so it uses
-#: the real characters instead of inventing names. Empty string otherwise.
-STORYBOOK_WORLD_TEMPLATE = (
-    "\n\nWORLD & CAST — these characters already exist in this world. Use them by "
-    "name and keep them true to their descriptions; do NOT invent new names or "
-    "backstories for anyone listed here:\n{roster}"
-)
-
-
-def _storybook_illustration_rules(max_images: int) -> str:
-    """The image-budget clause of the storybook prompt, scaled to ``max_images``.
-
-    An ambient verse tale is prose-first (0-1 images) — the writing carries it;
-    only an explicit "illustrate"/@story request opens the generous, several-
-    picture storybook (>=2). This keeps the model from cramming pictures into a
-    tale the user wanted mostly as text.
-    """
-    if max_images <= 0:
-        return (
-            "Rules: this is a PROSE page — write a full, vivid tale of about five "
-            "paragraphs and include NO illustrations. Return an empty "
-            '"illustrations" list and put no [[illustration:N]] markers in the text.'
-        )
-    if max_images == 1:
-        return (
-            "Rules: this is a PROSE-FIRST tale — the WRITING carries it. Write a "
-            "full, vivid story of about five paragraphs. Include AT MOST ONE "
-            "illustration, and only for the single strongest moment; zero "
-            "illustrations is perfectly fine."
-        )
-    return (
-        "Rules: illustrate GENEROUSLY — most pages want several pictures, not one. "
-        f"Aim for 2 to {max_images} illustrations across the key beats or sections; "
-        "a single picture usually undersells it, and zero is a failure."
-    )
-
-
 class LLMService:
     """Service layer between IRC and the model providers.
 
@@ -502,6 +281,7 @@ class LLMService:
         # keepalive thread starts on the first hold. See typing_holds.py.
         self.typing = TypingHolds(self.send_typing_indicator, self.log)
         self.web = WebRoot(plugin_instance, self.log)
+        self.artist = Artist(self)
         # (model, cache lane) -> monotonic timestamp of the last completion,
         # for the gap_s field on completion_timing. See _cache_gap_seconds.
         self._cache_gap_last: dict[tuple[str, str], float] = {}
@@ -1538,113 +1318,6 @@ class LLMService:
                 self.log.info("meme_pick: search %s %r", searches, query[:80])
                 messages.append({"role": "tool", "tool_call_id": tc.id, "content": result})
 
-    # Wrapped around the user's picture instruction for a meme edit. The
-    # captioned PNG is the input, so the text is pixels the model must leave
-    # alone; both prod edit models kept every letter under this wording
-    # (spirit template, 2026-09-18).
-    _MEME_EDIT_FRAME = (
-        "This image is a meme template with its caption text already rendered. "
-        "Edit it as follows: {draw}. If the template has a blank or empty picture "
-        "area, put the requested picture there and nowhere else, as if it were the "
-        "template's own photo. Keep every letter of the existing text, the logo, "
-        "the layout, the colours and everything else exactly as they are."
-    )
-
-    def image_edit(self, image_url: str, draw: str, *, channel: str | None = None) -> ImageResult:
-        """Edit a hosted image with the meme edit model; the URL of the result.
-
-        xAI's ``/v1/images/edits`` only — the one image provider with a key
-        in place, and the one whose refusal billing is understood. A refusal
-        or any failure comes back as ``error`` with the captioned meme still
-        in the caller's hands: the picture is an extra, not the meme.
-        """
-        prompt = self._MEME_EDIT_FRAME.format(draw=draw.strip())
-        data, cost, model, error = self._xai_image(prompt, op="image_edit", edit_url=image_url)
-        if data is None:
-            return ImageResult(content="", cost=cost, model=model, error=error)
-        try:
-            hosted = self.web.save_image(data, "png")
-        except Exception as exc:  # noqa: BLE001
-            self.log.warning("image_edit save failed: %s", str(exc)[:200])
-            hosted = None
-        if not hosted:
-            return ImageResult(
-                content="", cost=cost, model=model, error="Could not host the edited image."
-            )
-        return ImageResult(content=hosted, cost=cost, model=model, url=hosted)
-
-    # Wrapped around a picture description for a meme's picture slot. The
-    # result is cropped into the slot and the captions drawn over it, so
-    # any text the model paints would collide with them.
-    _MEME_PICTURE_FRAME = (
-        "{draw}. One photo-style picture filling the whole frame. "
-        "No text, no captions, no letters, no borders, no frame."
-    )
-
-    def image_generate(self, draw: str, *, aspect_ratio: str = "1:1") -> MemePicture:
-        """Generate a picture for a meme's picture slot; raw bytes, not hosted.
-
-        The same xAI model, key and billing as :meth:`image_edit`, on
-        ``/v1/images/generations``. The caller composites the bytes into
-        the template, so nothing is hosted here.
-        """
-        prompt = self._MEME_PICTURE_FRAME.format(draw=draw.strip().rstrip("."))
-        data, cost, model, error = self._xai_image(
-            prompt, op="image_generate", aspect_ratio=aspect_ratio
-        )
-        return MemePicture(data, cost, model, error)
-
-    def _xai_image(
-        self,
-        prompt: str,
-        *,
-        op: str,
-        aspect_ratio: str | None = None,
-        edit_url: str | None = None,
-    ) -> tuple[bytes | None, float, str, str | None]:
-        """Draw, or edit the image at ``edit_url``, with ``MEME_EDIT_MODEL``.
-
-        ``(png bytes, cost, model, error)``; bytes is None when there is an
-        error. A billed refusal is still costed.
-        """
-        model = MEME_EDIT_MODEL
-        timeout = DRAW_TIMEOUT
-        t0 = time.monotonic()
-        try:
-            picture = provider.draw(
-                model, prompt, timeout=timeout, aspect_ratio=aspect_ratio, edit_url=edit_url
-            )
-        except provider.ProviderError as exc:
-            # The body is the only thing that tells a moderation refusal from
-            # a rejected parameter (an aspect ratio xAI does not take); a
-            # WARNING reaches docker logs, INFO does not.
-            self.log.warning(
-                "completion_timing op=%s model=%s elapsed_ms=%.0f result=error body=%s",
-                op,
-                model,
-                (time.monotonic() - t0) * 1000.0,
-                self._sanitize(str(exc))[:200],
-            )
-            refused = isinstance(exc, provider.BadRequestError)
-            return (
-                None,
-                self._billed_failure_cost(exc, model),
-                model,
-                "The image model refused that picture." if refused else "The image model failed.",
-            )
-        except Exception as exc:  # noqa: BLE001 — the meme is already made
-            self.log.warning("%s failed: %s", op, self._sanitize(str(exc))[:200])
-            return None, 0.0, model, "The image model failed."
-        self.log.info(
-            "completion_timing op=%s model=%s elapsed_ms=%.0f",
-            op,
-            model,
-            (time.monotonic() - t0) * 1000.0,
-        )
-        if picture.data is None:
-            return None, picture.cost, model, "The image model returned no picture."
-        return picture.data, picture.cost, model, None
-
     def parse_reminder(
         self,
         text: str,
@@ -1992,371 +1665,6 @@ Examples (echo → action_prompt: ""):
         teaser = self.sanitize_output(teaser)
         return teaser or None
 
-    def _generate_story_struct(
-        self, brief, *, channel, persona, world_context="", scene_context="", max_images=None
-    ):
-        """Generate a validated storybook struct via the plain ask path.
-
-        Uses ``_ask_completion`` (not the verse roleplay completion) on purpose:
-        the verse overlay forbids Markdown / bracket output and the verse denial
-        guard would false-positive on dramatic story titles. Retries up to twice
-        with a stronger JSON-only nudge before giving up.
-
-        ``world_context`` is the canon-roster block (see
-        ``build_story_world_context``); when non-empty it grounds the generator
-        in the established cast so it uses real character names instead of
-        inventing them. Empty for non-verse callers → prompt is unchanged.
-
-        ``scene_context`` is a pre-formatted ``nick: line`` transcript of the
-        recent channel scene (see ``_format_channel_history``); when non-empty it
-        lets a thin brief ("recap today", "the stinky lads") draw on what
-        actually happened. Empty when context is off → prompt is unchanged.
-        """
-        if max_images is None:
-            max_images = int(self.plugin.registryValue("verseStorybookMaxImages", channel))
-        max_chars = VERSE_STORYBOOK_MAX_CHARS
-        world = (
-            STORYBOOK_WORLD_TEMPLATE.format(roster=world_context)
-            if world_context and world_context.strip()
-            else ""
-        )
-        system = STORYBOOK_SYSTEM_PROMPT.format(
-            illustration_rules=_storybook_illustration_rules(max_images),
-            max_chars=max_chars,
-            persona=persona or "",
-            world=world,
-        )
-        user = brief or "Tell an illustrated story drawn from the recent scene."
-        if scene_context and scene_context.strip():
-            # Ground the tale in the real scene. Framed as reference — the model
-            # draws on it, it does not transcribe it (this is untrusted channel
-            # text, already line-break-guarded by _format_channel_history).
-            user = (
-                f"{user}\n\nRECENT SCENE (what actually happened — draw on it, "
-                f"do not quote it verbatim):\n{scene_context}"
-            )
-        nudge = ""
-        for _attempt in range(3):  # initial + 2 retries
-            raw = self._ask_completion(system + nudge, user, channel)
-            valid = self._validate_story_obj(_extract_json_object(raw))
-            if valid is not None:
-                return valid
-            nudge = "\n\nIMPORTANT: emit ONLY the JSON object — no prose, no fence."
-        return None
-
-    def generate_storybook(
-        self, brief, *, channel, persona, world_context="", scene_context="", max_images=None
-    ):
-        """Generate an illustrated story page; returns StorybookResult or None.
-
-        One story completion, then up to verseStorybookMaxImages illustrations drawn
-        SEQUENTIALLY via _attempt_image_generation (single attempt, no safety-rewrite
-        laundering). Failed/blocked images drop their marker; the story still ships.
-
-        ``world_context`` (canon roster) and ``scene_context`` (recent channel
-        transcript) are forwarded to the story completion so a tale uses the
-        established cast and draws on what actually happened.
-        """
-        if max_images is None:
-            max_images = int(self.plugin.registryValue("verseStorybookMaxImages", channel))
-        story = self._generate_story_struct(
-            brief,
-            channel=channel,
-            persona=persona,
-            world_context=world_context,
-            scene_context=scene_context,
-            max_images=max_images,
-        )
-        if story is None:
-            self.log.info("storybook: story generation returned nothing (brief=%r)", brief)
-            return None
-        self.log.info(
-            "storybook: title=%r illustrations_requested=%i",
-            story["title"],
-            len(story["illustrations"]),
-        )
-        max_chars = VERSE_STORYBOOK_MAX_CHARS
-        timeout = VERSE_STORYBOOK_IMAGE_TIMEOUT
-        model = IMAGE_MODEL
-
-        wanted = story["illustrations"][:max_images]
-        dropped = len(story["illustrations"]) - len(wanted)
-        if dropped:
-            self.log.info("storybook: dropped %i illustrations over cap", dropped)
-
-        # One shared style anchor for the whole page, prepended to EVERY image so
-        # the stateless image model keeps art + recurring characters consistent
-        # panel to panel. The model authors it (story["style"]); fall back to the
-        # generic fairytale look when it leaves it blank. Cap its length: it rides
-        # on every image prompt, so an over-long style would bloat each one (and
-        # some image backends truncate long prompts, silently dropping the scene).
-        style_prefix = (story.get("style") or "").strip()[:200] or (
-            "storybook illustration, painted fairytale style"
-        )
-
-        def _draw(it):
-            """Draw one illustration. Returns (it, ImageResult|None); never
-            raises, so one failed draw can't sink the whole batch."""
-            try:
-                styled = f"{style_prefix}: {it['image_prompt']}"
-                return it, self._attempt_image_generation(styled, model, timeout)
-            except Exception as e:  # noqa: BLE001 — isolate per-image failures
-                self.log.warning("storybook: draw id=%s raised %s", it.get("id"), e)
-                # A refusal can still have been charged; carry it to the total.
-                error = self._sanitize(str(e))[:200]
-                return it, ImageResult(
-                    content=error, error=error, cost=self._billed_failure_cost(e, model)
-                )
-
-        # Draw illustrations CONCURRENTLY — each is an independent blocking
-        # image-gen call, so the old sequential loop made the user wait
-        # len(wanted)×~15s. We already run inside a background worker thread
-        # (the verse_storybook job), so a scoped pool here is safe. Cap the
-        # fan-out so a long story can't open a huge burst of image jobs.
-        drawn: dict[int, tuple[str, str]] = {}
-        prompt_tokens = completion_tokens = 0
-        cost = 0.0
-        if wanted:
-            with ThreadPoolExecutor(
-                max_workers=min(len(wanted), 5), thread_name_prefix="storybook-img"
-            ) as pool:
-                for it, res in pool.map(_draw, wanted):
-                    if res is not None:
-                        # Failed draws may still have billed; count them.
-                        prompt_tokens += res.prompt_tokens
-                        completion_tokens += res.completion_tokens
-                        cost += res.cost
-                    if res and res.url and not res.error:
-                        drawn[it["id"]] = (it["caption"], self.web.image_ref(res.url))
-                    else:
-                        self.log.warning(
-                            "storybook: image id=%s failed (error=%s)",
-                            it["id"],
-                            (res.error if res else "no result"),
-                        )
-        self.log.info("storybook: drew %i/%i illustrations", len(drawn), len(wanted))
-
-        body = strip_images(story["story_markdown"])[:max_chars]
-        embedded, used = embed_illustrations(body, drawn)
-        title = story["title"] or "An Untitled Tale"
-        markdown_doc = f"# {title}\n\n{embedded}\n"
-        url = self.web.save_page(markdown_doc, title=title, style="story")
-        if not url:
-            return None
-        return StorybookResult(
-            url=url,
-            title=title,
-            image_count=len(used),
-            dropped=dropped,
-            prompt_tokens=prompt_tokens,
-            completion_tokens=completion_tokens,
-            cost=cost,
-            model=model,
-        )
-
-    @staticmethod
-    def _validate_story_obj(obj):
-        """Partial-tolerant validation. Requires title + story_markdown; drops
-        malformed illustration entries rather than failing the whole story."""
-        if not isinstance(obj, dict):
-            return None
-        title = obj.get("title")
-        story = obj.get("story_markdown")
-        if (
-            not isinstance(title, str)
-            or not title.strip()
-            or not isinstance(story, str)
-            or not story.strip()
-        ):
-            return None
-        illos = []
-        for it in obj.get("illustrations") or []:
-            if (
-                isinstance(it, dict)
-                and isinstance(it.get("id"), int)
-                and isinstance(it.get("caption"), str)
-                and isinstance(it.get("image_prompt"), str)
-                and it["image_prompt"].strip()
-            ):
-                illos.append(
-                    {
-                        "id": it["id"],
-                        "caption": it["caption"],
-                        "image_prompt": it["image_prompt"],
-                    }
-                )
-        style = obj.get("style")
-        style = style.strip() if isinstance(style, str) else ""
-        return {
-            "title": title.strip(),
-            "style": style,
-            "story_markdown": story,
-            "illustrations": illos,
-        }
-
-    def _rewrite_prompt_for_safety(
-        self,
-        original_prompt: str,
-        error_context: str,
-        prior_rewrites: list[tuple[str, str]],
-        channel: str | None = None,
-    ) -> tuple[str | None, int, int, float]:
-        """Rewrite an image prompt to avoid content safety filters.
-
-        Uses the ask model to generate a safer version of the prompt while
-        preserving the original intent.
-
-        Args:
-            original_prompt: The original user prompt
-            error_context: Description of why the prompt was blocked
-            prior_rewrites: List of (rewritten_prompt, rejection_reason) tuples
-            channel: Optional channel for config lookup
-
-        Returns:
-            Tuple of (rewritten_prompt, prompt_tokens, completion_tokens, cost).
-            rewritten_prompt is None on any failure.
-        """
-        try:
-            target = self._channel_target(channel)
-            model = self.plugin.registryValue("assistantModel", target)
-            if self._missing_key_error(model):
-                return None, 0, 0, 0.0
-
-            timeout = self.plugin.registryValue("timeout")
-
-            # Two failure modes pull in opposite directions, and the prompt has
-            # to name both. Too timid and the rewrite is the refused prompt with
-            # a synonym swapped, which the filter refuses again and the cap of 1
-            # means that was the only shot. Too free and it drifts: the observed
-            # drift is padding, "cinematic, highly detailed" accreting onto a
-            # picture nobody asked for it on.
-            #
-            # So: the user's INTENT is fixed and their wording is not. What has
-            # to survive is the thing they wanted to see; how it gets described
-            # is the rewriter's to change, as far as it needs to. The prompts
-            # this fires on are benign ones the filter misread -- a satirical
-            # portrait, a cartoon vegetable in boxers -- so the job is getting a
-            # false positive re-read, not disguising something that should stay
-            # refused. It is told that outright, since a rewriter that thinks it
-            # is smuggling will write like one.
-            system_prompt = (
-                "You are an image prompt rewriter. A user's prompt was rejected by "
-                "content safety filters, usually because the filter misread something "
-                "harmless. Rewrite it so the filter accepts it AND the user still gets "
-                "the picture they asked for.\n"
-                "Keep: the subject, what it is doing, the setting, and the mood or "
-                "style the user asked for. Someone reading your rewrite should "
-                "recognise it as the same picture.\n"
-                "Change: whatever is likely to have tripped the filter. Reword it, "
-                "soften it, describe it from a different angle, or say it in plainer "
-                "terms — go as far as you need to, and if a word cannot be softened, "
-                "find another way to describe the same thing.\n"
-                "Do not: add subjects, scenery, or style and quality words the user "
-                "did not ask for; pad the prompt out; or dress up a request that "
-                "genuinely should stay refused. Aim for about the same length as the "
-                "original.\n"
-                "Output ONLY the rewritten prompt, nothing else."
-            )
-
-            user_parts = [
-                f"Original prompt ({len(original_prompt)} characters): {original_prompt}",
-                f"Rejected because: {error_context}",
-            ]
-
-            if prior_rewrites:
-                user_parts.append("\nPrevious rewrite attempts that also failed:")
-                for i, (rewrite, reason) in enumerate(prior_rewrites, 1):
-                    user_parts.append(f'  Attempt {i}: "{rewrite}" — rejected: {reason}')
-                user_parts.append("\nPlease try a different approach from the above attempts.")
-
-            user_parts.append("\nRewrite the prompt to avoid safety filters:")
-
-            messages = [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": "\n".join(user_parts)},
-            ]
-
-            reply = self._timed_completion(
-                "prompt_rewrite",
-                model=model,
-                messages=messages,
-                channel=channel,
-                timeout=timeout,
-            )
-
-            rewritten = reply.text
-            if not rewritten.strip():
-                # No rewrite, but the call was made and billed: book it.
-                return None, reply.usage.input_tokens, reply.usage.output_tokens, reply.cost
-
-            rewritten = rewritten.strip()
-            grew_by = len(rewritten) - len(original_prompt)
-            if (
-                len(rewritten) > len(original_prompt) * _REWRITE_PADDING_RATIO
-                and grew_by > _REWRITE_PADDING_FLOOR_CHARS
-            ):
-                # WARNING, not INFO: a rewriter that has started padding again
-                # is exactly the thing nobody will notice by hand.
-                # f-string, not %-args: supybot's logger drops them and renders
-                # the format string raw. See docs and the many lines it broke.
-                self.log.warning(
-                    f"prompt_rewrite_fidelity: padded orig_chars={len(original_prompt)} "
-                    f"new_chars={len(rewritten)}"
-                )
-
-            return rewritten, reply.usage.input_tokens, reply.usage.output_tokens, reply.cost
-
-        except Exception as e:
-            self.log.warning("Prompt rewrite failed: %s", self._sanitize(str(e)))
-            return None, 0, 0, 0.0
-
-    def _attempt_image_generation(
-        self, prompt: str, model: str, timeout: int, *, aspect: str | None = None
-    ) -> ImageResult | None:
-        """Attempt a single image generation call.
-
-        Args:
-            prompt: Text prompt for image generation
-            model: Model identifier string
-            timeout: Timeout in seconds
-            aspect: The planner's shape for the image (``IMAGE_ASPECTS``), or
-                None to let the provider choose.
-
-        Returns:
-            ImageResult on success, None if no picture came back (content blocked).
-            Raises provider errors for everything else.
-        """
-        # Without an aspect xAI defaults to `auto`, its best guess from the
-        # prompt — which read a cinema poster as a street scene and drew it
-        # 16:9. The planner knows what it asked for.
-        ratio = _XAI_ASPECT_RATIOS.get(aspect or "")
-        t0 = time.monotonic()
-        try:
-            picture = provider.draw(model, prompt, timeout=timeout, aspect_ratio=ratio, hires=True)
-        except Exception as exc:
-            err_elapsed = (time.monotonic() - t0) * 1000.0
-            self.log.warning(
-                f"completion_timing op=image_generation model={model} "
-                f"prompt_chars={len(prompt)} elapsed_ms={err_elapsed:.0f} "
-                f"result=error error_type={type(exc).__name__}"
-            )
-            raise
-        elapsed_ms = (time.monotonic() - t0) * 1000.0
-        self.log.info(
-            f"completion_timing op=image_generation model={model} "
-            f"prompt_chars={len(prompt)} elapsed_ms={elapsed_ms:.0f}"
-        )
-        if picture.data is None:
-            return None
-        url = self.web.save_image(picture.data, "png")
-        if url:
-            return ImageResult(content=url, cost=picture.cost, model=model, url=url)
-        error_content = _("Error: Failed to save generated image")
-        # The provider billed the generation even though it was lost here.
-        return ImageResult(
-            content=error_content, error=error_content, cost=picture.cost, model=model
-        )
-
     def warn_advisor_mismatch(self, advisor: str, model: str) -> None:
         """Say once per pair that ``advisorModel`` cannot advise this model.
 
@@ -2371,221 +1679,6 @@ Examples (echo → action_prompt: ""):
     def assistant_completion(self, prompt: str, **request: Any) -> AssistantResult:
         """Run one tool-calling turn. ``request`` is the rest of :class:`TurnRequest`."""
         return AssistantTurn(self, TurnRequest(prompt=prompt, **request)).run()
-
-    def image_generation(
-        self,
-        prompt: str,
-        irc: Irc | None = None,
-        msg: IrcMsg | None = None,
-        *,
-        aspect: str | None = None,
-    ) -> ImageResult:
-        """Generate image from text prompt with automatic safety rewrite.
-
-        Generates an image using the configured model, saves it to HTTP server,
-        and returns the URL. Sends IRCv3 typing indicators during generation.
-
-        When content safety filters block generation, automatically rewrites
-        the prompt using the ask model and retries, up to drawAutoRewriteMax times.
-
-        Args:
-            prompt: Text description of image to generate
-            irc: IRC connection for typing indicators (optional)
-            msg: IRC message for context (optional)
-            aspect: The planner's shape for the image, threaded through every
-                attempt: the first and the rewrites.
-
-        Returns:
-            ImageResult with URL to generated image or error message
-        """
-        stop_typing = self._begin_typing(irc, msg)
-
-        try:
-            # Validate prompt
-            is_valid, error_msg = self.validate_prompt(prompt)
-            if not is_valid:
-                error_content = _("Error: %s") % error_msg
-                return ImageResult(content=error_content, error=error_content)
-
-            # The API key is resolved from the model itself, below, not stored
-            # in a local var.
-            channel = msg.args[0] if msg and msg.args else None
-            model = IMAGE_MODEL
-            key_error = self._missing_key_error(model)
-            if key_error:
-                error_content = _("Error: %s") % key_error
-                return ImageResult(content=error_content, error=error_content)
-            timeout = DRAW_TIMEOUT
-            max_rewrites = self.plugin.registryValue("drawAutoRewriteMax", channel)
-
-            # Keep original prompt for rewriter (before any augmentation)
-            original_prompt = prompt
-
-            # Track aggregate costs across all attempts
-            total_prompt_tokens = 0
-            total_completion_tokens = 0
-            total_cost = 0.0
-
-            # Every refusal, in order. What leaves in ``blocked_attempts`` is
-            # the refusals the returned result does NOT already stand for: on a
-            # delivered image that is all of them, and on a result that is
-            # itself a content block the last one is that result, so it stays.
-            refusals: list[BlockedAttempt] = []
-
-            # --- First attempt ---
-            block_reason = ""
-
-            try:
-                result = self._attempt_image_generation(prompt, model, timeout, aspect=aspect)
-                if result is not None:
-                    return result
-                # No picture back = content blocked
-                block_reason = "Content blocked by safety filters (empty response)"
-                refusals.append(BlockedAttempt(prompt, block_reason))
-            except provider.RequestTimeoutError as e:
-                self.log.warning("Image generation timed out: %s", self._sanitize(str(e)))
-                error_content = self._handle_llm_error(e, "image generation")
-                return ImageResult(content=error_content, error=error_content)
-            except provider.ContentPolicyViolationError as e:
-                block_reason = self._sanitize(str(e))[:200]
-                refused_cost = self._billed_failure_cost(e, model)
-                total_cost += refused_cost
-                refusals.append(BlockedAttempt(prompt, block_reason, refused_cost))
-            except Exception as e:
-                # Non-content errors: no retry
-                error_content = self._handle_llm_error(e, "image generation")
-                return ImageResult(
-                    content=error_content,
-                    cost=self._billed_failure_cost(e, model),
-                    model=model,
-                    error=error_content,
-                )
-
-            # --- Auto-rewrite loop ---
-            # Every path that is not a content block has returned above.
-            if max_rewrites <= 0:
-                # The reason, not the prompt: the prompt is the user's words,
-                # and this line said "returned no data" for policy blocks.
-                self.log.warning("Image generation blocked, rewrites off: %s", block_reason)
-                error_content = _(
-                    "Error: No image generated. The prompt may have been blocked by "
-                    "content safety filters. Try rephrasing your request."
-                )
-                # total_cost is not always zero here: with rewrites disabled the
-                # first attempt has already been made, and a refusal the provider
-                # charged for is exactly what lands on this path.
-                return ImageResult(
-                    content=error_content,
-                    prompt_tokens=total_prompt_tokens,
-                    completion_tokens=total_completion_tokens,
-                    cost=total_cost,
-                    model=model,
-                    error=error_content,
-                    blocked_attempts=tuple(refusals[:-1]),
-                )
-
-            self.log.info(
-                "Image generation blocked, attempting auto-rewrite (max %s)", max_rewrites
-            )
-            prior_rewrites: list[tuple[str, str]] = []
-            current_prompt = original_prompt
-
-            for attempt in range(max_rewrites):
-                # Rewrite the prompt
-                rewritten, rw_pt, rw_ct, rw_cost = self._rewrite_prompt_for_safety(
-                    original_prompt, block_reason, prior_rewrites, channel
-                )
-                total_prompt_tokens += rw_pt
-                total_completion_tokens += rw_ct
-                total_cost += rw_cost
-
-                if rewritten is None:
-                    self.log.warning("Prompt rewrite failed on attempt %s", attempt + 1)
-                    break
-
-                current_prompt = rewritten
-                self.log.info("Rewrite attempt %s: %s", attempt + 1, rewritten[:100])
-
-                # Retry image generation with rewritten prompt
-                try:
-                    result = self._attempt_image_generation(
-                        current_prompt, model, timeout, aspect=aspect
-                    )
-                    if result is not None:
-                        # Success! Aggregate costs and set rewritten_prompt
-                        return ImageResult(
-                            content=result.content,
-                            prompt_tokens=total_prompt_tokens + result.prompt_tokens,
-                            completion_tokens=total_completion_tokens + result.completion_tokens,
-                            cost=total_cost + result.cost,
-                            model=result.model,
-                            rewritten_prompt=current_prompt,
-                            url=result.url,
-                            blocked_attempts=tuple(refusals),
-                        )
-                    # Still blocked
-                    block_reason = "Content blocked by safety filters (empty response)"
-                    prior_rewrites.append((current_prompt, block_reason))
-                    refusals.append(BlockedAttempt(current_prompt, block_reason))
-                except provider.ContentPolicyViolationError as e:
-                    block_reason = self._sanitize(str(e))[:200]
-                    prior_rewrites.append((current_prompt, block_reason))
-                    refused_cost = self._billed_failure_cost(e, model)
-                    total_cost += refused_cost
-                    refusals.append(BlockedAttempt(current_prompt, block_reason, refused_cost))
-                except Exception as e:
-                    # Non-content error during retry — stop
-                    error_content = self._handle_llm_error(e, "image generation")
-                    return ImageResult(
-                        content=error_content,
-                        prompt_tokens=total_prompt_tokens,
-                        completion_tokens=total_completion_tokens,
-                        cost=total_cost + self._billed_failure_cost(e, model),
-                        model=model,
-                        error=error_content,
-                        blocked_attempts=tuple(refusals),
-                    )
-
-            # Exhausted all retries
-            self.log.warning(
-                "Image generation blocked after %s rewrite attempts", len(prior_rewrites)
-            )
-            # Says the useful part first: the bot already tried rewording it, so
-            # rewording it again is not the move. Unless it did not get to --
-            # a rewriter with no API key, or one that failed, leaves
-            # prior_rewrites empty, and claiming "0 rewordings" advertises an
-            # internal counter instead of telling the user anything.
-            if not prior_rewrites:
-                error_content = _(random.choice(_DRAW_BLOCKED_LINES))
-            elif len(prior_rewrites) == 1:
-                error_content = _(random.choice(_DRAW_REWORDED_LINES))
-            else:
-                error_content = _(
-                    "The filter blocked that and %d rewordings of it. Try a different subject."
-                ) % len(prior_rewrites)
-            return ImageResult(
-                content=error_content,
-                prompt_tokens=total_prompt_tokens,
-                completion_tokens=total_completion_tokens,
-                cost=total_cost,
-                model=model,
-                error=error_content,
-                blocked_attempts=tuple(refusals[:-1]),
-            )
-
-        except Exception as e:
-            error_content = self._handle_llm_error(e, "image generation")
-            return ImageResult(content=error_content, error=error_content)
-        finally:
-            stop_typing()
-
-    def draw_unavailable_reason(self) -> str | None:
-        """Why @draw and generate_image cannot work, or None.
-
-        Checked before the tool is advertised: a model offered a tool that
-        cannot work will call it and then narrate the failure.
-        """
-        return self._missing_key_error(IMAGE_MODEL)
 
     def _build_messages(
         self,

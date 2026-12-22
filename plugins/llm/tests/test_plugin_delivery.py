@@ -45,7 +45,7 @@ class TestResultUsageData:
 
     def test_image_result_carries_usage_data(self) -> None:
         """GIVEN ImageResult with usage WHEN accessed THEN data available for logging."""
-        from llm.service import ImageResult
+        from llm.artist import ImageResult
 
         result = ImageResult(
             content="http://example.com/image.png",

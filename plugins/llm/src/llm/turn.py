@@ -655,7 +655,7 @@ class AssistantTurn:
         # schema on every call.
         if not status_pages:
             exclude |= {"check_service_status"}
-        if service.draw_unavailable_reason():
+        if service.artist.unavailable_reason():
             exclude |= {"generate_image"}
         self._tools = [
             *with_status_context(

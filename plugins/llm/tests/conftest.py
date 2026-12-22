@@ -601,7 +601,8 @@ def plugin_env(mocker: MockerFixture, tmp_path: Path):
     # sanitize_output is a passthrough in tests (the mock would return MagicMock).
     plugin.llm_service.sanitize_output.side_effect = lambda x: x
     # Draw is available unless a test says otherwise.
-    plugin.llm_service.draw_unavailable_reason.return_value = None
+    plugin.llm_service.artist.unavailable_reason.return_value = None
+    plugin._storybooks.writer = mocker.MagicMock()
     # Subject research finds nobody real unless a test says otherwise: no
     # dossier block reaches the planner and no usage row is booked, so draw
     # and meme tests see the one planner call they assert on.

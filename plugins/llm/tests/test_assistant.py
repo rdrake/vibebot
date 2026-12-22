@@ -3027,9 +3027,9 @@ class TestDrawForMeta:
         answered. Since 2026-04-11 every path to an image runs through here, so
         that was every image the bot drew.
         """
-        from llm.service import ImageResult
+        from llm.artist import ImageResult
 
-        plugin.llm_service.image_generation.return_value = ImageResult(
+        plugin.llm_service.artist.draw.return_value = ImageResult(
             content="https://img.example/cat.png",
             model="xai/grok-imagine-image",
             prompt_tokens=10,
@@ -3059,9 +3059,9 @@ class TestDrawForMeta:
         The executor accumulates whatever a leaf returns and the wrapper logs
         that. Returning cost here as well would put the same spend in two rows.
         """
-        from llm.service import ImageResult
+        from llm.artist import ImageResult
 
-        plugin.llm_service.image_generation.return_value = ImageResult(
+        plugin.llm_service.artist.draw.return_value = ImageResult(
             content="https://img.example/cat.png",
             model="xai/grok-imagine-image",
             prompt_tokens=10,
@@ -3086,9 +3086,9 @@ class TestDrawForMeta:
         validate_prompt failures and missing API keys never reach the provider;
         a zero row would only dilute the per-image averages.
         """
-        from llm.service import ImageResult
+        from llm.artist import ImageResult
 
-        plugin.llm_service.image_generation.return_value = ImageResult(
+        plugin.llm_service.artist.draw.return_value = ImageResult(
             content="Error: prompt too long",
             error="Error: prompt too long",
         )
@@ -3105,9 +3105,9 @@ class TestDrawForMeta:
         self, plugin, mocker: MockerFixture, mock_irc: MagicMock
     ) -> None:
         """A refused generation the provider charged for still gets a row."""
-        from llm.service import ImageResult
+        from llm.artist import ImageResult
 
-        plugin.llm_service.image_generation.return_value = ImageResult(
+        plugin.llm_service.artist.draw.return_value = ImageResult(
             content="Error: No image generated. The prompt was blocked by content safety filters.",
             model="xai/grok-imagine-image",
             cost=0.02,
@@ -3133,9 +3133,9 @@ class TestDrawForMeta:
         that caused it, which is the only text that can answer whether the chat
         model embellishes its own tool argument into a block.
         """
-        from llm.service import BlockedAttempt, ImageResult
+        from llm.artist import BlockedAttempt, ImageResult
 
-        plugin.llm_service.image_generation.return_value = ImageResult(
+        plugin.llm_service.artist.draw.return_value = ImageResult(
             content="https://img.example/cat.png",
             model="xai/grok-imagine-image",
             cost=0.0403,
@@ -3167,9 +3167,9 @@ class TestDrawForMeta:
         ``ImageResult.cost`` is every attempt plus the rewriter; the blocked
         rows take their own share and the delivered row takes the remainder.
         """
-        from llm.service import BlockedAttempt, ImageResult
+        from llm.artist import BlockedAttempt, ImageResult
 
-        plugin.llm_service.image_generation.return_value = ImageResult(
+        plugin.llm_service.artist.draw.return_value = ImageResult(
             content="https://img.example/cat.png",
             model="xai/grok-imagine-image",
             cost=0.0403,
@@ -3194,9 +3194,9 @@ class TestDrawForMeta:
         reached a provider. This one reached one and came back refused; the
         prompt is the evidence even when the money is zero.
         """
-        from llm.service import BlockedAttempt, ImageResult
+        from llm.artist import BlockedAttempt, ImageResult
 
-        plugin.llm_service.image_generation.return_value = ImageResult(
+        plugin.llm_service.artist.draw.return_value = ImageResult(
             content="https://img.example/cat.png",
             model="xai/grok-imagine-image",
             cost=0.0,
@@ -3216,9 +3216,9 @@ class TestDrawForMeta:
         self, plugin, mocker: MockerFixture, mock_irc: MagicMock
     ) -> None:
         """Same rule as the main row: accounting must not cost the user a picture."""
-        from llm.service import BlockedAttempt, ImageResult
+        from llm.artist import BlockedAttempt, ImageResult
 
-        plugin.llm_service.image_generation.return_value = ImageResult(
+        plugin.llm_service.artist.draw.return_value = ImageResult(
             content="https://img.example/cat.png",
             model="xai/grok-imagine-image",
             cost=0.0403,
@@ -3239,9 +3239,9 @@ class TestDrawForMeta:
         self, plugin, mocker: MockerFixture, mock_irc: MagicMock
     ) -> None:
         """Accounting is bookkeeping; the user is waiting for a picture."""
-        from llm.service import ImageResult
+        from llm.artist import ImageResult
 
-        plugin.llm_service.image_generation.return_value = ImageResult(
+        plugin.llm_service.artist.draw.return_value = ImageResult(
             content="https://img.example/cat.png",
             model="xai/grok-imagine-image",
             cost=0.02,

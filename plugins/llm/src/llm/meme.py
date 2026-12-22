@@ -23,6 +23,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
+from .json_reply import extract_json_object
 from .meme_render import FONT_FILES, TOP_BOTTOM, Box, Slot
 from .meme_topics import PICTURE_SLOT
 
@@ -500,9 +501,7 @@ def parse_pick(content: str | None, catalog: MemeCatalog) -> MemeChoice | str:
     tool is that an invented name never reaches the renderer. Too many lines are
     cut, not refused: the model miscounting boxes is not the user's problem.
     """
-    from .service import _extract_json_object
-
-    parsed = _extract_json_object(content)
+    parsed = extract_json_object(content)
     if not isinstance(parsed, dict):
         return "The picker did not answer."
     template_id = parsed.get("template")

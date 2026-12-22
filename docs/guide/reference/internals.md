@@ -59,6 +59,7 @@ plugins/llm/src/llm/
 ├── delivery.py        # Line shaping and thread-safe sending
 ├── service.py         # Completions, media, sanitisation, output shaping
 ├── turn.py            # One assistant turn: ask, run tools, check the reply
+├── artist.py          # Draws: @draw, storybook pictures, meme pictures
 ├── webroot.py         # Stores the pages and images the bot links to
 ├── pages.py           # Renders Markdown as a web page
 ├── pictures.py        # Image formats, and fetching a linked image

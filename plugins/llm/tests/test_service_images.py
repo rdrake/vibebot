@@ -6,8 +6,9 @@ import threading
 from typing import TYPE_CHECKING
 
 import pytest
-from llm import pictures, provider
+from llm import artist, pictures, provider
 from llm import service as service_module
+from llm.artist import BlockedAttempt
 from llm.pictures import image_format, is_image_url, png_to_jpeg
 from llm.safe_fetch import resolves_to_public
 
@@ -198,7 +199,7 @@ class TestImageGenerationWithBase64:
         )
 
         self.mocker.patch("llm.service.provider.draw", return_value=_picture())
-        result = self.service.image_generation("a cat")
+        result = self.service.artist.draw("a cat")
 
         assert result.content.startswith("https://example.com/llm/img_")
         assert result.content.endswith(".png")
@@ -210,7 +211,7 @@ class TestImageGenerationWithBase64:
 
         self.mocker.patch("llm.service.provider.draw", return_value=_picture())
         self.mocker.patch.object(self.service.web, "save_image", return_value=None)
-        self.service.image_generation("a cat", irc=irc, msg=msg)
+        self.service.artist.draw("a cat", irc=irc, msg=msg)
 
         # Should have called queueMsg twice - once for active, once for done
         assert irc.queueMsg.call_count == 2
@@ -229,7 +230,7 @@ class TestImageGenerationWithBase64:
         msg = self._make_mock_msg()
 
         self.mocker.patch("llm.service.provider.draw", side_effect=Exception("API error"))
-        result = self.service.image_generation("a cat", irc=irc, msg=msg)
+        result = self.service.artist.draw("a cat", irc=irc, msg=msg)
 
         assert "Error" in result.content
 
@@ -241,7 +242,7 @@ class TestImageGenerationWithBase64:
     def test_image_generation_no_data_in_response(self) -> None:
         """GIVEN empty response WHEN generating THEN returns content filter error."""
         self.mocker.patch("llm.service.provider.draw", return_value=_blocked())
-        result = self.service.image_generation("a cat")
+        result = self.service.artist.draw("a cat")
 
         assert "No image generated" in result.content
         assert "content safety filters" in result.content
@@ -566,7 +567,7 @@ class TestDrawAutoRewrite:
             "save_image",
             return_value="https://example.com/llm/img_local.png",
         )
-        result = self.service.image_generation("a dangerous cat")
+        result = self.service.artist.draw("a dangerous cat")
 
         assert result.content == "https://example.com/llm/img_local.png"
         assert result.rewritten_prompt == "a friendly cat"
@@ -589,7 +590,7 @@ class TestDrawAutoRewrite:
             "save_image",
             return_value="https://example.com/llm/img_local.png",
         )
-        result = self.service.image_generation("bad prompt")
+        result = self.service.artist.draw("bad prompt")
 
         assert result.content == "https://example.com/llm/img_local.png"
         assert result.rewritten_prompt == "a safe prompt"
@@ -614,7 +615,7 @@ class TestDrawAutoRewrite:
             "save_image",
             return_value="https://example.com/llm/img_local.png",
         )
-        result = self.service.image_generation("test prompt")
+        result = self.service.artist.draw("test prompt")
 
         assert result.content == "https://example.com/llm/img_local.png"
         assert result.rewritten_prompt == "rewrite v2"
@@ -634,7 +635,7 @@ class TestDrawAutoRewrite:
             "llm.service.provider.chat",
             side_effect=[rewrite1, rewrite2, rewrite3],
         )
-        result = self.service.image_generation("test prompt")
+        result = self.service.artist.draw("test prompt")
 
         assert "3 rewordings" in result.content
         assert "different subject" in result.content
@@ -649,7 +650,7 @@ class TestDrawAutoRewrite:
 
         self.mocker.patch("llm.service.provider.draw", return_value=empty_resp)
         mock_completion = self.mocker.patch("llm.service.provider.chat")
-        result = self.service.image_generation("test prompt")
+        result = self.service.artist.draw("test prompt")
 
         assert "content safety filters" in result.content
         mock_completion.assert_not_called()
@@ -669,10 +670,10 @@ class TestDrawAutoRewrite:
         )
         self.service.log = self.mocker.MagicMock()
 
-        self.service.image_generation("a private prompt about someone")
+        self.service.artist.draw("a private prompt about someone")
 
         lines = [c.args[0] % c.args[1:] for c in self.service.log.warning.call_args_list]
-        assert "Image generation blocked, rewrites off: xai HTTP 400: content-moderated" in lines
+        assert any("content-moderated" in line for line in lines)
         assert not any("a private prompt" in line for line in lines)
 
     def test_auto_rewrite_llm_failure_falls_back(self) -> None:
@@ -688,10 +689,10 @@ class TestDrawAutoRewrite:
             "llm.service.provider.chat",
             side_effect=Exception("LLM unavailable"),
         )
-        result = self.service.image_generation("test prompt")
+        result = self.service.artist.draw("test prompt")
 
         assert result.error is not None
-        assert result.content in service_module._DRAW_BLOCKED_LINES
+        assert result.content in artist._BLOCKED_LINES
 
     def test_auto_rewrite_skipped_when_ask_key_missing(
         self, monkeypatch: pytest.MonkeyPatch
@@ -707,10 +708,10 @@ class TestDrawAutoRewrite:
 
         self.mocker.patch("llm.service.provider.draw", return_value=empty_resp)
         mock_completion = self.mocker.patch("llm.service.provider.chat")
-        result = self.service.image_generation("test prompt")
+        result = self.service.artist.draw("test prompt")
 
         assert result.error is not None
-        assert result.content in service_module._DRAW_BLOCKED_LINES
+        assert result.content in artist._BLOCKED_LINES
         mock_completion.assert_not_called()
 
     def test_auto_rewrite_aggregates_costs(self) -> None:
@@ -724,7 +725,7 @@ class TestDrawAutoRewrite:
         self.mocker.patch.object(
             self.service.web, "save_image", return_value="https://example.com/llm/img_a.png"
         )
-        result = self.service.image_generation("test prompt")
+        result = self.service.artist.draw("test prompt")
 
         # Should include both rewrite and generation costs
         assert result.prompt_tokens > 0
@@ -737,7 +738,7 @@ class TestDrawAutoRewrite:
             side_effect=provider.RequestTimeoutError("timed out"),
         )
         mock_completion = self.mocker.patch("llm.service.provider.chat")
-        result = self.service.image_generation("test prompt")
+        result = self.service.artist.draw("test prompt")
 
         assert "timed out" in result.content.lower()
         mock_completion.assert_not_called()
@@ -749,7 +750,7 @@ class TestDrawAutoRewrite:
             side_effect=provider.AuthenticationError("invalid key"),
         )
         mock_completion = self.mocker.patch("llm.service.provider.chat")
-        result = self.service.image_generation("test prompt")
+        result = self.service.artist.draw("test prompt")
 
         assert "Invalid API key" in result.content
         mock_completion.assert_not_called()
@@ -772,7 +773,7 @@ class TestDrawAutoRewrite:
             "llm.service.provider.chat",
             side_effect=[rewrite1, rewrite2],
         )
-        self.service.image_generation("test prompt")
+        self.service.artist.draw("test prompt")
 
         # Second rewrite call should include prior_rewrites in the user message
         assert mock_completion.call_count == 2
@@ -790,7 +791,7 @@ class TestDrawAutoRewrite:
             ),
         )
         mock_completion = self.mocker.patch("llm.service.provider.chat")
-        result = self.service.image_generation("test prompt")
+        result = self.service.artist.draw("test prompt")
 
         assert "Error" in result.content
         mock_completion.assert_not_called()
@@ -808,7 +809,7 @@ class TestImageGenerationValidation:
 
     def test_image_generation_invalid_prompt(self) -> None:
         """GIVEN empty prompt WHEN image_generation called THEN returns error in result."""
-        result = self.service.image_generation("")
+        result = self.service.artist.draw("")
 
         assert result.error is not None
         assert "Error" in result.content
@@ -819,8 +820,8 @@ class TestImageGenerationValidation:
 
         draw = self.mocker.patch("llm.service.provider.draw")
 
-        empty = self.service.image_generation("")
-        too_long = self.service.image_generation("x" * (MAX_PROMPT_LENGTH + 1))
+        empty = self.service.artist.draw("")
+        too_long = self.service.artist.draw("x" * (MAX_PROMPT_LENGTH + 1))
 
         assert empty.content == "Error: Prompt cannot be empty"
         assert too_long.content == f"Error: Prompt too long (max {MAX_PROMPT_LENGTH} characters)"
@@ -834,7 +835,7 @@ class TestImageGenerationValidation:
         monkeypatch.delenv("XAI_API_KEY", raising=False)
         service, _ = self.make_service()
 
-        result = service.image_generation("A beautiful sunset")
+        result = service.artist.draw("A beautiful sunset")
 
         assert result.error is not None
         assert "XAI_API_KEY" in result.content
@@ -865,7 +866,7 @@ class TestImageGenerationPaths:
             ),
         )
 
-        result = self.service._rewrite_prompt_for_safety("bad prompt", "blocked", [], "#chan")
+        result = self.service.artist._reword([BlockedAttempt("bad prompt", "blocked")], "#chan")
 
         assert result == (None, 10, 5, 0.002)
 
@@ -879,7 +880,7 @@ class TestImageGenerationPaths:
             ),
         )
 
-        result = self.service.image_generation("a cat")
+        result = self.service.artist.draw("a cat")
 
         assert result.error is not None
         assert result.cost == pytest.approx(0.002)
@@ -890,7 +891,7 @@ class TestImageGenerationPaths:
         mock_img_gen = self.mocker.patch("llm.service.provider.draw", return_value=_picture())
         self.mocker.patch.object(self.service.web, "save_image", return_value=None)
 
-        self.service._attempt_image_generation("cat", "xai/grok-imagine-image", 30)
+        self.service.artist.draw_once("cat")
 
         call_kwargs = mock_img_gen.call_args.kwargs
         assert call_kwargs["hires"] is True
@@ -911,7 +912,7 @@ class TestImageGenerationPaths:
         mock_img_gen = self.mocker.patch("llm.service.provider.draw", return_value=_picture())
         self.mocker.patch.object(self.service.web, "save_image", return_value=None)
 
-        self.service._attempt_image_generation("cat", "xai/grok-imagine-image", 30, aspect=aspect)
+        self.service.artist.draw_once("cat", aspect=aspect)
 
         assert mock_img_gen.call_args.kwargs["aspect_ratio"] == ratio
 
@@ -920,7 +921,7 @@ class TestImageGenerationPaths:
         mock_img_gen = self.mocker.patch("llm.service.provider.draw", return_value=_picture())
         self.mocker.patch.object(self.service.web, "save_image", return_value=None)
 
-        self.service._attempt_image_generation("cat", "xai/grok-imagine-image", 30, aspect="wide")
+        self.service.artist.draw_once("cat", aspect="wide")
 
         assert mock_img_gen.call_args.kwargs["aspect_ratio"] is None
 
@@ -930,7 +931,7 @@ class TestImageGenerationPaths:
         self.mocker.patch("llm.service.provider.draw", return_value=_picture(cost=0.07))
         self.mocker.patch.object(self.service.web, "save_image", return_value=None)
 
-        result = self.service._attempt_image_generation("cat", "xai/grok-imagine-image", 30)
+        result = self.service.artist.draw_once("cat")
 
         assert result is not None
         assert result.error is not None
@@ -945,7 +946,7 @@ class TestImageGenerationPaths:
             side_effect=provider.RequestTimeoutError("Request timed out"),
         )
 
-        result = self.service.image_generation("a cat")
+        result = self.service.artist.draw("a cat")
 
         assert result.error is not None
         draw.assert_called_once()
@@ -963,17 +964,17 @@ class TestImageGenerationPaths:
             )
         )
         self.mocker.patch("llm.service.provider.draw", return_value=_blocked())
-        rewrite = self.mocker.patch.object(self.service, "_rewrite_prompt_for_safety")
+        rewrite = self.mocker.patch.object(self.service.artist, "_reword")
         msg = self.mocker.Mock(args=("#c", "a cat"))
 
-        result = self.service.image_generation("a cat", None, msg)
+        result = self.service.artist.draw("a cat", None, msg)
 
         assert result.error is not None
         rewrite.assert_not_called()
 
     def test_a_billed_failure_mid_loop_is_booked(self) -> None:
         """Earlier refusal + rewrite + the billed failure that ended the loop."""
-        price = provider.image_price(service_module.IMAGE_MODEL)
+        price = provider.image_price(artist.IMAGE_MODEL)
         self.mocker.patch(
             "llm.service.provider.draw",
             side_effect=[
@@ -982,10 +983,10 @@ class TestImageGenerationPaths:
             ],
         )
         self.mocker.patch.object(
-            self.service, "_rewrite_prompt_for_safety", return_value=("a calm cat", 10, 5, 0.001)
+            self.service.artist, "_reword", return_value=("a calm cat", 10, 5, 0.001)
         )
 
-        result = self.service.image_generation("a cat")
+        result = self.service.artist.draw("a cat")
 
         assert result.error is not None
         assert result.cost == pytest.approx(2 * price + 0.001)
@@ -993,17 +994,17 @@ class TestImageGenerationPaths:
     def test_non_content_error_in_rewrite_loop(self) -> None:
         """GIVEN first attempt blocked and retry raises non-content error WHEN generating THEN returns error."""
         self.mocker.patch.object(
-            self.service,
-            "_attempt_image_generation",
+            self.service.artist,
+            "draw_once",
             side_effect=[None, RuntimeError("network")],
         )
         self.mocker.patch.object(
-            self.service,
-            "_rewrite_prompt_for_safety",
+            self.service.artist,
+            "_reword",
             return_value=("rewritten", 10, 5, 0.01),
         )
 
-        result = self.service.image_generation("a cat")
+        result = self.service.artist.draw("a cat")
 
         assert result.error is not None
 
@@ -1015,7 +1016,7 @@ class TestImageGenerationPaths:
             side_effect=RuntimeError("unexpected"),
         )
 
-        result = self.service.image_generation("a cat")
+        result = self.service.artist.draw("a cat")
 
         assert result.error is not None
 
@@ -1064,7 +1065,7 @@ class TestXaiModerationArmsTheRewrite:
             service.web, "save_image", return_value="https://example.com/llm/img_a.png"
         )
 
-        result = service.image_generation("bunga bunga party")
+        result = service.artist.draw("bunga bunga party")
 
         assert result.error is None
         assert result.url == "https://example.com/llm/img_a.png"
@@ -1091,7 +1092,7 @@ class TestXaiModerationArmsTheRewrite:
             return_value=make_completion_response("something milder"),
         )
 
-        result = service.image_generation("bunga bunga party")
+        result = service.artist.draw("bunga bunga party")
 
         assert result.error is not None
         assert image_generation.call_count == 2
@@ -1127,7 +1128,7 @@ class TestRewriteFidelity:
             "llm.service.provider.chat",
             return_value=make_completion_response(returned, prompt_tokens=10, completion_tokens=5),
         )
-        result = self.service._rewrite_prompt_for_safety(original, "content moderation", [], None)
+        result = self.service.artist._reword([BlockedAttempt(original, "content moderation")], None)
         return completion.call_args[1]["messages"], result
 
     def test_a_padded_rewrite_is_logged_with_both_lengths(
@@ -1363,10 +1364,10 @@ class TestExhaustedRewriteMessage:
             return_value=make_completion_response("something milder"),
         )
 
-        result = service.image_generation("bunga bunga party")
+        result = service.artist.draw("bunga bunga party")
 
         assert "attempt(s)" not in result.content
-        assert result.content in service_module._DRAW_REWORDED_LINES
+        assert result.content in artist._REWORDED_LINES
 
     def test_more_than_one_reword_is_counted(self, make_service, mocker: MockerFixture) -> None:
         service, _plugin = make_service(
@@ -1384,7 +1385,7 @@ class TestExhaustedRewriteMessage:
             return_value=make_completion_response("something milder"),
         )
 
-        result = service.image_generation("bunga bunga party")
+        result = service.artist.draw("bunga bunga party")
 
         assert "2" in result.content
         assert "attempt(s)" not in result.content
