@@ -45,15 +45,15 @@ Three structured lines record what a call cost, what the history guards removed,
 | `prompt_rewrite_fidelity` | `WARNING` | Only when a safety rewording came back padded | `orig_chars`, `new_chars`. Needs both 20% growth and 40 absolute characters, so an ordinary rewording that runs a little long stays silent |
 | `llm_executor submit` and `llm_executor done` | `INFO` | Once each per background submission | `submit`: `label`, `running`, `queued`, `max`. `done`: `label`, `elapsed_ms`, `queued_ms` |
 
-`completion_timing` and `history_strip` sit at `WARNING`, so they are present in the log; the `llm_executor` pair is `INFO`, below the plugin's fixed `WARNING` level, so it is not emitted. Some `completion_timing` variants carry a reduced field set: `op=image_generation` logs `prompt_chars` and `elapsed_ms` only, since an image response carries no message or token shape; `op=image_edit` and `op=image_generate` (meme pictures) log `model` and `elapsed_ms` only; `op=xai_responses_<kind>` and `op=anthropic_web_<kind>` carry `prefix_hash=-` and `gap_s=-1` as placeholders, since no prefix fingerprint or cache gap is measured; `op=compaction:<op>` logs `elapsed_ms` and the two token counts plus a `cost` field found on no other line.
+Some `completion_timing` variants carry a reduced field set: `op=image_generation` logs `prompt_chars` and `elapsed_ms` only, since an image response carries no message or token shape; `op=image_edit` and `op=image_generate` (meme pictures) log `model` and `elapsed_ms` only; `op=xai_responses_<kind>` and `op=anthropic_web_<kind>` carry `prefix_hash=-` and `gap_s=-1` as placeholders, since no prefix fingerprint or cache gap is measured; `op=compaction:<op>` logs `elapsed_ms` and the two token counts plus a `cost` field found on no other line.
 
-A refused draw that recovered is three `completion_timing` lines under one request id, in order: `op=image_generation` (ending `result=error` for a filter rejection, or with no error field when the provider returned no picture), then `op=prompt_rewrite`, then a second `op=image_generation` with no `result=error`. Counting those is how to tell whether the rewrite loop is working. Do not grep for `Image generation blocked, attempting auto-rewrite` or `Rewrite attempt N`: both are `INFO`, so they never reach the log, and their absence reads as a loop that never fired.
+A refused draw that recovered is three `completion_timing` lines under one request id, in order: `op=image_generation` (ending `result=error` for a filter rejection, or with no error field when the provider returned no picture), then `op=prompt_rewrite`, then a second `op=image_generation` with no `result=error`. Counting those is how to tell whether the rewrite loop is working.
 
 On `completion_timing`, read `gap_s` next to `prefix_hash` when `cached_tokens` is 0: `gap_s` is the seconds since the last call on the same model and cache lane (`-1` on the first call) and is the dominant predictor of a cache hit, so a large gap means a cold cache while a changed `prefix_hash` means the cacheable head of the request moved.
 
 ### Log level
 
-The plugin logs at `WARNING`: warnings and errors only. Its `INFO` request-flow lines and `DEBUG` tracing are not emitted.
+The plugin logs at `INFO`. `supybot.log.level` (the log file) and `supybot.log.stdout.level` (`docker logs`) can raise that, and `DEBUG` lines are never emitted.
 
 ### Usage statistics
 

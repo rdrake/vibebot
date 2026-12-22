@@ -627,7 +627,7 @@ class TestVerseToolDispatch:
             yield  # pragma: no cover
 
         with (
-            caplog.at_level(logging.WARNING, logger="llm.verse.avatar"),
+            caplog.at_level(logging.WARNING, logger="supybot.plugins.LLM.verse.avatar"),
             patch.object(store, "write_transaction", _boom),
         ):
             # Should not raise
@@ -646,7 +646,7 @@ class TestVerseToolDispatch:
         store.unlink_avatar(alice_id)
         events_before = len(store.recent_events(limit=100))
 
-        with caplog.at_level(logging.WARNING, logger="llm.verse.avatar"):
+        with caplog.at_level(logging.WARNING, logger="supybot.plugins.LLM.verse.avatar"):
             # bob speak — succeeds
             dispatch_verse_tool_call(store, bob_id, "verse_act", {"verb": "speak"})
             # alice speak — fails (retired)
@@ -884,7 +884,7 @@ class TestDispatchContract:
         )
 
         alice_id = _opt_in(store)
-        with caplog.at_level(logging.WARNING, logger="llm.verse.avatar"):
+        with caplog.at_level(logging.WARNING, logger="supybot.plugins.LLM.verse.avatar"):
             result = dispatch_verse_tool_call(store, alice_id, "hallucinated_tool", {"x": 1})
         assert isinstance(result, VerseDispatchResult)
         assert result.ok is True

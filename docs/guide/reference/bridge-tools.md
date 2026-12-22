@@ -276,7 +276,7 @@ set is `verse_act`, `verse_move`, `verse_look`, `verse_recall`,
 |---------|---------|-------------|
 | `bridgeEnabled` | `False` | Primary switch, per channel. `False` removes every bridge tool. |
 | `bridgeAllowedPlugins` | empty (curated default applies) | Space-separated plugin names. A non-empty value replaces the curated set entirely. Names use camel case to match `cb.name()`. |
-| `bridgeDebugInChannel` | `False` | Per channel. Appends a one-line footer listing every bridge call made during the turn, as `Plugin.command (N chars) [ok]`, or `[err:<reason>]` when the call was refused. Argument text is never echoed, only its length: bridge arguments are model-generated and can carry secrets. Full arguments are logged only at `DEBUG`, below the plugin's fixed `WARNING` level. |
+| `bridgeDebugInChannel` | `False` | Per channel. Appends a one-line footer listing every bridge call made during the turn, as `Plugin.command (N chars) [ok]`, or `[err:<reason>]` when the call was refused. Argument text is never echoed, only its length: bridge arguments are model-generated and can carry secrets. Full arguments are logged only at `DEBUG`, below the plugin's fixed `INFO` level. |
 
 To add a plugin outside the curated default, list every plugin you want
 exposed, because the registry value replaces the default rather than

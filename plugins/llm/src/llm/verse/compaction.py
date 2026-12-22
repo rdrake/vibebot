@@ -14,7 +14,7 @@ import time
 from collections.abc import Callable
 from typing import Any, NamedTuple
 
-_LOG = logging.getLogger("llm.verse.compaction")
+_LOG = logging.getLogger("supybot.plugins.LLM.verse.compaction")
 SECONDS_PER_DAY = 86400
 
 
@@ -264,7 +264,7 @@ class ProviderVerseClient:
         self,
         log: logging.Logger | None = None,
     ) -> None:
-        self._log = log or logging.getLogger("llm.verse.compaction")
+        self._log = log or logging.getLogger("supybot.plugins.LLM.verse.compaction")
 
     def call(
         self, *, op: str, model: str, messages: list[dict[str, str]]
