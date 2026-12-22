@@ -11,8 +11,8 @@ call. Pure apart from the ``fetch`` callable, so it tests without a network.
 Anything not recognised returns None and the caller keeps its urlContext path.
 
 :func:`lookup` backs the ``github`` tool, for questions that name a project
-rather than paste a link: "what's the latest nefarious2 release" used to go to
-web search, which answers from whatever page it lands on.
+rather than paste a link, such as "what's the latest nefarious2 release". Web
+search answers those from whatever page it lands on.
 """
 
 from __future__ import annotations

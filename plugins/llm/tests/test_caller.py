@@ -37,7 +37,7 @@ class TestPreflightResolvesTheCaller:
         plugin, irc, msg = plugin_env
         expected = make_caller(irc, msg, NICK, account=ACCOUNT, channel="#test")
 
-        caller = plugin._run_preflight(irc, msg, "hi", "ask", require_account=False).caller
+        caller = plugin._admit(irc, msg, "hi", "ask", require_account=False)
 
         assert caller == expected
         assert caller.identity.key == ACCOUNT
@@ -51,7 +51,7 @@ class TestPreflightResolvesTheCaller:
         make_caller(irc, msg, NICK, account=ACCOUNT)
         assert msg.args[0] == irc.nick
 
-        caller = plugin._run_preflight(irc, msg, "hi", "ask", require_account=False).caller
+        caller = plugin._admit(irc, msg, "hi", "ask", require_account=False)
 
         assert caller.is_private
         assert caller.reply_target == NICK
@@ -60,7 +60,7 @@ class TestPreflightResolvesTheCaller:
         plugin, irc, msg = plugin_env
         make_caller(irc, msg, NICK, channel="#test")
 
-        caller = plugin._run_preflight(irc, msg, "hi", "ask", require_account=False).caller
+        caller = plugin._admit(irc, msg, "hi", "ask", require_account=False)
 
         assert caller.identity.key == "!" + NICK
         assert caller.identity.personal_key is None
@@ -70,9 +70,9 @@ class TestPreflightResolvesTheCaller:
         plugin, irc, msg = plugin_env
         make_caller(irc, msg, NICK)
 
-        pf = plugin._run_preflight(irc, msg, "draw", "draw", require_account=True)
+        caller = plugin._admit(irc, msg, "draw", "draw", require_account=True)
 
-        assert pf.blocked
+        assert caller is None
         irc.error.assert_called_once()
         nick, where = plugin.db.log_usage.call_args.args[:2]
         assert (nick, where) == (NICK, NICK)
@@ -192,15 +192,11 @@ class TestPrivateMessagesAreKeyedPerSender:
         assert any("hello all" in m["content"] for m in channel_history)
 
     def test_duplicate_filter_is_per_sender(self, plugin_env, mocker: MockerFixture) -> None:
-        from llm.plugin import PreflightResult
-
         plugin, irc, msg = plugin_env
         started = mocker.patch("llm.plugin.world.SupyThread")
         for nick in (NICK, "bob"):
             caller = make_caller(irc, msg, nick)
-            plugin._dispatch_addressed_async(
-                irc, msg, "hi", PreflightResult(False, caller), entry_route="pm"
-            )
+            plugin._dispatch_addressed_async(irc, msg, "hi", caller, entry_route="pm")
 
         assert started.call_count == 2
 

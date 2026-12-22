@@ -199,8 +199,8 @@ Spend.ZERO = Spend()
 class AssistantResult(NamedTuple):
     """Result of an assistant tool-calling loop.
 
-    ``spend`` has no default: an exit that forgot it booked $0 silently,
-    twice (9562c27, f5ac2aa), so every construction now says what it cost.
+    ``spend`` has no default, because an exit that forgot it would book $0 and
+    nobody would notice.
     """
 
     content: str
@@ -1114,13 +1114,8 @@ def with_status_context(tools: list[dict], pages: dict[str, str]) -> list[dict]:
     prefix, and a page that could name itself would both churn that cache and
     be able to capture another page's selector.
 
-    No early return on ``not pages``: the base schema
-    (assistant.py) now carries a bare ``service`` property with no enum, so
-    even the "nothing configured" case must still run the loop below to
-    strip it — an early return here would leave it in when this function is
-    called directly with a tool list that still contains the tool (the gate
-    in service.py already excludes the tool from the list in that case, but
-    this function must be correct on its own).
+    With no ``pages`` it still runs: the base schema has a bare ``service``
+    property, which has to be taken out.
     """
     hosts = ", ".join(urlparse(s).hostname or s for s in pages.values())
     patched = []

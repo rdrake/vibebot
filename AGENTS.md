@@ -46,6 +46,11 @@ make docs
 For `plugins/llm/src/llm/`:
 
 - `plugin.py`: the Limnoria plugin: its commands, who may use them, and which lines are meant for the bot
+- `personal_commands.py`: `PersonalCommands` — `@forget`, `@memories`, `@instruct` and `@tz`, mixed into the plugin
+- `usage_report.py`: `UsageReport` — what `@usage` answers
+- `startup.py`: the notice to the owner on connecting, loading Rejoin, and the build info
+- `limnoria_patches.py`: the two changes made to Limnoria's `Irc` class: fewer queries on joining, more capabilities requested
+- `file_server.py`: `FileServer` — serves the bot's pages through Limnoria's web server when `httpRoot` is unset
 - `answers.py`: `Answers` — from a request to its reply: what kind of turn it is (chat, chat beside a story, a scene, a picture), the prompt and tools for it, sending the answer
 - `turn_log.py`: `TurnLog` — what is kept of a turn: conversation history and the usage row
 - `addressing.py`: pure text rules for whether a line is meant for the bot, plus the duplicate-line guard
@@ -94,11 +99,11 @@ For `plugins/llm/src/llm/`:
 - `polling.py`: `Poller`, the self-re-arming background poll that the status page and the storm announcer run on
 - `redirects.py`: the one urllib opener that refuses redirects; every outbound fetch that carries a key or a checked URL uses it
 - `tracing.py`: per-request trace ids (`request_id` ContextVar, `generate_request_id`, and `TraceFilter`, which prefixes log lines with the id)
-- `verse/`: the shared-story subsystem. `engine.py` decides what a message means in a verse channel; `stores.py` opens each channel's `store.py` database; `avatar.py` writes the prompts and tools; `storybooks.py` runs storybook jobs and `story_writer.py` makes the page; `upkeep.py` runs `aging.py` and `compaction.py` daily; `operator.py` is `@versedit`, `@versedump` and `@versepurge`. The plugin holds only the commands
+- `verse/`: the shared-story subsystem. `engine.py` decides what a message means in a verse channel; `stores.py` opens each channel's `store.py` database; `avatar.py` writes the prompts and tools; `storybooks.py` runs storybook jobs and `story_writer.py` makes the page; `upkeep.py` runs `aging.py` and `compaction.py` daily; `operator.py` is `@versedit`, `@versedump` and `@versepurge`; `commands.py` has all the verse commands, mixed into the plugin
 
 Keep those boundaries intact:
 
-- IRC command parsing belongs in `plugin.py`, and the path from a request to its reply in `answers.py`; line formatting and thread-safe sending belong in `delivery.py`, and nothing below the plugin imports `plugin.py`.
+- IRC command parsing belongs in `plugin.py`, and the path from a request to its reply in `answers.py`; line formatting and thread-safe sending belong in `delivery.py`, and nothing below the plugin imports `plugin.py`. `test_architecture.py` fails on that and on any import cycle.
 - Provider wire calls belong in `provider.py`; sanitization and output shaping belong in `service.py`.
 - Registry options belong in `config.py`.
 - Shared mutable state must remain thread-safe because `Plugin.threaded = True`.
@@ -131,7 +136,7 @@ Keep those boundaries intact:
 ### Adding or changing IRC commands
 
 1. Update `config.py` if the command needs new settings.
-2. Add or change the command wrapper in `plugin.py`.
+2. Add or change the command wrapper in `plugin.py`, `personal_commands.py` or `verse/commands.py`.
 3. Put its prompt and logic in the feature's own module, calling the model through `LLMService`.
 4. Add or update tests.
 5. Update `docs/guide/` if user-facing behaviour changes.
@@ -145,7 +150,7 @@ Keep those boundaries intact:
 ## Important files
 
 - `plugins/llm/src/llm/answers.py`, `turn.py` and `service.py`: main LLM execution path
-- `plugins/llm/src/llm/plugin.py`: command surface and IRC integration
+- `plugins/llm/src/llm/plugin.py`: commands and IRC integration
 - `plugins/llm/src/llm/context.py`: volatile memory implementation
 - `plugins/llm/src/llm/limnoria_bridge.py`: Limnoria-to-LLM tool bridge
 - `plugins/llm/src/llm/agenda.py`: the single source of reminder and scheduled-task timing; change cadence, cap, or restart rules here, not in `plugin.py` or `service.py`

@@ -521,7 +521,7 @@ conf.registerGlobalValue(
 )
 
 # ============================================================================
-# Limnoria tool bridge (Phase 1)
+# Limnoria tool bridge
 # ============================================================================
 
 conf.registerChannelValue(

@@ -94,11 +94,11 @@ class TestHTTPCallbackIntegration:
     @pytest.fixture
     def http_callback_with_plugin(self, mocker: MockerFixture) -> tuple:
         """Create HTTP callback with mock plugin."""
-        from llm.plugin import LLMHTTPCallback
+        from llm.file_server import FileServer
 
         mock_plugin = mocker.MagicMock()
         mock_plugin.registryValue.return_value = ""
-        callback = LLMHTTPCallback(mock_plugin)
+        callback = FileServer(mock_plugin)
         return callback, mock_plugin
 
     def test_http_callback_handles_concurrent_requests(
@@ -106,7 +106,7 @@ class TestHTTPCallbackIntegration:
     ) -> None:
         """GIVEN multiple concurrent requests WHEN served THEN no race conditions."""
         callback, _ = http_callback_with_plugin
-        mocker.patch.object(callback, "_get_web_dir", return_value=str(tmp_path))
+        callback._host.registryValue.return_value = str(tmp_path)
 
         # Create test file
         test_file = tmp_path / "concurrent.txt"
@@ -639,9 +639,7 @@ class TestMemoriesCommand:
         plugin, mock_irc = plugin_with_real_db
         plugin.db.save_memory("testuser", "fact a", "#test")
         plugin.db.save_memory("testuser", "fact b", "#test")
-        preflight = mocker.patch.object(
-            plugin, "_run_preflight", return_value=mocker.MagicMock(blocked=True)
-        )
+        preflight = mocker.patch.object(plugin, "_admit", return_value=None)
         plugin.plan_cleanup = mocker.patch(
             "llm.memories.plan_cleanup",
         )

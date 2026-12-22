@@ -24,7 +24,6 @@ from llm.assistant import PENDING_TASK_TOOLS
 from llm.context import Role
 from llm.identity import Caller, Identity
 from llm.persistence import UsageBreakdown, UsageRank, UsageSummary
-from llm.plugin import PreflightResult
 from llm.reminder_parser import ReminderParseResult
 from llm.turn import AssistantResult, Spend
 
@@ -996,8 +995,8 @@ class TestDrawCommand:
         plugin, mock_irc, mock_msg = plugin_env
         mocker.patch.object(
             plugin,
-            "_run_preflight",
-            return_value=mocker.MagicMock(blocked=True),
+            "_admit",
+            return_value=None,
         )
 
         plugin.draw(mock_irc, mock_msg, ["test"])
@@ -1542,7 +1541,7 @@ class TestUsageCommand:
             def now(cls, tz=None):  # noqa: ARG003
                 return frozen
 
-        mocker.patch("llm.plugin.datetime", _Frozen)
+        mocker.patch("llm.usage_report.datetime", _Frozen)
 
     def test_usage_pm_windows_are_utc_midnight_and_the_first(
         self, plugin_env, mocker: MockerFixture
@@ -2897,22 +2896,22 @@ class TestAccountBasedIdentity:
             side_effect=lambda prefix, cap: cap.startswith("llm."),
         )
 
-        pf = plugin._run_preflight(mock_irc, mock_msg, "hello", "ask", require_account=False)
+        caller = plugin._admit(mock_irc, mock_msg, "hello", "ask", require_account=False)
 
-        assert not pf.blocked
-        assert pf.caller.identity.key == "!testnick"
+        assert caller is not None
+        assert caller.identity.key == "!testnick"
 
     def test_squatter_does_not_inherit_sticky_roleplay(self, plugin_env):
         """GIVEN account alice turned on sticky @rp WHEN an unauthenticated
         "alice" talks in the same channel THEN no roleplay session is live."""
         plugin, _, _ = plugin_env
-        owner = PreflightResult(False, Caller(Identity("alice", "alice"), "#test"))
-        squatter = PreflightResult(False, Caller(Identity("alice", None), "#test"))
+        owner = Caller(Identity("alice", "alice"), "#test")
+        squatter = Caller(Identity("alice", None), "#test")
 
-        plugin._verse.set_roleplay(owner.caller, True)
+        plugin._verse.set_roleplay(owner, True)
 
-        assert plugin._verse.roleplay_active(owner.caller) is True
-        assert plugin._verse.roleplay_active(squatter.caller) is False
+        assert plugin._verse.roleplay_active(owner) is True
+        assert plugin._verse.roleplay_active(squatter) is False
 
     def test_usage_for_logged_out_nick_reads_its_own_key(self, plugin_env):
         """GIVEN "alice" is logged out WHEN @usage alice
@@ -3330,7 +3329,7 @@ class TestPlaybackIsIgnored:
         plugin, mock_irc, mock_msg = plugin_env
         mock_irc.state.nickToAccount.return_value = "acct"
         mock_msg.time = plugin.startup_time - 10
-        preflight = mocker.patch.object(plugin, "_run_preflight")
+        preflight = mocker.patch.object(plugin, "_admit")
         dispatch = mocker.patch.object(plugin.answers, "ask")
         before = list(plugin.llm_service.method_calls)
 
@@ -3448,7 +3447,7 @@ class TestVerseStorybook:
         plugin.registryValue = mocker.MagicMock(side_effect=base)
         # Trigger would match, but without the explicit signal → chat path.
         assert plugin._verse.route_for("#test", "testnick", None, "hi") is None
-        # Explicit @verse opt-in still enters roleplay.
+        # Explicit @rp still enters roleplay.
         assert (
             plugin._verse.route_for("#test", "testnick", None, "hi", force_roleplay=True)
             is not None
@@ -3472,8 +3471,8 @@ class TestVerseStorybook:
             {"verseEnabled": True, "verseTriggerRegex": "", "verseRosterMaxChars": 2000}
         )
         plugin.registryValue = mocker.MagicMock(side_effect=base)
-        pf = PreflightResult(False, Caller(Identity("testnick", None), "#test"))
-        block = plugin._verse.context_for(pf.caller, "what does Archie think?")
+        caller = Caller(Identity("testnick", None), "#test")
+        block = plugin._verse.context_for(caller, "what does Archie think?")
         assert block is not None
         assert "Archie: the windbag" in block
         assert "You are" not in block  # facts only, no persona takeover
@@ -3489,8 +3488,8 @@ class TestVerseStorybook:
             {"verseEnabled": True, "verseTriggerRegex": "", "verseRosterMaxChars": 2000}
         )
         plugin.registryValue = mocker.MagicMock(side_effect=base)
-        pf = PreflightResult(False, Caller(Identity("testnick", None), "#test"))
-        assert plugin._verse.context_for(pf.caller, "hello there") is None
+        caller = Caller(Identity("testnick", None), "#test")
+        assert plugin._verse.context_for(caller, "hello there") is None
 
     def test_verse_context_for_chat_appends_flavour(self, plugin_env, mocker, tmp_path):
         """for_chat=True adds the world's-voice nudge (livelier answers); the
@@ -3512,11 +3511,11 @@ class TestVerseStorybook:
             {"verseEnabled": True, "verseTriggerRegex": "", "verseRosterMaxChars": 2000}
         )
         plugin.registryValue = mocker.MagicMock(side_effect=base)
-        pf = PreflightResult(False, Caller(Identity("testnick", None), "#test"))
+        caller = Caller(Identity("testnick", None), "#test")
 
-        chat = plugin._verse.context_for(pf.caller, "who is Archie?", for_chat=True)
+        chat = plugin._verse.context_for(caller, "who is Archie?", for_chat=True)
         assert CHAT_FLAVOUR_NUDGE in chat
-        draw = plugin._verse.context_for(pf.caller, "who is Archie?")
+        draw = plugin._verse.context_for(caller, "who is Archie?")
         assert CHAT_FLAVOUR_NUDGE not in draw
 
     def test_duplicate_dispatch_suppressed_within_window(self, plugin_env, mocker):
@@ -3554,8 +3553,8 @@ class TestVerseStorybook:
         mocker.patch("llm.verse.engine.find_avatar", return_value=av)
         base = make_registry_side_effect({"verseEnabled": True, "verseChatRecordEnabled": False})
         plugin.registryValue = mocker.MagicMock(side_effect=base)
-        pf = PreflightResult(False, Caller(Identity("alice", None), "#test"))
-        assert plugin._verse.chat_record_handler(pf.caller) is None
+        caller = Caller(Identity("alice", None), "#test")
+        assert plugin._verse.chat_record_handler(caller) is None
 
     def test_chat_record_handler_none_without_avatar(self, plugin_env, mocker, tmp_path):
         """Flag on but caller has no avatar → still None (only opted-in avatars
@@ -3568,8 +3567,8 @@ class TestVerseStorybook:
         mocker.patch("llm.verse.engine.find_avatar", return_value=None)
         base = make_registry_side_effect({"verseEnabled": True, "verseChatRecordEnabled": True})
         plugin.registryValue = mocker.MagicMock(side_effect=base)
-        pf = PreflightResult(False, Caller(Identity("bob", None), "#test"))
-        assert plugin._verse.chat_record_handler(pf.caller) is None
+        caller = Caller(Identity("bob", None), "#test")
+        assert plugin._verse.chat_record_handler(caller) is None
 
     def test_chat_record_handler_live_records_to_canon(self, plugin_env, mocker, tmp_path):
         """Flag on + opted-in avatar → live handler that actually writes an
@@ -3590,8 +3589,8 @@ class TestVerseStorybook:
             }
         )
         plugin.registryValue = mocker.MagicMock(side_effect=base)
-        pf = PreflightResult(False, Caller(Identity("alice", None), "#test"))
-        handler = plugin._verse.chat_record_handler(pf.caller)
+        caller = Caller(Identity("alice", None), "#test")
+        handler = plugin._verse.chat_record_handler(caller)
         assert handler is not None
         res = handler({"summary": "Alice found the golden key"})
         assert json.loads(res.content)["status"] == "ok"
@@ -3625,14 +3624,14 @@ class TestVerseStorybook:
                 }
             )
 
-        pf = PreflightResult(False, Caller(Identity("alice", None), "#test"))
+        caller = Caller(Identity("alice", None), "#test")
 
         plugin.registryValue = mocker.MagicMock(side_effect=_regs(True))
-        on = plugin._verse.context_for(pf.caller, "what does Archie think?")
+        on = plugin._verse.context_for(caller, "what does Archie think?")
         assert on is not None and "verse_record" in on
 
         plugin.registryValue = mocker.MagicMock(side_effect=_regs(False))
-        off = plugin._verse.context_for(pf.caller, "what does Archie think?")
+        off = plugin._verse.context_for(caller, "what does Archie think?")
         assert off is not None and "verse_record" not in off
 
     # --- Slice 3: sticky @rp roleplay --------------------------------------
@@ -3641,12 +3640,12 @@ class TestVerseStorybook:
         plugin, _i, _m = plugin_env
         base = make_registry_side_effect()
         plugin.registryValue = mocker.MagicMock(side_effect=base)
-        pf = PreflightResult(False, Caller(Identity("alice", None), "#test"))
-        assert plugin._verse.roleplay_active(pf.caller) is False
-        plugin._verse.set_roleplay(pf.caller, True)
-        assert plugin._verse.roleplay_active(pf.caller) is True
-        plugin._verse.set_roleplay(pf.caller, False)
-        assert plugin._verse.roleplay_active(pf.caller) is False
+        caller = Caller(Identity("alice", None), "#test")
+        assert plugin._verse.roleplay_active(caller) is False
+        plugin._verse.set_roleplay(caller, True)
+        assert plugin._verse.roleplay_active(caller) is True
+        plugin._verse.set_roleplay(caller, False)
+        assert plugin._verse.roleplay_active(caller) is False
 
     def test_roleplay_sticky_expires_and_evicts(self, plugin_env, mocker):
         import time as _t
@@ -3654,10 +3653,10 @@ class TestVerseStorybook:
         plugin, _i, _m = plugin_env
         base = make_registry_side_effect()
         plugin.registryValue = mocker.MagicMock(side_effect=base)
-        pf = PreflightResult(False, Caller(Identity("alice", None), "#test"))
-        plugin._verse.set_roleplay(pf.caller, True)
+        caller = Caller(Identity("alice", None), "#test")
+        plugin._verse.set_roleplay(caller, True)
         plugin._verse._roleplay[("#test", "!alice")] = _t.time() - 1  # force lapse
-        assert plugin._verse.roleplay_active(pf.caller) is False
+        assert plugin._verse.roleplay_active(caller) is False
         assert ("#test", "!alice") not in plugin._verse._roleplay
 
     def test_each_in_character_turn_restarts_the_sticky_clock(self, plugin_env, mocker):
@@ -3665,24 +3664,24 @@ class TestVerseStorybook:
         import time as _t
 
         plugin, _i, _m = plugin_env
-        pf = PreflightResult(False, Caller(Identity("alice", None), "#test"))
-        plugin._verse.set_roleplay(pf.caller, True)
+        caller = Caller(Identity("alice", None), "#test")
+        plugin._verse.set_roleplay(caller, True)
         plugin._verse._roleplay[("#test", "!alice")] = _t.time() + 5  # about to lapse
 
-        assert plugin._verse.roleplay_active(pf.caller) is True
+        assert plugin._verse.roleplay_active(caller) is True
         expiry = plugin._verse._roleplay[("#test", "!alice")]
         assert abs(expiry - (_t.time() + 900)) < 5
-        assert plugin._verse.roleplay_active(pf.caller) is True
+        assert plugin._verse.roleplay_active(caller) is True
 
     def test_roleplay_sticky_keyed_by_account_over_nick(self, plugin_env, mocker):
         """Account identity wins so a nick change doesn't drop the session."""
         plugin, _i, _m = plugin_env
         base = make_registry_side_effect()
         plugin.registryValue = mocker.MagicMock(side_effect=base)
-        pf_on = PreflightResult(False, Caller(Identity("alice", "acct1"), "#test"))
-        plugin._verse.set_roleplay(pf_on.caller, True)
-        pf_renamed = PreflightResult(False, Caller(Identity("alice_away", "acct1"), "#test"))
-        assert plugin._verse.roleplay_active(pf_renamed.caller) is True
+        caller_on = Caller(Identity("alice", "acct1"), "#test")
+        plugin._verse.set_roleplay(caller_on, True)
+        caller_renamed = Caller(Identity("alice_away", "acct1"), "#test")
+        assert plugin._verse.roleplay_active(caller_renamed) is True
 
     def test_sticky_promotes_ambient_but_not_explicit(self, plugin_env, mocker):
         """Sticky roleplay promotes ambient (nick-addressed) turns to roleplay,
@@ -3695,13 +3694,13 @@ class TestVerseStorybook:
         mocker.patch.object(plugin._verse, "chat_record_handler", return_value=None)
         mocker.patch.object(plugin.answers, "_answer")
         mock_msg.prefix = "alice!u@h"
-        pf = PreflightResult(False, Caller(Identity("alice", None), "#test"))
-        plugin._verse.set_roleplay(pf.caller, True)
+        caller = Caller(Identity("alice", None), "#test")
+        plugin._verse.set_roleplay(caller, True)
 
-        plugin.answers.ask(mock_irc, mock_msg, "hello", pf.caller, entry_route="addressed")
+        plugin.answers.ask(mock_irc, mock_msg, "hello", caller, entry_route="addressed")
         assert rf.call_args.kwargs["force_roleplay"] is True
 
-        plugin.answers.ask(mock_irc, mock_msg, "hello", pf.caller, entry_route="ask")
+        plugin.answers.ask(mock_irc, mock_msg, "hello", caller, entry_route="ask")
         assert rf.call_args.kwargs["force_roleplay"] is False
 
     # --- intent-routed ambient stories ------------------------------------
@@ -3753,13 +3752,13 @@ class TestVerseStorybook:
             side_effect=make_registry_side_effect({"verseEnabled": True})
         )
         mock_msg.prefix = "alice!u@h"
-        pf = PreflightResult(False, Caller(Identity("alice", "acct"), "#test"))
+        caller = Caller(Identity("alice", "acct"), "#test")
 
         plugin.answers.ask(
             mock_irc,
             mock_msg,
             "who got rid of school milk entirely",
-            pf.caller,
+            caller,
             entry_route="addressed",
         )
         ask.assert_called_once()
@@ -3778,10 +3777,10 @@ class TestVerseStorybook:
             side_effect=make_registry_side_effect({"verseEnabled": True})
         )
         mock_msg.prefix = "alice!u@h"
-        pf = PreflightResult(False, Caller(Identity("alice", "acct"), "#test"))
+        caller = Caller(Identity("alice", "acct"), "#test")
 
         plugin.answers.ask(
-            mock_irc, mock_msg, "who is the headmaster", pf.caller, entry_route="addressed"
+            mock_irc, mock_msg, "who is the headmaster", caller, entry_route="addressed"
         )
         ask.assert_called_once()
         assert ask.call_args.args[4].overlay is None
@@ -3800,10 +3799,10 @@ class TestVerseStorybook:
             side_effect=make_registry_side_effect({"verseEnabled": True})
         )
         mock_msg.prefix = "alice!u@h"
-        pf = PreflightResult(False, Caller(Identity("alice", "acct"), "#test"))
+        caller = Caller(Identity("alice", "acct"), "#test")
 
         plugin.answers.ask(
-            mock_irc, mock_msg, "go mental about dragons", pf.caller, entry_route="addressed"
+            mock_irc, mock_msg, "go mental about dragons", caller, entry_route="addressed"
         )
         ask.assert_called_once()
         assert ask.call_args.args[4].overlay is None
@@ -3827,37 +3826,34 @@ class TestVerseStorybook:
         )
         plugin.registryValue = mocker.MagicMock(side_effect=base)
         mock_msg.prefix = "alice!u@h"
-        pf = PreflightResult(False, Caller(Identity("alice", "acct"), "#test"))
+        caller = Caller(Identity("alice", "acct"), "#test")
 
         # Explicit "illustrate" → the image storybook.
         illustrate = "illustrate the stinky lads' saga"
-        assert plugin._storybooks.ambient_brief(mock_msg, pf.caller, illustrate) == illustrate
+        assert plugin._storybooks.ambient_brief(mock_msg, caller, illustrate) == illustrate
         # A plain narrative or recount is a prose-first INLINE tale, not here.
         assert (
-            plugin._storybooks.ambient_brief(
-                mock_msg, pf.caller, "the stinky lads stormed the chippy"
-            )
+            plugin._storybooks.ambient_brief(mock_msg, caller, "the stinky lads stormed the chippy")
             is None
         )
         assert (
             plugin._storybooks.ambient_brief(
-                mock_msg, pf.caller, "what have the stinky lads done today"
+                mock_msg, caller, "what have the stinky lads done today"
             )
             is None
         )
         # An identity lookup and a single-picture draw stay off the story path.
         assert (
-            plugin._storybooks.ambient_brief(mock_msg, pf.caller, "who are the stinky lads?")
-            is None
+            plugin._storybooks.ambient_brief(mock_msg, caller, "who are the stinky lads?") is None
         )
-        assert plugin._storybooks.ambient_brief(mock_msg, pf.caller, "draw the stinky lads") is None
+        assert plugin._storybooks.ambient_brief(mock_msg, caller, "draw the stinky lads") is None
         assert (
-            plugin._storybooks.ambient_brief(mock_msg, pf.caller, "illustrate a fox") is None
+            plugin._storybooks.ambient_brief(mock_msg, caller, "illustrate a fox") is None
         )  # not canon
 
-        pf_anon = PreflightResult(False, Caller(Identity("alice", None), "#test"))
+        caller_anon = Caller(Identity("alice", None), "#test")
         assert (
-            plugin._storybooks.ambient_brief(mock_msg, pf_anon.caller, illustrate) is None
+            plugin._storybooks.ambient_brief(mock_msg, caller_anon, illustrate) is None
         )  # no account
 
     def _ambient_env(self, plugin_env, mocker, tmp_path, **overrides):
@@ -3875,40 +3871,38 @@ class TestVerseStorybook:
         settings.update(overrides)
         plugin.registryValue = mocker.MagicMock(side_effect=make_registry_side_effect(settings))
         mock_msg.prefix = "alice!u@h"
-        pf = PreflightResult(False, Caller(Identity("alice", "acct"), "#test"))
-        return plugin, mock_msg, pf
+        caller = Caller(Identity("alice", "acct"), "#test")
+        return plugin, mock_msg, caller
 
     _ILLUSTRATE = "illustrate the stinky lads' saga"
 
     def test_ambient_storybook_off_by_flag(self, plugin_env, mocker, tmp_path):
         """verseStorybookEnabled off (the default) → a prose tale, never a
         paid image storybook, even with every spend gate passing."""
-        plugin, msg, pf = self._ambient_env(
+        plugin, msg, caller = self._ambient_env(
             plugin_env, mocker, tmp_path, verseStorybookEnabled=False
         )
 
-        assert plugin._storybooks.ambient_brief(msg, pf.caller, self._ILLUSTRATE) is None
+        assert plugin._storybooks.ambient_brief(msg, caller, self._ILLUSTRATE) is None
 
     def test_ambient_storybook_needs_draw_capability(self, plugin_env, mocker, tmp_path):
-        plugin, msg, pf = self._ambient_env(plugin_env, mocker, tmp_path)
+        plugin, msg, caller = self._ambient_env(plugin_env, mocker, tmp_path)
         mocker.patch(
             "llm.plugin.ircdb.checkCapability",
             side_effect=lambda prefix, cap: cap.startswith("llm.") and cap != "llm.draw",
         )
 
-        assert plugin._storybooks.ambient_brief(msg, pf.caller, self._ILLUSTRATE) is None
+        assert plugin._storybooks.ambient_brief(msg, caller, self._ILLUSTRATE) is None
 
     def test_ambient_storybook_honours_the_cooldown(self, plugin_env, mocker, tmp_path):
         """The first illustrate reserves the cooldown; a second inside it
         falls through instead of firing another multi-image storybook."""
-        plugin, msg, pf = self._ambient_env(
+        plugin, msg, caller = self._ambient_env(
             plugin_env, mocker, tmp_path, verseStorybookCooldownSeconds=300
         )
 
-        assert (
-            plugin._storybooks.ambient_brief(msg, pf.caller, self._ILLUSTRATE) == self._ILLUSTRATE
-        )
-        assert plugin._storybooks.ambient_brief(msg, pf.caller, self._ILLUSTRATE) is None
+        assert plugin._storybooks.ambient_brief(msg, caller, self._ILLUSTRATE) == self._ILLUSTRATE
+        assert plugin._storybooks.ambient_brief(msg, caller, self._ILLUSTRATE) is None
 
     def _pinned_archie(self, plugin_env, mocker, tmp_path, *, verse_enabled=True):
         from llm.verse.store import VerseStore
@@ -3932,24 +3926,24 @@ class TestVerseStorybook:
                 }
             )
         )
-        pf = PreflightResult(False, Caller(Identity("testnick", None), "#test"))
-        return plugin, pf, get_store
+        caller = Caller(Identity("testnick", None), "#test")
+        return plugin, caller, get_store
 
     def test_verse_context_for_suspended_verse_injects_nothing(self, plugin_env, mocker, tmp_path):
         """verseEnabled off suspends the verse: no canon block, no store opened."""
-        plugin, pf, get_store = self._pinned_archie(
+        plugin, caller, get_store = self._pinned_archie(
             plugin_env, mocker, tmp_path, verse_enabled=False
         )
 
-        assert plugin._verse.context_for(pf.caller, "what does Archie think?") is None
+        assert plugin._verse.context_for(caller, "what does Archie think?") is None
         get_store.assert_not_called()
 
     def test_verse_context_for_unrelated_chat_gets_no_lore(self, plugin_env, mocker, tmp_path):
         """Pinned canon exists, but a line that names nothing gets no block."""
-        plugin, pf, _ = self._pinned_archie(plugin_env, mocker, tmp_path)
+        plugin, caller, _ = self._pinned_archie(plugin_env, mocker, tmp_path)
 
-        assert plugin._verse.context_for(pf.caller, "hello there") is None
-        assert plugin._verse.context_for(pf.caller, "what does Archie think?") is not None
+        assert plugin._verse.context_for(caller, "hello there") is None
+        assert plugin._verse.context_for(caller, "what does Archie think?") is not None
 
     def test_ambient_inline_story_gates(self, plugin_env, mocker, tmp_path):
         """Any canon mention from an avatar-holder → True (inline prose tale),
@@ -3965,25 +3959,24 @@ class TestVerseStorybook:
         plugin.registryValue = mocker.MagicMock(
             side_effect=make_registry_side_effect({"verseEnabled": True})
         )
-        pf = PreflightResult(False, Caller(Identity("alice", "acct"), "#test"))
+        caller = Caller(Identity("alice", "acct"), "#test")
 
         assert (
-            plugin._verse.wants_inline_story(pf.caller, "the stinky lads stormed the chippy")
-            is True
+            plugin._verse.wants_inline_story(caller, "the stinky lads stormed the chippy") is True
         )
-        assert plugin._verse.wants_inline_story(pf.caller, "what have the lads done today") is True
+        assert plugin._verse.wants_inline_story(caller, "what have the lads done today") is True
         # A question is a story too — no short-answer guessing.
-        assert plugin._verse.wants_inline_story(pf.caller, "who is Dan?") is True
+        assert plugin._verse.wants_inline_story(caller, "who is Dan?") is True
         # Only the explicit picture asks keep their own paths.
-        assert plugin._verse.wants_inline_story(pf.caller, "draw the lads") is False
-        assert plugin._verse.wants_inline_story(pf.caller, "illustrate the lads") is False
+        assert plugin._verse.wants_inline_story(caller, "draw the lads") is False
+        assert plugin._verse.wants_inline_story(caller, "illustrate the lads") is False
         # No avatar → grounded chat instead of prose.
         find_avatar.return_value = None
-        assert plugin._verse.wants_inline_story(pf.caller, "the lads stormed the chippy") is False
+        assert plugin._verse.wants_inline_story(caller, "the lads stormed the chippy") is False
         find_avatar.return_value = 7
         # Canon not referenced → not a verse story.
         plugin._verse.mentions_canon.return_value = False
-        assert plugin._verse.wants_inline_story(pf.caller, "the lads stormed the chippy") is False
+        assert plugin._verse.wants_inline_story(caller, "the lads stormed the chippy") is False
 
     def test_ambient_narrative_mention_enters_inline_prose(self, plugin_env, mocker):
         """A plain narrative mention promotes to a one-shot verse-prose route
@@ -4000,10 +3993,10 @@ class TestVerseStorybook:
             side_effect=make_registry_side_effect({"verseEnabled": True})
         )
         mock_msg.prefix = "alice!u@h"
-        pf = PreflightResult(False, Caller(Identity("alice", "acct"), "#test"))
+        caller = Caller(Identity("alice", "acct"), "#test")
 
         plugin.answers.ask(
-            mock_irc, mock_msg, "the lads stormed the chippy", pf.caller, entry_route="addressed"
+            mock_irc, mock_msg, "the lads stormed the chippy", caller, entry_route="addressed"
         )
         assert rf.call_args.kwargs["force_roleplay"] is True
         job.assert_not_called()
@@ -4024,10 +4017,10 @@ class TestVerseStorybook:
             side_effect=make_registry_side_effect({"verseEnabled": True})
         )
         mock_msg.prefix = "alice!u@h"
-        pf = PreflightResult(False, Caller(Identity("alice", "acct"), "#test"))
+        caller = Caller(Identity("alice", "acct"), "#test")
 
         plugin.answers.ask(
-            mock_irc, mock_msg, "illustrate the lads' saga", pf.caller, entry_route="addressed"
+            mock_irc, mock_msg, "illustrate the lads' saga", caller, entry_route="addressed"
         )
         job.assert_called_once()
         assert job.call_args.kwargs["brief"] == "illustrate the lads' saga"
@@ -4046,9 +4039,9 @@ class TestVerseStorybook:
             side_effect=make_registry_side_effect({"verseEnabled": True})
         )
         mock_msg.prefix = "alice!u@h"
-        pf = PreflightResult(False, Caller(Identity("alice", "acct"), "#test"))
+        caller = Caller(Identity("alice", "acct"), "#test")
 
-        plugin.answers.ask(mock_irc, mock_msg, "illustrate it", pf.caller, entry_route="addressed")
+        plugin.answers.ask(mock_irc, mock_msg, "illustrate it", caller, entry_route="addressed")
 
         assert job.call_args.kwargs["persona"] == "a sly fox"
         plugin.db.get_avatar_persona.assert_called_once_with("acct")
@@ -4070,9 +4063,9 @@ class TestVerseStorybook:
         )
         mock_msg.prefix = "alice!u@h"
         mock_msg.nick = "alice"
-        pf = PreflightResult(False, Caller(Identity("alice", "acct"), "#test"))
+        caller = Caller(Identity("alice", "acct"), "#test")
 
-        plugin.answers.ask(mock_irc, mock_msg, "illustrate it", pf.caller, entry_route="addressed")
+        plugin.answers.ask(mock_irc, mock_msg, "illustrate it", caller, entry_route="addressed")
         assert job.call_args.kwargs["caller"] == Caller(Identity("alice", "acct"), "#test")
 
     def test_ambient_question_falls_through_to_chat(self, plugin_env, mocker):
@@ -4089,9 +4082,9 @@ class TestVerseStorybook:
             side_effect=make_registry_side_effect({"verseEnabled": True})
         )
         mock_msg.prefix = "alice!u@h"
-        pf = PreflightResult(False, Caller(Identity("alice", "acct"), "#test"))
+        caller = Caller(Identity("alice", "acct"), "#test")
 
-        plugin.answers.ask(mock_irc, mock_msg, "who is Dan?", pf.caller, entry_route="addressed")
+        plugin.answers.ask(mock_irc, mock_msg, "who is Dan?", caller, entry_route="addressed")
         job.assert_not_called()
         ask.assert_called_once()
 
@@ -4110,10 +4103,10 @@ class TestVerseStorybook:
             side_effect=make_registry_side_effect({"verseEnabled": True})
         )
         mock_msg.prefix = "alice!u@h"
-        pf = PreflightResult(False, Caller(Identity("alice", "acct"), "#test"))
+        caller = Caller(Identity("alice", "acct"), "#test")
 
         plugin.answers.ask(
-            mock_irc, mock_msg, "the lads stormed the chippy", pf.caller, entry_route="ask"
+            mock_irc, mock_msg, "the lads stormed the chippy", caller, entry_route="ask"
         )
         sb.assert_not_called()
         job.assert_not_called()

@@ -81,11 +81,12 @@ Everything is in `plugins/llm/src/llm/`.
 
 | Part | Files |
 | --- | --- |
-| Commands and settings | `plugin.py`, `config.py`, `identity.py` |
+| Commands and settings | `plugin.py`, `personal_commands.py`, `usage_report.py`, `verse/commands.py`, `config.py`, `identity.py` |
+| Starting up | `startup.py`, `limnoria_patches.py` |
 | Listening | `addressing.py`, `bot_guard.py`, `rate_limits.py`, `line_ids.py` |
 | Answering | `answers.py`, `messages.py`, `prompts.py`, `profile.py`, `turn.py`, `reply_guards.py`, `turn_log.py` |
 | Model calls | `service.py`, `provider.py`, `executor.py`, `apikeys.py`, `tracing.py` |
-| Sending | `delivery.py`, `typing_holds.py`, `webroot.py`, `pages.py`, `file_host.py` |
+| Sending | `delivery.py`, `typing_holds.py`, `webroot.py`, `file_server.py`, `pages.py`, `file_host.py` |
 | Tools the model can call | `assistant.py` (schemas and who sees them), `irc_lookup.py`, `message_tools.py`, `sign_on_watch.py`, `bot_avatar.py`, `limnoria_bridge.py`, `github.py`, `weather_tools.py`, `aurora.py`, `status_monitor.py` |
 | Server replies | `server_replies.py`, `ircquery.py` |
 | Later and repeated work | `agenda.py`, `agenda_runner.py`, `reminders.py`, `reminder_parser.py`, `scheduled_tasks.py`, `unattended.py`, `client_clock.py`, `usertz.py` |

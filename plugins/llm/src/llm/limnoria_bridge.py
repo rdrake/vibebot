@@ -38,7 +38,7 @@ DENY_PLUGINS: frozenset[str] = frozenset(
     }
 )
 
-# Phase 2 Task 2: curated default allowlist used when ``bridgeAllowedPlugins``
+# The curated default allowlist used when ``bridgeAllowedPlugins``
 # is empty. CamelCase to match ``cb.name()`` (the user-facing form). Each
 # plugin is either pure-read or has its writes listed in ``MUTATING_COMMANDS``,
 # which the bridge never exposes. Operators can override
@@ -160,15 +160,14 @@ MUTATING_COMMANDS: frozenset[tuple[str, str]] = frozenset(
         # which queues PRIVMSG/NOTICE to every channel subscribed to the
         # feed (line 553-557). Classified mutating to keep LLM-triggered
         # reads from pushing entries into third-party channels.
-        # NB: nested ``announce add/remove/list/channels`` leaves are
-        # NOT classified here — see "Ambiguous classifications" #3 in
-        # the plan; multi-word leaves are out of scope for Task 1.
+        # The nested ``announce add/remove/list/channels`` commands need no
+        # entry: enumerate_commands leaves out every multi-word command.
         ("rss", "add"),
         ("rss", "remove"),
         ("rss", "rss"),
         ("rss", "info"),
-        # Forward-look: not in Phase 2 Task 2's default allowlist but
-        # classified now so the gate is correct when they're added.
+        # From here on, plugins outside the default allowlist, for operators
+        # who add them.
         # Quote — ChannelIdDatabasePlugin write commands plus the
         # plugin-local ``replace`` override.
         ("quote", "add"),

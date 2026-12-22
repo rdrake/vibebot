@@ -140,16 +140,11 @@ def _parse_incident(raw: Any) -> IncidentView:
     status = obj.get("status")
     if not isinstance(status, str):
         raise InvalidPayload(f"incident status is not a string: {status!r}")
-    # An unrecognised status keeps the incident instead of rejecting the
-    # whole page. Rejecting used to fire mid-outage — the one time anyone
-    # asks — for the entire time an incident sat in an unfamiliar status, and
-    # incident.io's native lifecycle already includes values (triage,
-    # fixing) outside our five. The operator ruled: tolerate it, treat it as
-    # live (classify's TERMINAL_STATUSES check naturally excludes anything
-    # unrecognised, so this lands on the live side without a separate
-    # branch), and sanitise it like every other quoted field now that the
-    # enum no longer bounds it — it still reaches IRC via render_line and the
-    # rewrite prompt via facts["status"].
+    # An unrecognised status keeps the incident, which classify then counts as
+    # live. Rejecting it would lose the page in the middle of an outage, the
+    # one time anyone asks, and incident.io already has two (triage, fixing)
+    # that aren't in our five. It is free text that reaches IRC and a prompt,
+    # so it is sanitised.
     status = sanitise_text(status)
 
     components = obj.get("components")
@@ -232,10 +227,7 @@ def parse_summary(
         # operational" precisely because the broken one was discarded.
         # to_tool_payload lists anything != "operational" in `degraded`, so an
         # unfamiliar value still reaches the model, which reads prose anyway.
-        # "Passed through" means not mapped onto our five-literal enum — it
-        # does not mean unsanitised. Component status is now free text quoted
-        # from a third party, same as description/name/impact/update body
-        # below, so it goes through the same sanitiser and cap.
+        # It is a third party's free text, so it is sanitised and capped.
         components[name] = sanitise_text(comp_status)
 
     incidents: dict[str, IncidentView] = {}

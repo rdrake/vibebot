@@ -44,10 +44,8 @@ MAX_SEARCHES_PER_REQUEST = 3
 IMAGE_ASPECTS: frozenset[str] = frozenset({"portrait", "landscape", "square"})
 
 ASSISTANT_TOOLS: list[dict[str, Any]] = [
-    # NOTE: there is deliberately no get_instruction tool — the caller's
-    # standing instruction is already injected into every request as a
-    # user-role data block, so a read tool only duplicated prompt budget.
-    # (Cost: owners can no longer read OTHER users' instructions via NL.)
+    # There is no get_instruction tool because the caller's standing
+    # instruction is already in every request.
     {
         "type": "function",
         "function": {
@@ -670,7 +668,7 @@ _TOOL_SPEC_OVERRIDES: dict[str, dict[str, Any]] = {
     "github": {
         "visible_in": frozenset({PROFILE_CHAT, PROFILE_VERSE, PROFILE_REMIND_ACTION}),
     },
-    # Phase 2 Task 3 / C2 — schedule_llm_task fires "as you" later, under the
+    # schedule_llm_task fires "as you" later, under the
     # creator's identity and rate-limit bucket with nobody present to stop it,
     # so creating a schedule must require an authenticated account. The fire
     # gets no bridge tools: UnattendedTurns.run passes no

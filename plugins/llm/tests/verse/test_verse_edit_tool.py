@@ -270,12 +270,12 @@ def test_verse_edit_add_entity_allows_reuse_of_a_retired_name(tmp_path):
 def test_verse_denial_message_names_both_reasons(tmp_path):
     """The denial must not assert "you haven't opted in" — an opted-in user on
     an ordinary chat turn hits this too, and the old text sent them to re-run
-    @verse opt-in instead of the route that works."""
+    @verseopt instead of the route that works."""
     from llm.verse.avatar import make_verse_denial_handlers, make_verse_tool_specs
 
     handlers = make_verse_denial_handlers(make_verse_tool_specs())
     payload = json.loads(handlers["verse_edit"]({}).content)
-    assert "@verse opt-in" in payload["error"]
+    assert "@verseopt in" in payload["error"]
     assert "@rp" in payload["error"]
     assert "@versedit" in payload["error"]
 

@@ -3,15 +3,10 @@
 from __future__ import annotations
 
 import contextlib
-import json
 import logging
-import mimetypes
-import subprocess
 import time
-from dataclasses import dataclass
-from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING
 
 import supybot.callbacks as callbacks
 import supybot.conf as conf
@@ -20,8 +15,6 @@ import supybot.ircdb as ircdb
 import supybot.ircmsgs as ircmsgs
 import supybot.ircutils as ircutils
 import supybot.log as log
-import supybot.plugin as supybot_plugin
-import supybot.registry as registry
 import supybot.schedule as schedule
 from supybot import world
 from supybot.commands import getopts, optional, wrap
@@ -37,10 +30,12 @@ from . import (
     delivery,
     irc_lookup,
     ircquery,
+    limnoria_patches,
     meme,
     meme_maker,
     reminders,
     scheduled_tasks,
+    startup,
     status_monitor,
     unattended,
     weather,
@@ -50,18 +45,17 @@ from .bot_avatar import BotAvatar
 from .bot_guard import BotGuard
 from .config import migrate_command_prefixes
 from .context import ContextConfig, ConversationContext
-from .delivery import irc_has_caps
 from .executor import LLMExecutor
 from .file_host import FileHost
-from .identity import UNAUTHENTICATED_KEY_PREFIX, Caller, Identity, account_from_server_tags
+from .file_server import FileServer
+from .identity import Caller, Identity, account_from_server_tags
 from .irc_lookup import network_of
 from .line_ids import LineIds
 from .memories import Memories
 from .persistence import (
     LLMDatabase,
-    UsageRank,
-    UsageSummary,
 )
+from .personal_commands import PersonalCommands
 from .polling import drop_event
 from .rate_limits import UNLIMITED_TIERS, RateLimits, tier_of
 from .server_replies import ServerReplies
@@ -69,14 +63,11 @@ from .service import LLMService
 from .sign_on_watch import SignOnWatches
 from .tracing import TraceFilter, generate_request_id, request_id
 from .turn_log import TurnLog
-from .usertz import (
-    SOURCE_SET,
-    UserTz,
-    parse_zone,
-)
-from .verse import operator, upkeep
+from .usage_report import UsageReport
+from .verse import operator
+from .verse.commands import VerseCommands
 from .verse.engine import VerseEngine
-from .verse.stores import VerseStores, avatar_place, find_avatar, scene_line
+from .verse.stores import VerseStores
 from .verse.storybooks import Storybooks
 from .verse.upkeep import VerseUpkeep
 
@@ -95,474 +86,6 @@ _MAX_CONCURRENT_LLM_CALLS = 16
 _HELP_URL = "https://rdrake.github.io/vibebot/"
 
 
-class PreflightResult(NamedTuple):
-    """Result of the shared command preflight check.
-
-    ``blocked`` is True when the command should not proceed (the preflight
-    already sent the appropriate error reply and logged usage). ``caller``
-    is the Caller resolved for this message; everything after preflight
-    reads it rather than ``msg``.
-    """
-
-    blocked: bool
-    caller: Caller
-
-
-@dataclass(frozen=True)
-class CommandInfo:
-    """Metadata for a user-facing command, used to generate help."""
-
-    name: str
-    args: str
-    description: str
-    examples: tuple[str, ...]
-    category: str  # "generation", "memory", "utility"
-
-
-COMMAND_REGISTRY: tuple[CommandInfo, ...] = (
-    CommandInfo(
-        name="ask",
-        args="<question>",
-        description=(
-            "Ask the AI a question. Supports conversation context "
-            "(follow-up questions) and vision (include image URLs)."
-        ),
-        examples=(
-            "@ask What is the capital of France?",
-            "@ask Describe this: https://example.com/image.jpg",
-            "@ask And what about Germany?  (follow-up using context)",
-        ),
-        category="generation",
-    ),
-    CommandInfo(
-        name="draw",
-        args="<prompt>",
-        description="Generate an image from a text description.",
-        examples=(
-            "@draw A sunset over mountains in watercolor style",
-            "@draw A cyberpunk cityscape at night",
-        ),
-        category="generation",
-    ),
-    CommandInfo(
-        name="meme",
-        args="[--font <name>] [--top] <template or image URL> | <caption> [| <caption> ...]",
-        description=(
-            "Caption one of about a thousand meme templates, or any image by URL. "
-            "Name the template, then the captions, separated by |. "
-            "'list <word>' finds templates."
-        ),
-        examples=(
-            "@meme drake | left on unread | left on read",
-            "@meme distracted boyfriend | me | a new side project | my actual job",
-            "@meme list cat",
-        ),
-        category="generation",
-    ),
-    CommandInfo(
-        name="story",
-        args="<brief>",
-        description=(
-            "Generate an illustrated page (prose plus a few AI illustrations) and "
-            "post a link when it's ready. Tells an illustrated tale OR explains a "
-            "concept with diagrams as a learning aid. No verse mode needed."
-        ),
-        examples=(
-            "@story an illustrated tale of stinky lads winning the pub quiz",
-            "@story explain how photosynthesis works, with diagrams",
-        ),
-        category="generation",
-    ),
-    CommandInfo(
-        name="forget",
-        args="[channel]",
-        description=(
-            "Clear your volatile memory (conversation context) "
-            "for the current or specified channel."
-        ),
-        examples=("@forget", "@forget #channel"),
-        category="memory",
-    ),
-    CommandInfo(
-        name="memories",
-        args="[del <id> | edit <id> <text> | clear | cleanup]",
-        description=(
-            "Manage your non-volatile memory (stored facts the bot "
-            "remembers about you across conversations)."
-        ),
-        examples=(
-            "@memories",
-            "@memories delete 3",
-            "@memories edit 5 corrected fact",
-            "@memories clear",
-        ),
-        category="memory",
-    ),
-    CommandInfo(
-        name="instruct",
-        args="[<instruction> | clear]",
-        description=(
-            "Set persistent instructions that shape how @ask responds to you. "
-            "Your instruction is prepended to the system prompt."
-        ),
-        examples=(
-            "@instruct You are Captain Picard. Respond in character.",
-            "@instruct Respond only in haiku",
-            "@instruct clear",
-            "@instruct",
-        ),
-        category="memory",
-    ),
-    CommandInfo(
-        name="avatar",
-        args="[<persona> | clear]",
-        description=(
-            "Set the persona that shapes your avatar in verse-enabled channels. "
-            "Independent of @instruct — this only affects the verse, not @ask."
-        ),
-        examples=(
-            "@avatar A moss-covered tree spirit who speaks in riddles.",
-            "@avatar clear",
-            "@avatar",
-        ),
-        category="memory",
-    ),
-    CommandInfo(
-        name="remind",
-        args="[<text> | list | del <id> | clear | admin <list|del|clear> <nick> [<id>...]]",
-        description="Set and manage reminders using natural language.",
-        examples=(
-            "@remind in 30 minutes check the build",
-            "@remind list",
-            "@remind delete abc1",
-            "@remind clear",
-            "@remind admin list someone",
-            "@remind admin del someone abc1",
-            "@remind admin clear someone",
-        ),
-        category="utility",
-    ),
-    CommandInfo(
-        name="tz",
-        args="[<zone> | clear]",
-        description=(
-            "Set your time zone so a reminder for 9am fires at 9am your time. "
-            "Use an IANA name like America/Toronto. Unset, reminders go by your "
-            "client's clock if it answers CTCP TIME, else UTC."
-        ),
-        examples=("@tz America/Toronto", "@tz Europe/London", "@tz clear", "@tz"),
-        category="utility",
-    ),
-    CommandInfo(
-        name="usage",
-        args="[nick | #channel]",
-        description="Show API usage statistics.",
-        examples=("@usage", "@usage someone", "@usage #channel"),
-        category="utility",
-    ),
-    CommandInfo(
-        name="verseopt",
-        args="<in|out>",
-        description=(
-            "Opt your avatar in or out of the verse for this channel. "
-            "Requires the llm.verse capability."
-        ),
-        examples=("@verseopt in", "@verseopt out"),
-        category="utility",
-    ),
-    CommandInfo(
-        name="verse",
-        args="",
-        description=(
-            "Show your current scene one-liner in the verse. "
-            "Requires the llm.verse capability and a verse-enabled channel."
-        ),
-        examples=("@verse",),
-        category="utility",
-    ),
-    CommandInfo(
-        name="rp",
-        args="<text>",
-        description=(
-            "Roleplay: take one in-character verse turn as your avatar (persona, "
-            "scene, narrative tools). A bare canon mention only grounds a normal "
-            "reply now — use @rp to opt into roleplay. Requires the llm.verse "
-            "capability and a verse-enabled channel."
-        ),
-        examples=("@rp Archie kicks the door open and bellows for the lads",),
-        category="utility",
-    ),
-    CommandInfo(
-        name="look",
-        args="[<target>]",
-        description=(
-            "Show your current scene, or describe a named entity in the verse. "
-            "Requires the llm.verse capability and a verse-enabled channel."
-        ),
-        examples=("@look", "@look The Clearing", "@look alice"),
-        category="utility",
-    ),
-    CommandInfo(
-        name="who",
-        args="",
-        description=(
-            "List active avatars and their locations in the verse. "
-            "Requires the llm.verse capability and a verse-enabled channel."
-        ),
-        examples=("@who",),
-        category="utility",
-    ),
-    CommandInfo(
-        name="versedump",
-        args="[#channel] [--format=json]",
-        description=(
-            "Dump the full verse state for a channel as JSON. Requires the llm.verse.gm capability."
-        ),
-        examples=("@versedump", "@versedump #afnet", "@versedump #afnet --format=json"),
-        category="utility",
-    ),
-    CommandInfo(
-        name="versepurge",
-        args="[#channel] [token]",
-        description=(
-            "Wipe the verse store for a channel. "
-            "First call issues a confirmation token; second call with the token performs the wipe. "
-            "Requires the llm.verse.gm capability."
-        ),
-        examples=("@versepurge #afnet", "@versepurge #afnet a1b2c3"),
-        category="utility",
-    ),
-    CommandInfo(
-        name="versecompact",
-        args="<channel>",
-        description=(
-            "Manually run retention compaction for a channel: summarise old "
-            "events into a single digest entry. Requires the llm.verse.gm capability."
-        ),
-        examples=("@versecompact #afnet",),
-        category="utility",
-    ),
-    CommandInfo(
-        name="versedit",
-        args="<verb> <args...> [#channel]",
-        description=(
-            "Edit the verse universe: add/pin/unpin/set/name/desc/retire/restore/"
-            "relate/unrelate/event/editevent/delevent/show. "
-            "Requires the llm.verse.edit capability."
-        ),
-        examples=(
-            "@versedit add npc Assgas Archie :: Y11 windbag",
-            "@versedit pin Assgas Archie",
-            "@versedit retire #42",
-        ),
-        category="utility",
-    ),
-    CommandInfo(
-        name="canon",
-        args="<lock|unlock|forget> <name>",
-        description=(
-            "Lock or release a character as durable canon (always remembered, "
-            "aging-exempt). 'forget' is an alias for 'unlock'. "
-            "Requires the llm.verse.edit capability and a verse-enabled channel."
-        ),
-        examples=("@canon lock Harry", "@canon unlock Harry", "@canon forget Harry"),
-        category="utility",
-    ),
-    CommandInfo(
-        name="channels",
-        args="[--min <n>] [<channel or glob>]",
-        description=(
-            "List the busiest public channels on this network with user counts "
-            "and topics. A channel name shows that channel; a glob like #linux* "
-            "filters; --min hides channels below n users."
-        ),
-        examples=("@channels", "@channels #linux", "@channels --min 5 #linux*"),
-        category="utility",
-    ),
-    CommandInfo(
-        name="botavatar",
-        args="[<https url> | clear]",
-        description=(
-            "Show, set or clear the bot's own profile picture (the IRCv3 metadata "
-            "avatar key). Owner only."
-        ),
-        examples=(
-            "@botavatar",
-            "@botavatar https://example.net/vibebot.png",
-            "@botavatar clear",
-        ),
-        category="utility",
-    ),
-    CommandInfo(
-        name="model",
-        args="[<channel>]",
-        description=(
-            "Show which model answered the bot's last reply in a channel and how "
-            "long ago, next to the chat model the channel is set to use."
-        ),
-        examples=("@model", "@model #tv"),
-        category="utility",
-    ),
-    CommandInfo(
-        name="names",
-        args="[<channel>]",
-        description=(
-            "List who is in a channel at this moment, including channels the bot has "
-            "not joined. Defaults to the current channel."
-        ),
-        examples=("@names", "@names #linux"),
-        category="utility",
-    ),
-)
-
-
-class LLMHTTPCallback(httpserver.SupyHTTPServerCallback):
-    """HTTP callback to serve LLM-generated files (images, code)."""
-
-    name = "LLM"
-    public = True
-
-    def __init__(self, plugin: LLM) -> None:
-        """Initialize with plugin reference."""
-        super().__init__()
-        self._plugin = plugin
-
-    def _get_web_dir(self) -> str:
-        """Get the web directory for LLM files."""
-        http_root = self._plugin.registryValue("httpRoot")
-        if http_root:
-            return http_root
-        return conf.supybot.directories.data.web.dirize("llm")
-
-    def doGet(self, handler: httpserver.RequestHandler, path: str) -> None:  # noqa: N802
-        """Serve static files from LLM web directory."""
-        # Remove leading slash
-        path = path.lstrip("/")
-
-        # No index page — help docs are on GitHub Pages
-        if path == "":
-            handler.send_response(404)
-            handler.end_headers()
-            return
-
-        # Security: prevent directory traversal (early check before path operations)
-        if ".." in path or path.startswith("/"):
-            handler.send_response(403)
-            handler.end_headers()
-            return
-
-        web_dir = Path(self._get_web_dir())
-        filepath = web_dir / path
-
-        # Security: resolve symlinks and verify path is under web root
-        try:
-            resolved_web_dir = web_dir.resolve()
-            resolved_filepath = filepath.resolve()
-
-            # Ensure resolved path is under web directory (Python 3.9+)
-            if not resolved_filepath.is_relative_to(resolved_web_dir):
-                handler.send_response(403)
-                handler.end_headers()
-                return
-        except OSError, ValueError:
-            handler.send_response(403)
-            handler.end_headers()
-            return
-
-        # Check file exists
-        if not resolved_filepath.is_file():
-            handler.send_response(404)
-            handler.end_headers()
-            return
-
-        # Determine content type
-        content_type, _ = mimetypes.guess_type(str(resolved_filepath))
-        if content_type is None:
-            content_type = "application/octet-stream"
-
-        try:
-            with open(resolved_filepath, "rb") as f:
-                content = f.read()
-
-            handler.send_response(200)
-            handler.send_header("Content-Type", content_type)
-            handler.send_header("Content-Length", str(len(content)))
-            handler.end_headers()
-            handler.wfile.write(content)
-        except BrokenPipeError, ConnectionResetError:
-            # Client disconnected - this is normal, ignore silently
-            pass
-        except OSError:
-            try:
-                handler.send_response(500)
-                handler.end_headers()
-            except BrokenPipeError, ConnectionResetError:
-                pass
-
-
-def _patch_irc_dojoin(plugin: LLM) -> None:
-    """Replace supybot.irclib.Irc.doJoin to skip slow auto-queries on JOIN.
-
-    Why: Limnoria's stock doJoin queues MODE +b (ban-list) and a WHO sync on
-    every channel join. Nothing in this codebase reads ban state, and on
-    servers with account-tag + extended-join the WHO is redundant — both
-    queries serialize behind connection registration and meaningfully delay
-    startup notification on rejoin.
-
-    The patch always drops MODE +b and conditionally drops the WHO (gated by
-    :meth:`LLM._will_skip_auto_who`). The plain MODE <channel> query is kept
-    because Limnoria reads channel-mode state in many places.
-
-    Re-patches on every plugin __init__ so the closure tracks the current
-    LLM instance after a reload. Cheap; the patch is global to all Irc
-    instances, so a multi-instance LLM plugin would have the last-init
-    instance win — not a real concern for this single-plugin deployment.
-    """
-    from supybot import irclib, ircmsgs
-
-    def doJoin(self, msg):  # noqa: N802
-        if msg.nick != self.nick:
-            return
-        channel = msg.args[0]
-        skip_who = plugin._will_skip_auto_who(self)
-        if not skip_who:
-            self.queueMsg(ircmsgs.who(channel, args=("%tuhnairf,1",)))
-            # Track start of WHO sync so do315 can compute elapsed time.
-            self.startedSync[channel] = time.time()
-        self.queueMsg(ircmsgs.mode(channel))  # plain channel modes; ends with 329
-        # Always skip MODE +b — nothing in the codebase reads ban-list state.
-        # If WHO is skipped, do NOT touch startedSync — do315 will never arrive
-        # and the dict would leak across rejoins.
-
-    irclib.Irc.doJoin = doJoin
-
-
-# Draft caps irc_lookup kind=history, delete_last_reply, file host uploads and
-# the bot's own avatar (set_bot_avatar, @botavatar) need. Limnoria's list has none of them, and AfterNET (Nefarious) gates
-# CHATHISTORY and REDACT on theirs. Requested like draft/multiline: only with
-# experimentalExtensions.
-_EXTRA_EXPERIMENTAL_CAPS = frozenset(
-    {"draft/authtoken", "draft/chathistory", "draft/message-redaction", "draft/metadata-2"}
-)
-
-
-def _patch_request_caps() -> None:
-    """Widen the capability sets Limnoria requests from.
-
-    Its CAP LS handler asks for the experimental set when
-    experimentalExtensions is on, but its CAP NEW handler reads only
-    REQUEST_CAPABILITIES, and AfterNET's bouncer advertises draft/multiline by
-    CAP NEW after SASL. So with the setting on, the experimental set joins the
-    standard one, and the stock handlers do the rest.
-    """
-    from supybot import irclib
-
-    experimental = set(irclib.Irc.REQUEST_EXPERIMENTAL_CAPABILITIES) | _EXTRA_EXPERIMENTAL_CAPS
-    irclib.Irc.REQUEST_EXPERIMENTAL_CAPABILITIES = experimental
-    if conf.supybot.protocols.irc.experimentalExtensions():
-        irclib.Irc.REQUEST_CAPABILITIES = set(irclib.Irc.REQUEST_CAPABILITIES) | experimental
-
-
 def _format_ago(seconds: float) -> str:
     """Compact age for @model: 45s, 12m, 3h, 2d."""
     seconds = max(0, int(seconds))
@@ -572,10 +95,10 @@ def _format_ago(seconds: float) -> str:
     return f"{seconds}s"
 
 
-class LLM(ServerReplies, callbacks.Plugin):
-    """AI-powered commands backed by Anthropic and xAI models.
+class LLM(VerseCommands, PersonalCommands, ServerReplies, callbacks.Plugin):
+    """The plugin Limnoria loads: its commands, and which lines are meant for the bot.
 
-    Provides ask, code, draw commands with multi-provider support.
+    The verse and personal commands and the server's numerics are in the mixins.
     """
 
     threaded = True  # Commands run in threads for non-blocking I/O
@@ -620,13 +143,12 @@ class LLM(ServerReplies, callbacks.Plugin):
         )
 
         self.startup_time = time.time()  # Track startup for ZNC playback filtering
-        self.build_info = self._get_build_info()
+        self.build_info = startup.build_info()
 
         # Initialize database for persistence (before context, which loads from DB)
         self.db = LLMDatabase(str(Path(conf.supybot.directories.data()) / "LLM.db"))
 
-        _patch_irc_dojoin(self)
-        _patch_request_caps()
+        limnoria_patches.apply()
 
         # Initialize conversation context (loads persisted conversations from DB)
         self._init_context()
@@ -646,6 +168,7 @@ class LLM(ServerReplies, callbacks.Plugin):
         self._memories = Memories(self)
         self.turn_log = TurnLog(self)
         self.answers = Answers(self)
+        self._usage_report = UsageReport(self)
         # Reminders and scheduled LLM tasks: the rows are the schedule, and
         # one wakeup timer fires whatever is due (see agenda.py).
         self.clock = client_clock.ClientClock(self)
@@ -671,15 +194,13 @@ class LLM(ServerReplies, callbacks.Plugin):
         # and tasks come due on its first tick, never inside __init__.
         self.agenda_runner.arm()
 
-        # Startup notification tracking
-        self._pending_channels: set[str] = set()
-        self._startup_notified: bool = False
+        self._startup_notice = startup.StartupNotice(self.log)
 
         # Only register HTTP callback if using Limnoria's built-in web directory
         # (i.e., httpRoot is not configured). When httpRoot is set, an external
         # web server (e.g., nginx) is expected to serve files from that path.
         if not self.registryValue("httpRoot"):
-            self._http_callback = LLMHTTPCallback(self)
+            self._http_callback = FileServer(self)
             httpserver.hook("llm", self._http_callback)
         else:
             self._http_callback = None
@@ -728,7 +249,6 @@ class LLM(ServerReplies, callbacks.Plugin):
         if hasattr(self, "llm_service"):
             self.llm_service.typing.stop()
 
-        # Clean up expired reminders from database
         if hasattr(self, "db"):
             if hasattr(self, "line_ids"):
                 self.line_ids.flush()
@@ -743,7 +263,7 @@ class LLM(ServerReplies, callbacks.Plugin):
             "llm_last_msgids_flush",
             "llm_status_poll",
             "llm_spaceweather_poll",
-            "llm_startup_check",
+            startup.CHECK_EVENT,
             agenda_runner.WAKEUP_EVENT,
         ):
             drop_event(name)
@@ -840,7 +360,7 @@ class LLM(ServerReplies, callbacks.Plugin):
             return
         # Server-originated PRIVMSGs (e.g. some services responses) carry
         # a server prefix instead of nick!user@host. Downstream code
-        # (preflight, account resolution, rate-limit identity) calls
+        # (admission, account resolution, rate-limit identity) calls
         # ``nickFromHostmask`` which asserts user-hostmask form, so drop
         # these here rather than letting every call site guard.
         if not ircutils.isUserHostmask(msg.prefix):
@@ -907,152 +427,26 @@ class LLM(ServerReplies, callbacks.Plugin):
         line = text if action_body is None else f"* {msg.nick} {action_body}"
         self.turn_log.add_chatter(self._resolve_caller(irc, msg), channel, line)
 
-    def _will_skip_auto_who(self, irc: callbacks.Irc) -> bool:
-        """Return True iff the auto-WHO on channel join should be suppressed.
-
-        Gate: both 'account-tag' AND 'extended-join' IRCv3 caps must be ACK'd
-        (account-tag rides on PRIVMSG-class messages; extended-join rides on
-        JOIN itself — together they obviate the auto-WHO scan).
-        """
-        return irc_has_caps(irc, "account-tag", "extended-join")
-
     def doJoin(self, irc: callbacks.Irc, msg: IrcMsg) -> None:  # noqa: N802
-        """Track channels the bot is joining for startup notification.
-
-        When the bot joins a channel, we add it to _pending_channels.
-        The channel is removed when we receive do315 (end of WHO).
-
-        If the auto-WHO on join is being suppressed (account-tag + extended-join),
-        do315 will never fire — so we must NOT add to
-        _pending_channels here. The do376 2-second fallback (line 828) is then
-        responsible for firing the startup notification.
-        """
-        if not ircutils.strEqual(irc.nick, msg.nick):
-            return
-        if self._will_skip_auto_who(irc):
-            return
-        channel = msg.args[0]
-        self._pending_channels.add(channel)
+        """Someone joined; the startup notice waits for the bot's own joins."""
+        self._startup_notice.on_join(irc, msg.nick, msg.args[0])
 
     def do315(self, irc: callbacks.Irc, msg: IrcMsg) -> None:  # noqa: N802
-        """Handle end of WHO reply (channel sync complete).
-
-        When a channel finishes syncing (WHO complete), remove it from
-        pending channels. When all channels are synced and we haven't
-        notified yet, send the startup notification.
-        """
+        """End of a WHO, asked for by a lookup or sent on joining a channel."""
         channel = msg.args[1]
         self._lookup.replies.close("who", network_of(irc), channel)
-        self._pending_channels.discard(channel)
-
-        if not self._pending_channels and not self._startup_notified:
-            self._send_startup_notification(irc)
-            self._startup_notified = True
+        self._startup_notice.on_joined(irc, channel)
 
     def do376(self, irc: callbacks.Irc, msg: IrcMsg) -> None:  # noqa: N802
-        """Handle end of MOTD (connection established).
-
-        Reset startup tracking state on reconnection so we send a fresh
-        notification. Also handles case where bot has no channels configured.
-        """
-        self._pending_channels.clear()
-        self._startup_notified = False
-        if hasattr(self, "db"):
-            self._sign_on_watches.resend(irc)
-        self._ensure_rejoin_loaded(irc)
-
-        # If no channels are configured, send notification immediately
-        # (we need to check after a short delay to allow channel joins to start)
-        def check_no_channels() -> None:
-            if not self._pending_channels and not self._startup_notified:
-                self._send_startup_notification(irc)
-                self._startup_notified = True
-
-        # Schedule check after 2 seconds to allow join commands to be processed
-        drop_event("llm_startup_check")
-        schedule.addEvent(check_no_channels, time.time() + 2, name="llm_startup_check")
-
-    def _ensure_rejoin_loaded(self, irc: callbacks.Irc) -> None:
-        """Load the companion Rejoin plugin unless it is loaded or switched off.
-
-        The bot may say lines starting with ".", which is ChanServ's trigger,
-        so it can be kicked or banned by ChanServ's games; Rejoin gets it back.
-        A bot.conf that has never heard of Rejoin gets it loaded and recorded
-        as loaded. One that says ``supybot.plugins.Rejoin: False``, which is
-        what ``@unload Rejoin`` writes, is left alone.
-        """
-        if irc.getCallback("Rejoin") is not None:
-            return
-        try:
-            if not conf.supybot.plugins.get("Rejoin")():
-                return
-        except registry.NonExistentRegistryEntry:
-            if str(registry._cache.get("supybot.plugins.Rejoin", "")).strip().lower() == "false":
-                return
-        try:
-            module = supybot_plugin.loadPluginModule("Rejoin")
-            supybot_plugin.loadPluginClass(irc, module)
-        except Exception:
-            self.log.exception("Could not load the Rejoin plugin")
-            return
-        conf.registerPlugin("Rejoin", True)
-        self.log.warning("Loaded the Rejoin plugin, which bot.conf did not load.")
-
-    def _send_startup_notification(self, irc: callbacks.Irc) -> None:
-        """Send startup notification PM to bot owner.
-
-        Message format: VibeBot started | N channel(s) | YYYY-MM-DD HH:MM:SS UTC
-        """
-        # Remove the scheduled check event if it exists
-        drop_event("llm_startup_check")
-
-        # Find users with owner capability.
-        users_mod = getattr(ircdb, "users", None)
-        users_map = getattr(users_mod, "users", {})
-        owners = [user.name for user in users_map.values() if "owner" in user.capabilities]
-        if not owners:
-            self.log.warning("No bot owner configured, skipping startup notification")
-            return
-        # An owner account named like the bot would make this a PM to itself.
-        owners = [name for name in owners if not ircutils.strEqual(name, irc.nick)]
-        if not owners:
-            self.log.warning(
-                "The only bot owner shares the bot's nick, skipping startup notification"
-            )
-            return
-
-        owner = owners[0]
-        channel_count = len(irc.state.channels)
-        timestamp = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
-        plural = "s" if channel_count != 1 else ""
-        message = f"VibeBot started | {channel_count} channel{plural} | {timestamp}"
-
-        irc.queueMsg(ircmsgs.privmsg(owner, message))
-        self.log.info("Startup notification sent to %s", owner)
-
-    @staticmethod
-    def _get_build_info() -> str:
-        """Get version and git commit SHA for context prompt.
-
-        Returns:
-            Build string like "v0.1.0 (abc1234)" or just "v0.1.0" if git unavailable.
-        """
-        from . import __version__
-
-        try:
-            sha = subprocess.check_output(  # noqa: S603
-                ["git", "rev-parse", "--short", "HEAD"],  # noqa: S607
-                stderr=subprocess.DEVNULL,
-                text=True,
-            ).strip()
-            return f"v{__version__} ({sha})"
-        except subprocess.SubprocessError, FileNotFoundError, OSError:
-            return f"v{__version__}"
+        """End of the MOTD: connected."""
+        self._startup_notice.on_connected(irc)
+        self._sign_on_watches.resend(irc)
+        startup.ensure_rejoin_loaded(irc, self.log)
 
     def _init_context(self) -> None:
         """Initialize context manager with global defaults (called once at startup).
 
-        Per-channel overrides are read at query time via ``_get_context_config``.
+        Per-channel overrides are read at query time, by ``TurnLog``.
         """
         config = ContextConfig(timeout_minutes=self.registryValue("contextTimeoutMinutes"))
         self.context = ConversationContext(config, db=self.db)
@@ -1103,8 +497,8 @@ class LLM(ServerReplies, callbacks.Plugin):
             request_id.reset(token)
 
     def getPluginHelp(self) -> str:  # noqa: N802
-        """Return plugin help with documentation URL."""
-        names = ", ".join(cmd.name for cmd in COMMAND_REGISTRY)
+        """The commands and where they are explained, for ``@help LLM``."""
+        names = ", ".join(self.listCommands())
         return _("AI-powered commands. Commands: %s. Full documentation: %s") % (
             names,
             _HELP_URL,
@@ -1142,14 +536,14 @@ class LLM(ServerReplies, callbacks.Plugin):
             return
 
         text = " ".join(tokens)
-        preflight = self._run_preflight(irc, msg, text, "ask", require_account=False)
-        if preflight.blocked:
+        caller = self._admit(irc, msg, text, "ask", require_account=False)
+        if caller is None:
             return
 
-        self._dispatch_addressed_async(irc, msg, text, preflight, entry_route="invalid_command")
+        self._dispatch_addressed_async(irc, msg, text, caller, entry_route="invalid_command")
 
     def _route_addressed_to_assistant(self, irc: callbacks.Irc, msg: IrcMsg, text: str) -> None:
-        """Run preflight and dispatch addressed text through ``Answers.ask``."""
+        """Answer addressed text, if its sender may ask."""
         if not ircdb.checkCapability(msg.prefix, "llm.ask"):
             return
         # Bot-loop guard. Wrapped because it runs on every addressed line and
@@ -1159,57 +553,34 @@ class LLM(ServerReplies, callbacks.Plugin):
                 return
         except Exception:
             self.log.exception("bot loop guard failed nick=%s", getattr(msg, "nick", ""))
-        preflight = self._run_preflight(irc, msg, text, "ask", require_account=False)
-        if preflight.blocked:
+        caller = self._admit(irc, msg, text, "ask", require_account=False)
+        if caller is None:
             return
-        self._dispatch_addressed_async(irc, msg, text, preflight, entry_route="addressed")
+        self._dispatch_addressed_async(irc, msg, text, caller, entry_route="addressed")
 
     def _dispatch_addressed_async(
         self,
         irc: callbacks.Irc,
         msg: IrcMsg,
         text: str,
-        preflight: PreflightResult,
+        caller: Caller,
         *,
         entry_route: str,
     ) -> None:
-        """Run addressed-text dispatch in a daemon thread so the IRC driver
-        thread is freed to flush the typing indicator immediately.
+        """Answer on a thread of its own, so the driver can send in the meantime.
 
-        ``doPrivmsg`` (nick-addressed text and PMs) and ``invalidCommand``
-        (bare ``vibebot foo`` that isn't a known command) are ``do*`` /
-        invalid-command callbacks that Limnoria runs **synchronously** inside
-        ``Irc.feedMsg`` on the socket driver's thread. That driver only
-        flushes its outbound queue *after* the callback returns:
-        ``supybot.drivers.Socket._read`` loops ``feedMsg`` over every received
-        line, then calls ``_sendIfMsgs`` once at the end. Running the
-        multi-second LLM generation inline therefore pins the driver — the
-        ``+typing=active`` TAGMSG that ``_begin_typing`` enqueues cannot leave
-        the socket until generation finishes, so "is composing" only shows up
-        at the same instant as the reply. (Moving ``_begin_typing`` earlier in
-        the call chain — already done — can't fix this; the bottleneck is the
-        blocked flush, not call ordering.)
+        ``doPrivmsg`` and ``invalidCommand`` run on the socket driver's thread,
+        which sends its queue only once they return. Answering there would hold
+        back the typing indicator until the reply it announces. ``@``-commands
+        don't need this: Limnoria gives each a ``CommandThread``.
 
-        Explicit ``@``-prefixed commands don't lag because Limnoria already
-        runs them in a ``CommandThread`` (see ``callbacks.py``), which frees
-        the driver to flush right away — that's why ``@ask`` shows typing
-        promptly but nick-addressing doesn't. Offloading here mirrors that: a
-        daemon ``SupyThread`` runs the dispatch, the callback returns at once,
-        and the driver flushes the typing TAGMSG on its next loop iteration.
-        LLM concurrency stays bounded by the ``_llm_executor.permit()`` inside
-        ``Answers.ask`` (identical to the command path), so this unblocks the
-        driver without adding new concurrency.
-
-        Deliberately NOT routed through ``_llm_executor.submit``: that worker
-        acquires the concurrency semaphore itself, and ``Answers.ask`` acquires
-        it again via ``permit()``, so a submitted dispatch would double-acquire
-        and deadlock once the pool fills — ``submit`` guards against exactly
-        this nesting with ``RecursiveSubmitError``.
+        Not ``_llm_executor.submit``: that holds a permit while it runs, and
+        ``Answers.ask`` takes one itself.
         """
         # Suppress a duplicate of the same addressed line (relay echo / double
         # entry-point) before spending an LLM turn or spawning a second story.
         # Bucket by reply target: two people's PMs never share one.
-        if self._recent_dispatches.seen(preflight.caller.reply_target, text):
+        if self._recent_dispatches.seen(caller.reply_target, text):
             return
 
         def _work() -> None:
@@ -1222,7 +593,7 @@ class LLM(ServerReplies, callbacks.Plugin):
             if self._llm_executor.closing:
                 return
             try:
-                self.answers.ask(irc, msg, text, preflight.caller, entry_route=entry_route)
+                self.answers.ask(irc, msg, text, caller, entry_route=entry_route)
             except Exception:
                 self.log.exception("addressed dispatch failed in worker thread")
 
@@ -1314,80 +685,42 @@ class LLM(ServerReplies, callbacks.Plugin):
             return None
         return caller
 
-    def _run_preflight(
-        self,
-        irc: callbacks.Irc,
-        msg: IrcMsg,
-        text: str,
-        command: str,
-        *,
-        require_account: bool,
-    ) -> PreflightResult:
-        """Shared preflight check for all commands.
+    def _admit(
+        self, irc: callbacks.Irc, msg: IrcMsg, text: str, command: str, *, require_account: bool
+    ) -> Caller | None:
+        """Who is asking, or None once they have been told why they may not.
 
-        Runs the following sequence:
-        1. Caller resolution; an authenticated account is required or
-           optional depending on the command.
-        2. Tier resolution (owner/admin exempt, then trusted/registered/unregistered).
-        3. Per-command, per-tier rate-limit check.
-
-        When any check fails the method sends the appropriate IRC error,
-        logs usage with the blocked status, and returns ``blocked=True``.
-
-        Args:
-            irc: IRC connection.
-            msg: IRC message.
-            text: User's prompt text (for usage logging).
-            command: Command name (ask, code, draw).
-            require_account: If True, an authenticated account is mandatory.
-
-        Returns:
-            PreflightResult carrying the resolved Caller, with blocked=False
-            if the command should proceed.
+        ``require_account`` turns away anyone not logged in. Then the rate
+        limit for ``command`` applies, by the caller's tier; owners and admins
+        have none. A refusal leaves a usage row holding ``text``.
         """
         caller = self._resolve_caller(irc, msg)
-        if require_account and caller.identity.personal_key is None:
-            self.delivery.error(irc, _("You must be identified to use this command."))
+
+        def refuse(name: str, status: str, error: str) -> None:
+            self.delivery.error(irc, error)
             self.db.log_usage(
-                caller.identity.raw_nick,
-                caller.reply_target,
-                command,
-                "",
-                0,
-                0,
-                0.0,
-                prompt=text,
-                status="auth_failure",
+                name, caller.reply_target, command, "", 0, 0, 0.0, prompt=text, status=status
             )
-            return PreflightResult(blocked=True, caller=caller)
+
+        if require_account and caller.identity.personal_key is None:
+            refuse(
+                caller.identity.raw_nick,
+                "auth_failure",
+                _("You must be identified to use this command."),
+            )
+            return None
 
         tier = tier_of(msg.prefix, caller.identity.account)
         key = caller.identity.key
         if tier in UNLIMITED_TIERS or self.rate_limits.use(command, key, tier):
-            return PreflightResult(blocked=False, caller=caller)
+            return caller
         window = self.rate_limits.limit(command, tier)[1]
-        self.delivery.error(
-            irc, _("Rate limit exceeded for %s. Try again in %ds.") % (command, window)
-        )
-        self.db.log_usage(
+        refuse(
             key,
-            caller.reply_target,
-            command,
-            "",
-            0,
-            0,
-            0.0,
-            prompt=text,
-            status="rate_limited",
+            "rate_limited",
+            _("Rate limit exceeded for %s. Try again in %ds.") % (command, window),
         )
-        return PreflightResult(blocked=True, caller=caller)
-
-    @staticmethod
-    def _month_start_ts() -> float:
-        """Return the UNIX timestamp for midnight UTC on the 1st of the current month."""
-        return (
-            datetime.now(UTC).replace(day=1, hour=0, minute=0, second=0, microsecond=0).timestamp()
-        )
+        return None
 
     def _is_old_message(self, msg: IrcMsg) -> bool:
         """Check if message predates bot startup (ZNC playback).
@@ -1423,68 +756,19 @@ class LLM(ServerReplies, callbacks.Plugin):
         if self._is_old_message(msg):
             return
 
-        pf = self._run_preflight(
+        caller = self._admit(
             irc,
             msg,
             text,
             "ask",
             require_account=False,
         )
-        if pf.blocked:
+        if caller is None:
             return
 
-        self.answers.ask(irc, msg, text, pf.caller, entry_route="ask")
+        self.answers.ask(irc, msg, text, caller, entry_route="ask")
 
     ask = wrap(ask, [("checkCapability", "llm.ask"), "text"])
-
-    def rp(
-        self,
-        irc: callbacks.Irc,
-        msg: IrcMsg,
-        args: list,
-        text: str,
-    ) -> None:
-        """<text> | on | off
-
-        Roleplay: speak or act AS your avatar in the channel's shared story —
-        an in-character verse turn (persona, scene, narrative tools). A bare
-        mention of canon (a character name, the channel's keyword) no longer
-        enters this mode on its own; it only grounds a normal reply in canon.
-
-        - ``@rp <text>`` — one in-character turn.
-        - ``@rp on`` — sticky mode: your plain messages are treated as roleplay
-          turns until ``@rp off`` (or after a spell of silence). Slip a single
-          message OOC with a leading ``//``.
-        - ``@rp off`` — leave sticky mode.
-
-        Needs an avatar in the verse and the llm.verse capability; without an
-        avatar it degrades to a normal, canon-grounded chat reply.
-
-        Example:
-          @rp Archie kicks the door open and bellows for the lads
-        """
-        if self._is_old_message(msg):
-            return
-        # Share @ask's rate-limit config (no separate rp* limit keys); the
-        # entry_route tag still distinguishes rp in traces.
-        pf = self._run_preflight(irc, msg, text, "ask", require_account=False)
-        if pf.blocked:
-            return
-        toggle = text.strip().lower()
-        if toggle in ("on", "off"):
-            self._verse.set_roleplay(pf.caller, toggle == "on")
-            if toggle == "on":
-                irc.reply(
-                    "Roleplay mode ON — just talk and I'll answer in character. "
-                    "`@rp off` to stop; a leading `//` slips one message OOC.",
-                    prefixNick=False,
-                )
-            else:
-                irc.reply("Roleplay mode off — back to normal chat.", prefixNick=False)
-            return
-        self.answers.ask(irc, msg, text, pf.caller, entry_route="rp_command", roleplay=True)
-
-    rp = wrap(rp, [("checkCapability", "llm.verse"), "text"])
 
     def draw(
         self,
@@ -1509,16 +793,16 @@ class LLM(ServerReplies, callbacks.Plugin):
             irc.reply(off)
             return
 
-        pf = self._run_preflight(
+        caller = self._admit(
             irc,
             msg,
             text,
             "draw",
             require_account=True,
         )
-        if pf.blocked:
+        if caller is None:
             return
-        self.answers.draw(irc, msg, text, pf.caller)
+        self.answers.draw(irc, msg, text, caller)
 
     draw = wrap(draw, [("checkCapability", "llm.draw"), "text"])
 
@@ -1584,8 +868,8 @@ class LLM(ServerReplies, callbacks.Plugin):
             self.delivery.reply(irc, _("Templates: %s — %d in all.") % (listing, len(catalog)))
             return
 
-        pf = self._run_preflight(irc, msg, text, "meme", require_account=True)
-        if pf.blocked:
+        caller = self._admit(irc, msg, text, "meme", require_account=True)
+        if caller is None:
             return
 
         # Typing goes up only for the picker path: a named template with
@@ -1602,9 +886,9 @@ class LLM(ServerReplies, callbacks.Plugin):
         permit = self._llm_executor.permit() if picks else contextlib.nullcontext()
         try:
             with self._allow_concurrent(), permit:
-                context = self.answers.facts_for_picture(pf.caller, text) if picks else None
+                context = self.answers.facts_for_picture(caller, text) if picks else None
                 hosted, error = self._memes.make(
-                    pf.caller, template_query, lines, options, context=context
+                    caller, template_query, lines, options, context=context
                 )
         finally:
             if stop_typing:
@@ -1775,10 +1059,9 @@ class LLM(ServerReplies, callbacks.Plugin):
         if self._is_old_message(msg):
             return
 
-        pf = self._run_preflight(irc, msg, text, "story", require_account=True)
-        if pf.blocked:
+        caller = self._admit(irc, msg, text, "story", require_account=True)
+        if caller is None:
             return
-        caller = pf.caller
         channel = caller.reply_target
 
         brief = (text or "").strip()
@@ -1799,331 +1082,6 @@ class LLM(ServerReplies, callbacks.Plugin):
 
     story = wrap(story, [("checkCapability", "llm.draw"), "text"])
 
-    def forget(
-        self,
-        irc: callbacks.Irc,
-        msg: IrcMsg,
-        args: list,
-        channel: str | None,
-    ) -> None:
-        """[<channel>]
-
-        Clear volatile memory (conversation context) for the current or specified
-        channel: your own thread AND the channel's shared recent-history, so stale
-        bot answers stop feeding follow-ups. Volatile memory expires automatically
-        after a timeout.
-        """
-        if self._is_old_message(msg):
-            return
-        caller = self._resolve_caller(irc, msg)
-        origin = caller.reply_target
-        # Default to current channel if not specified
-        if channel is None:
-            channel = origin
-        self.context.clear(caller.identity.key, channel)
-        # The channel-wide clear wipes the shared recent-history for EVERYONE in
-        # the channel, so only allow it from within that same channel. Otherwise
-        # any user could wipe an arbitrary channel's context from PM on demand
-        # (griefing). A cross-channel / PM request still clears the caller's own
-        # thread above; it just can't nuke a channel it isn't in.
-        if ircutils.isChannel(channel) and channel == origin:
-            # Stale bot text in the shared context poisons everyone's
-            # follow-ups, and the shared window repopulates as people talk.
-            self.context.clear_channel(channel)
-        irc.reply(_("Context cleared."), prefixNick=False)
-
-    forget = wrap(forget, [("checkCapability", "llm.ask"), optional("channel")])
-
-    def memories(
-        self,
-        irc: callbacks.Irc,
-        msg: IrcMsg,
-        args: list,
-        text: str | None,
-    ) -> None:
-        """[<nick> | del(ete) <id> [<id>...] | edit <id> <text> | clear | cleanup [nick]]
-
-        Manage your non-volatile memory (stored facts the bot remembers about you
-        across conversations). Use 'delete <id> [<id>...]' to remove one or more
-        memories, 'edit <id> <text>' to update one, 'clear' to remove all, or
-        'cleanup' to trigger a cleanup pass. Bot owners can use 'memories <nick>'
-        or 'memories cleanup <nick>' for other users.
-        """
-        if self._is_old_message(msg):
-            return
-        # Personal data: only an authenticated account has a personal key.
-        caller = self._require_caller(irc, msg)
-        key = caller.identity.personal_key if caller else None
-        if caller is None or key is None:
-            return
-
-        if not text:
-            # List own memories (newest first)
-            self._memories_list(irc, key, key)
-            return
-
-        parts = text.split(None, 2)
-        subcommand = parts[0].lower()
-
-        if subcommand == "clear":
-            count = self.db.delete_all_memories(key)
-            label = "memory" if count == 1 else "memories"
-            irc.reply(f"Cleared {count} {label}.", prefixNick=False)
-
-        elif subcommand in ("delete", "del") and len(parts) >= 2:
-            raw_ids = text.split()[1:]
-            try:
-                memory_ids = [int(x) for x in raw_ids]
-            except ValueError:
-                irc.error("Usage: memories delete <id> [<id> ...]")
-                return
-            deleted = sum(1 for mid in memory_ids if self.db.delete_memory(key, mid))
-            if deleted == 0:
-                irc.error("No matching memories found.")
-            elif deleted == 1:
-                irc.reply("Memory deleted.", prefixNick=False)
-            else:
-                irc.reply(f"Deleted {deleted} memories.", prefixNick=False)
-
-        elif subcommand == "edit" and len(parts) == 3:
-            try:
-                memory_id = int(parts[1])
-            except ValueError:
-                irc.error("Usage: memories edit <id> <new text>")
-                return
-            new_text = parts[2].strip()
-            if not new_text:
-                irc.error("Usage: memories edit <id> <new text>")
-                return
-            if self.db.update_memory(key, memory_id, new_text):
-                irc.reply("Memory updated.", prefixNick=False)
-            else:
-                irc.error("Memory not found or doesn't belong to you.")
-
-        elif subcommand == "cleanup":
-            # cleanup [nick] — nick requires owner
-            if len(parts) >= 2:
-                if not ircdb.checkCapability(msg.prefix, "owner"):
-                    irc.error("Only bot owners can clean up other users' memories.")
-                    return
-                # Memories are keyed by the account, so resolve the typed nick
-                # to its account or cleanup runs against the wrong key for any
-                # user whose account differs from their nick.
-                target = self._resolve_nick_to_identity(irc, parts[1])
-            else:
-                target = key
-            channel = caller.reply_target
-            if self._run_preflight(irc, msg, text, "ask", require_account=False).blocked:
-                return
-            # The permit lives here, not in Memories.tidy: that also runs
-            # as an assistant tool inside a turn that already holds one.
-            with self._allow_concurrent(), self._llm_executor.permit():
-                summary = self._memories.tidy(target, channel)
-            irc.reply(summary.message, prefixNick=False)
-
-        elif len(parts) == 1:
-            # Owner viewing another user's memories
-            if not ircdb.checkCapability(msg.prefix, "owner"):
-                irc.error("Usage: memories [del <id> | edit <id> <text> | clear | cleanup]")
-                return
-            # Query by resolved account (memories are account-keyed) but show
-            # the operator the nick they typed.
-            target = self._resolve_nick_to_identity(irc, parts[0])
-            self._memories_list(irc, target, parts[0])
-
-        else:
-            irc.error("Usage: memories [del <id> | edit <id> <text> | clear | cleanup]")
-
-    def _memories_list(self, irc: callbacks.Irc, nick: str, display_name: str) -> None:
-        """List memories for a user using Limnoria's built-in pagination."""
-        rows = self.db.get_memories(nick)
-        if not rows:
-            irc.reply(f"No memories stored for {display_name}.", prefixNick=False)
-            return
-        items = [f"[{r.id}] {r.fact}" for r in rows]
-        irc.replies(items, joiner=" | ", prefixNick=False)
-
-    memories = wrap(memories, [optional("text")])
-
-    def instruct(
-        self,
-        irc: callbacks.Irc,
-        msg: IrcMsg,
-        args: list,
-        text: str | None,
-    ) -> None:
-        """[<instruction> | clear]
-
-        Set a standing instruction that shapes how the bot answers you: @ask,
-        messages addressed to it, @rp and verse turns, and tasks it runs for
-        you from a reminder or schedule. It steers replies but cannot override
-        the bot's own rules. @draw ignores it.
-
-        Examples:
-          @instruct You are Captain Picard. Respond in character.
-          @instruct Respond only in haiku
-          @instruct clear
-          @instruct          (show current instruction)
-        """
-        if self._is_old_message(msg):
-            return
-        # Personal data: only an authenticated account has a personal key.
-        caller = self._require_caller(irc, msg)
-        key = caller.identity.personal_key if caller else None
-        if caller is None or key is None:
-            return
-
-        if not text:
-            current = self.db.get_instruction(key)
-            if current:
-                irc.reply(f"Current instruction: {current}", prefixNick=False)
-            else:
-                irc.reply("No instruction set. Use @instruct <text> to set one.", prefixNick=False)
-            return
-
-        is_clear = text.strip().lower() == "clear"
-
-        if is_clear:
-            if self.db.delete_instruction(key):
-                irc.reply("Instruction cleared.", prefixNick=False)
-            else:
-                irc.reply("No instruction to clear.", prefixNick=False)
-            return
-
-        self.db.save_instruction(key, text)
-        irc.reply("Instruction set.", prefixNick=False)
-
-    instruct = wrap(instruct, [optional("text")])
-
-    def tz(
-        self,
-        irc: callbacks.Irc,
-        msg: IrcMsg,
-        args: list,
-        text: str | None,
-    ) -> None:
-        """[<zone> | clear]
-
-        Set your time zone so reminders like "tomorrow at 9am" fire at 9am
-        your time. Use an IANA name (Area/City).
-
-        Examples:
-          @tz America/Toronto
-          @tz clear
-          @tz          (show current zone)
-        """
-        if self._is_old_message(msg):
-            return
-        # Personal data: only an authenticated account has a personal key.
-        caller = self._require_caller(irc, msg)
-        key = caller.identity.personal_key if caller else None
-        if caller is None or key is None:
-            return
-
-        if not text:
-            zone = parse_zone(self.db.get_user_timezone(key) or "")
-            if zone is not None:
-                label = UserTz(tz=zone, source=SOURCE_SET).label()
-                irc.reply(f"Your time zone: {label}", prefixNick=False)
-            else:
-                irc.reply(
-                    "No time zone set, so reminders use your client's clock or UTC. "
-                    "Set one with @tz <Area/City>, e.g. @tz America/Toronto",
-                    prefixNick=False,
-                )
-            return
-
-        if text.strip().lower() == "clear":
-            if self.db.delete_user_timezone(key):
-                irc.reply("Time zone cleared.", prefixNick=False)
-            else:
-                irc.reply("No time zone to clear.", prefixNick=False)
-            return
-
-        zone = parse_zone(text)
-        if zone is None:
-            irc.reply(
-                "Unknown time zone. Use an IANA name like America/Toronto or Europe/London.",
-                prefixNick=False,
-            )
-            return
-
-        self.db.save_user_timezone(key, zone.key)
-        irc.reply(
-            f"Time zone set: {UserTz(tz=zone, source=SOURCE_SET).label()}",
-            prefixNick=False,
-        )
-
-    tz = wrap(tz, [optional("text")])
-
-    def avatar(
-        self,
-        irc: callbacks.Irc,
-        msg: IrcMsg,
-        args: list,
-        text: str | None,
-    ) -> None:
-        """[<persona> | clear]
-
-        Set the persona that shapes your avatar in verse-enabled channels.
-        Independent of @instruct — this only affects the verse, not @ask.
-
-        Examples:
-          @avatar A moss-covered tree spirit who speaks in riddles.
-          @avatar clear
-          @avatar          (show current persona)
-        """
-        if self._is_old_message(msg):
-            return
-        # Personal data: only an authenticated account has a personal key.
-        caller = self._require_caller(irc, msg)
-        key = caller.identity.personal_key if caller else None
-        if caller is None or key is None:
-            return
-
-        if not text:
-            current = self.db.get_avatar_persona(key)
-            if current:
-                irc.reply(f"Current persona: {current}", prefixNick=False)
-            else:
-                irc.reply("No persona set. Use @avatar <text> to set one.", prefixNick=False)
-            return
-
-        channel = caller.channel
-        is_clear = text.strip().lower() == "clear"
-        new_summary = "" if is_clear else text
-
-        # If in a verse-enabled channel with an active avatar, mirror to the
-        # avatar's summary so /look and other display paths reflect the change
-        # immediately. The user_avatar_personas table remains the source of
-        # truth for the verse system prompt.
-        if channel and self.registryValue("verseEnabled", channel):
-            store = self._verse.store(channel)
-            avatar_id = find_avatar(store, caller.identity)
-            if avatar_id is not None:
-                entity = store.get_entity(avatar_id)
-                if entity is not None and entity.status == "active":
-                    # Through apply_direct like every other verse mutation so
-                    # the change lands in the proposals audit trail.
-                    store.apply_direct(
-                        op="update_entity",
-                        payload={"entity_id": avatar_id, "summary": new_summary},
-                        source="avatar",
-                        provenance="@avatar",
-                    )
-
-        if is_clear:
-            if self.db.delete_avatar_persona(key):
-                irc.reply("Persona cleared.", prefixNick=False)
-            else:
-                irc.reply("No persona to clear.", prefixNick=False)
-            return
-
-        self.db.save_avatar_persona(key, text)
-        irc.reply("Persona set.", prefixNick=False)
-
-    avatar = wrap(avatar, [optional("text")])
-
     def usage(
         self,
         irc: callbacks.Irc,
@@ -2140,129 +1098,9 @@ class LLM(ServerReplies, callbacks.Plugin):
         <nick>: shows that user's stats (scoped to current channel if in one).
         <#channel>: shows that channel's stats.
         """
-        target = text.strip() if text else None
-
-        # Strip IRC status prefixes (@op, +voice, %halfop) from nick targets
-        if target and not ircutils.isChannel(target):
-            target = target.lstrip("@+%")
-        if target and ircutils.isChannel(target):
-            self._usage_for_channel(irc, msg, target)
-        elif target:
-            self._usage_for_nick(irc, msg, target)
-        elif msg.channel:
-            self._usage_channel(irc, msg)
-        else:
-            if not ircdb.checkCapability(msg.prefix, "admin"):
-                irc.error(_("You need the 'admin' capability to view global usage stats."))
-                return
-            self._usage_global(irc, msg)
+        self._usage_report.reply(irc, msg, text.strip() if text else None)
 
     usage = wrap(usage, [optional("text")])
-
-    def _usage_global(self, irc: callbacks.Irc, msg: IrcMsg) -> None:
-        """Show global usage overview via PM (admin only)."""
-        # Today: midnight UTC
-        today_midnight = (
-            datetime.now(UTC).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
-        )
-
-        # This month: first of month midnight UTC
-        month_start = self._month_start_ts()
-
-        today = self.db.get_usage_summary(since=today_midnight)
-        month = self.db.get_usage_summary(since=month_start)
-        top_users = self.db.get_usage_by_nick(since=month_start, limit=5)
-        top_channels = self.db.get_usage_by_channel(since=month_start, limit=5)
-
-        # Format response
-        parts = []
-        parts.append(f"Today: ${today.total_cost:.4f} ({today.total_requests} requests)")
-        parts.append(f"This month: ${month.total_cost:.4f} ({month.total_requests} requests)")
-
-        if top_users:
-            # Show the nick, not the unauthenticated storage key's "!" prefix.
-            user_parts = [
-                f"{u.name.removeprefix(UNAUTHENTICATED_KEY_PREFIX)} ${u.total_cost:.4f}"
-                for u in top_users
-            ]
-            parts.append(f"Top users: {', '.join(user_parts)}")
-
-        if top_channels:
-            chan_parts = [f"{c.name} ${c.total_cost:.4f}" for c in top_channels]
-            parts.append(f"Top channels: {', '.join(chan_parts)}")
-
-        # Global context stats
-        ctx_global = self.context.get_stats()
-        parts.append(
-            f"Context: {ctx_global['active_conversations']} conversations,"
-            f" {ctx_global['total_messages']} messages"
-        )
-
-        # LLM executor utilization (running/queued/max).
-        ex = self._llm_executor
-        parts.append(f"executor: {ex.running()}/{ex.queued()}/{ex.max_concurrency}")
-
-        irc.reply(" | ".join(parts), private=True)
-
-    @staticmethod
-    def _usage_text(label: str, summary: UsageSummary, rank: UsageRank, group: str) -> str:
-        """``label: $cost (N requests, rank r/t group)``; no rank without usage."""
-        ranked = f", rank {rank.rank}/{rank.total} {group}" if rank.rank > 0 else ""
-        return f"{label}: ${summary.total_cost:.4f} ({summary.total_requests} requests{ranked})"
-
-    def _channel_usage_text(self, channel: str, since: float) -> str:
-        return self._usage_text(
-            f"{channel} this month",
-            self.db.get_usage_summary_for_channel(channel, since=since),
-            self.db.get_channel_rank(channel, since=since),
-            "channels",
-        )
-
-    def _nick_usage_text(self, label: str, key: str, channel: str | None, since: float) -> str:
-        return self._usage_text(
-            label,
-            self.db.get_usage_summary_for_nick(key, since=since, channel=channel),
-            self.db.get_nick_rank(key, since=since, channel=channel),
-            "users",
-        )
-
-    def _usage_channel(self, irc: callbacks.Irc, msg: IrcMsg) -> None:
-        """Show channel and personal usage stats in-channel."""
-        channel = msg.channel
-        identity = self._resolve_caller(irc, msg).identity
-        since = self._month_start_ts()
-
-        ctx_cfg = self.turn_log.context_config(channel)
-        ctx_stats = self.context.get_user_stats(identity.key, channel, config=ctx_cfg)
-        if ctx_stats["message_count"] == 0:
-            ctx_part = "Context: empty"
-        else:
-            minutes = ctx_stats["seconds_until_expiry"] // 60
-            ctx_part = f"Context: {ctx_stats['message_count']}/{ctx_stats['max_messages']} msgs"
-            ctx_part += f", expires in {minutes}m" if minutes > 0 else ", expiring soon"
-
-        chan_part = self._channel_usage_text(channel, since)
-        nick_part = self._nick_usage_text("You", identity.key, channel, since)
-        irc.reply(f"{chan_part} | {nick_part} | {ctx_part}", prefixNick=False)
-
-    def _usage_for_nick(self, irc: callbacks.Irc, msg: IrcMsg, nick: str) -> None:
-        """Show usage stats for a specific nick.
-
-        Resolves the target nick to a NickServ account before querying the
-        database, so ``@usage OldNick`` finds stats logged under the account.
-        The display still uses the nick the caller typed.
-        """
-        channel = msg.channel
-        scope = f" in {channel}" if channel else ""
-        key = self._resolve_nick_to_identity(irc, nick)
-        text = self._nick_usage_text(
-            f"{nick}{scope} this month", key, channel, self._month_start_ts()
-        )
-        irc.reply(text, prefixNick=False)
-
-    def _usage_for_channel(self, irc: callbacks.Irc, msg: IrcMsg, channel: str) -> None:
-        """Show usage stats for a specific channel."""
-        irc.reply(self._channel_usage_text(channel, self._month_start_ts()), prefixNick=False)
 
     def _react(self, irc: callbacks.Irc, msg: IrcMsg, emoji: str) -> bool:
         """Send a +draft/react reaction to ``msg``. Returns True if queued.
@@ -2343,484 +1181,6 @@ class LLM(ServerReplies, callbacks.Plugin):
     # llm.ask rather than a bucket of its own: action reminders already bill to
     # the ask rate limit at fire time.
     remind = wrap(remind, [("checkCapability", "llm.ask"), optional("text")])
-
-    # =========================================================================
-    # Verse subsystem
-    # =========================================================================
-
-    def verseopt(
-        self,
-        irc: callbacks.Irc,
-        msg: IrcMsg,
-        args: list,
-        mode: str,
-    ) -> None:
-        """<in|out>
-
-        Opt your avatar in or out of the verse for this channel.
-
-          @verseopt in   — create or reactivate your avatar; shows the opening scene.
-          @verseopt out  — retire your avatar until you opt back in.
-
-        Requires the llm.verse capability and a verse-enabled channel.
-        """
-        if self._is_old_message(msg):
-            return
-        channel = msg.args[0] if msg.args else None
-        if not channel or not ircutils.isChannel(channel):
-            irc.error(_("This command must be used in a channel."), prefixNick=False)
-            return
-
-        if not self.registryValue("verseEnabled", channel):
-            irc.reply(self._NO_VERSE_REPLY, prefixNick=False)
-            return
-
-        identity = self._resolve_caller(irc, msg).identity
-        nick = identity.raw_nick
-        account = identity.account
-
-        if mode == "in":
-            persona_text = self._verse.persona(identity)
-            store = self._verse.store(channel)
-            result = store.opt_in_avatar(nick, account, persona_text)
-            reply = result.scene_text
-            if result.was_already_opted_in:
-                reply = "You are already opted in. " + reply
-            irc.reply(reply, prefixNick=False)
-
-        else:  # mode == "out"
-            store = self._verse.store(channel)
-            entity_id = find_avatar(store, identity)
-            if entity_id is None:
-                irc.reply("You don't have an avatar in this channel.", prefixNick=False)
-                return
-            store.unlink_avatar(entity_id)
-            irc.reply(
-                "Avatar retired. Use @verseopt in to rejoin.",
-                prefixNick=False,
-            )
-
-    verseopt = wrap(verseopt, [("checkCapability", "llm.verse"), ("literal", ("in", "out"))])
-
-    # ------------------------------------------------------------------
-    # Helpers shared by @verse / @look / @who
-    # ------------------------------------------------------------------
-
-    _NO_VERSE_REPLY = "This channel doesn't have a verse. Ask the operator to set verseEnabled."
-    _NO_AVATAR_REPLY = "You don't have an avatar in this channel. Use @verseopt in to join."
-
-    def _check_verse_channel(self, irc: callbacks.Irc, msg: IrcMsg) -> str | None:
-        """Return the channel name if verse is enabled, else reply and return None."""
-        channel = msg.args[0] if msg.args else None
-        if not channel or not ircutils.isChannel(channel):
-            irc.error(_("This command must be used in a channel."), prefixNick=False)
-            return None
-        if not self.registryValue("verseEnabled", channel):
-            irc.reply(self._NO_VERSE_REPLY, prefixNick=False)
-            return None
-        return channel
-
-    # ------------------------------------------------------------------
-    # @verse — show caller's current scene one-liner
-    # ------------------------------------------------------------------
-
-    def verse(
-        self,
-        irc: callbacks.Irc,
-        msg: IrcMsg,
-        args: list,
-    ) -> None:
-        """(takes no arguments)
-
-        Show your current scene one-liner in the verse.
-
-          @verse — display where your avatar currently is.
-
-        Requires the llm.verse capability and a verse-enabled channel.
-        """
-        channel = self._check_verse_channel(irc, msg)
-        if channel is None:
-            return
-
-        identity = self._resolve_caller(irc, msg).identity
-        store = self._verse.store(channel)
-        entity_id = find_avatar(store, identity)
-        if entity_id is None:
-            irc.reply(self._NO_AVATAR_REPLY, prefixNick=False)
-            return
-
-        irc.reply(scene_line(store, entity_id), prefixNick=False)
-
-    verse = wrap(verse, [("checkCapability", "llm.verse")])
-
-    # ------------------------------------------------------------------
-    # @look [target] — scene or entity description
-    # ------------------------------------------------------------------
-
-    def look(
-        self,
-        irc: callbacks.Irc,
-        msg: IrcMsg,
-        args: list,
-        target: str | None = None,
-    ) -> None:
-        """[<target>]
-
-        Show your current scene, or describe a named entity in the verse.
-
-          @look          — show where you are (same as @verse).
-          @look <name>   — describe an entity by name.
-
-        Requires the llm.verse capability and a verse-enabled channel.
-        """
-        channel = self._check_verse_channel(irc, msg)
-        if channel is None:
-            return
-
-        store = self._verse.store(channel)
-
-        if target is None:
-            # No target: show caller's scene (avatar required).
-            identity = self._resolve_caller(irc, msg).identity
-            entity_id = find_avatar(store, identity)
-            if entity_id is None:
-                irc.reply(self._NO_AVATAR_REPLY, prefixNick=False)
-                return
-            irc.reply(scene_line(store, entity_id), prefixNick=False)
-        else:
-            # Target given: look up entity by name or alias (same resolution
-            # as @canon, so "@look Archie" works on an alias too).
-            entity = store.find_entity_by_name_or_alias(target)
-            if entity is None:
-                irc.reply("Nothing matches.", prefixNick=False)
-                return
-            irc.reply(f"{entity.name}: {entity.summary}", prefixNick=False)
-
-    look = wrap(look, [("checkCapability", "llm.verse"), optional("text")])
-
-    # ------------------------------------------------------------------
-    # @who — list active avatars and their locations
-    # ------------------------------------------------------------------
-
-    def who(
-        self,
-        irc: callbacks.Irc,
-        msg: IrcMsg,
-        args: list,
-    ) -> None:
-        """(takes no arguments)
-
-        List active avatars and their current locations in the verse.
-
-          @who — roster of opted-in avatars.
-
-        Requires the llm.verse capability and a verse-enabled channel.
-        """
-        channel = self._check_verse_channel(irc, msg)
-        if channel is None:
-            return
-
-        store = self._verse.store(channel)
-        avatars = store.list_entities_by_kind("avatar", status="active")
-        if not avatars:
-            irc.reply("Nobody is opted in here yet.", prefixNick=False)
-            return
-
-        parts: list[str] = []
-        for avatar in avatars:
-            place = avatar_place(store, avatar.id)
-            parts.append(f"{avatar.name} (at {place.name})" if place else avatar.name)
-
-        irc.reply(", ".join(parts), prefixNick=False)
-
-    who = wrap(who, [("checkCapability", "llm.verse")])
-
-    # ------------------------------------------------------------------
-    # @canon lock|unlock|forget <name> — author-gated durable canon
-    # ------------------------------------------------------------------
-
-    def canon(
-        self,
-        irc: callbacks.Irc,
-        msg: IrcMsg,
-        args: list,
-        action: str,
-        name: str,
-    ) -> None:
-        """<lock|unlock|forget> <name>
-
-        Lock or release a character as durable canon (always remembered,
-        aging-exempt). 'forget' is an alias for 'unlock'.
-
-          @canon lock <name>   — mark a character as durable canon.
-          @canon unlock <name> — release it.
-          @canon forget <name> — same as unlock.
-
-        Requires the llm.verse.edit capability and a verse-enabled channel.
-        """
-        channel = self._check_verse_channel(irc, msg)
-        if channel is None:
-            return
-        store = self._verse.store(channel)
-        ent = store.find_entity_by_name_or_alias(name)
-        if ent is None:
-            irc.error(f"No such character: {name}", prefixNick=False)
-            return
-        store.set_author_locked(ent.id, action == "lock")
-        irc.replySuccess()
-
-    canon = wrap(
-        canon,
-        [
-            ("checkCapability", "llm.verse.edit"),
-            ("literal", ("lock", "unlock", "forget")),
-            "text",
-        ],
-    )
-
-    # ------------------------------------------------------------------
-    # @versedump #chan [--format=json]  — owner dump of full verse state
-    # ------------------------------------------------------------------
-
-    def versedump(
-        self,
-        irc: callbacks.Irc,
-        msg: IrcMsg,
-        args: list,
-        text: str | None = None,
-    ) -> None:
-        """[#channel] [--format=json]
-
-        Dump the full verse state for the given channel as JSON.
-
-          @versedump #chan           — dump in JSON (default).
-          @versedump #chan --format=json  — explicit JSON.
-
-        YAML is not supported (pyyaml is not a project dependency).
-        Requires the llm.verse.gm capability.
-        """
-        # Parse channel and optional --format from the free-text args.
-        raw = (text or "").split()
-        channel: str | None = None
-        fmt = "json"
-        for token in raw:
-            if token.startswith("--format="):
-                fmt = token[len("--format=") :]
-            elif ircutils.isChannel(token):
-                channel = token
-
-        if channel is None:
-            # Fall back to the channel the command arrived in.
-            ch = msg.args[0] if msg.args else None
-            if ch and ircutils.isChannel(ch):
-                channel = ch
-            else:
-                irc.error("Specify a channel: @versedump #chan", prefixNick=False)
-                return
-
-        if fmt not in ("json",):
-            irc.reply(
-                "Unsupported format. Only --format=json is supported.",
-                prefixNick=False,
-            )
-            return
-
-        store = self._verse.store(channel)
-
-        dump = operator.dump(store, channel)
-
-        # The dump is a single fat JSON line — for an active verse it can
-        # easily exceed Limnoria's pagination. Publish to the bot's HTTP
-        # pastebin and reply with just the URL; fall back to inline only
-        # if the pastebin write fails (e.g. http server not configured).
-        body = json.dumps(dump, indent=2)
-        markdown_body = f"# versedump {channel}\n\n```json\n{body}\n```\n"
-        url = self.llm_service.web.save_page(markdown_body)
-        if url:
-            irc.reply(
-                f"versedump {channel}: {url}",
-                prefixNick=False,
-            )
-        else:
-            irc.reply(json.dumps(dump, separators=(",", ":")), prefixNick=False)
-
-    versedump = wrap(versedump, [("checkCapability", "llm.verse.gm"), optional("text")])
-
-    # ------------------------------------------------------------------
-    # @versedit <verb> <args...> [#channel]  — operator universe editing
-    # ------------------------------------------------------------------
-
-    def versedit(
-        self,
-        irc: callbacks.Irc,
-        msg: IrcMsg,
-        args: list,
-        rest: str,
-    ) -> None:
-        """[#channel] <verb> <args...>
-
-        Edit the verse universe: add, pin, unpin, set, name, desc, retire,
-        restore, relate, unrelate, event, editevent, delevent, show.
-        Requires the llm.verse.edit capability. A leading #channel targets
-        that channel (useful in a PM, to avoid flooding the channel itself);
-        otherwise the channel the command was run in is used.
-        """
-        if self._is_old_message(msg):
-            return
-        # A leading "#channel" token lets an operator target a channel from a
-        # private message — where msg carries no channel of its own (msg.channel
-        # is None and msg.args[0] is the bot's nick) — so a batch of edits can be
-        # pasted into a DM without flooding the channel. Explicit beats implicit.
-        channel_arg: str | None = None
-        parts = rest.split(None, 1)
-        if parts and ircutils.isChannel(parts[0]):
-            channel_arg = parts[0]
-            rest = parts[1] if len(parts) > 1 else ""
-        channel = channel_arg or (msg.args[0] if msg.args else None)
-        if not channel or not ircutils.isChannel(channel):
-            irc.error("Specify a channel.", prefixNick=False)
-            return
-        store = self._verse.store(channel)
-        tokens = rest.split(None, 1)
-        verb = tokens[0].lower() if tokens else ""
-        body = tokens[1] if len(tokens) > 1 else ""
-        try:
-            reply = operator.edit(store, verb, body)
-        except (LookupError, ValueError, PermissionError) as exc:
-            irc.error(str(exc), prefixNick=False)
-            return
-        irc.reply(reply, prefixNick=False)
-
-    versedit = wrap(
-        versedit,
-        [
-            # NB: ("checkCapability", ...) checks the cap GLOBALLY against
-            # msg.prefix — it does NOT channel-scope to the optional("channel")
-            # arg. llm.verse.edit is
-            # a global cap everywhere in this plugin; a per-channel grant would
-            # fail closed (deny), never escalate. Do not assume per-channel
-            # enforcement exists here.
-            ("checkCapability", "llm.verse.edit"),
-            # "text" is greedy, so a trailing optional("channel") converter
-            # could never fire — the leading-#channel token is parsed out of
-            # the text in the body instead.
-            "text",
-        ],
-    )
-
-    # ------------------------------------------------------------------
-    # @versepurge #chan [token]  — wipe a channel's verse with 2-step confirm
-    # ------------------------------------------------------------------
-
-    def versepurge(
-        self,
-        irc: callbacks.Irc,
-        msg: IrcMsg,
-        args: list,
-        text: str | None = None,
-    ) -> None:
-        """[#channel] [<token>]
-
-        Wipe the verse store for a channel. Two-step confirmation required.
-
-          Step 1: @versepurge #chan
-                  — issues a one-time 6-character token valid for 60 seconds.
-
-          Step 2: @versepurge #chan <token>
-                  — confirms; purges all verse data for the channel.
-
-        Tokens are per-channel and in-memory only; they reset on plugin
-        reload or bot restart. All times are approximate (IRC scheduler thread).
-        Requires the llm.verse.gm capability.
-        """
-        # Parse channel and optional token from free-text args.
-        raw = (text or "").split()
-        channel: str | None = None
-        token_presented: str | None = None
-
-        # Order-independent: "@versepurge abc123 #chan" and
-        # "@versepurge #chan abc123" both work.
-        for token in raw:
-            if ircutils.isChannel(token) and channel is None:
-                channel = token
-            elif token_presented is None:
-                token_presented = token
-
-        if channel is None:
-            ch = msg.args[0] if msg.args else None
-            if ch and ircutils.isChannel(ch):
-                channel = ch
-            else:
-                irc.error("Specify a channel: @versepurge #chan", prefixNick=False)
-                return
-
-        if token_presented is not None:
-            if self._purge_tokens.redeem(channel, token_presented):
-                self._verse.stores.purge(channel)
-                reply = f"Verse for {channel} purged."
-            else:
-                reply = f"Token expired or invalid. Run @versepurge {channel} again to start over."
-            irc.reply(reply, prefixNick=False)
-            return
-        new_token, replaced = self._purge_tokens.issue(channel)
-        prefix = "Previous token invalidated. " if replaced else ""
-        irc.reply(
-            f"{prefix}Confirm with @versepurge {channel} {new_token} within 60s.",
-            prefixNick=False,
-        )
-
-    versepurge = wrap(versepurge, [("checkCapability", "llm.verse.gm"), optional("text")])
-
-    # ------------------------------------------------------------------
-    # @versecompact — manual retention compaction (E4)
-    # ------------------------------------------------------------------
-
-    def versecompact(
-        self,
-        irc: callbacks.Irc,
-        msg: IrcMsg,
-        args: list,
-        channel: str,
-    ) -> None:
-        """<channel>
-
-        Manually run retention compaction for <channel>. Mirrors what the
-        daily timer does (``VerseUpkeep.run_pass``) but for one channel only.
-        Requires capability llm.verse.gm.
-        """
-        if not self.registryValue("verseEnabled", channel):
-            irc.reply(
-                f"verseEnabled is False for {channel}; nothing to compact.",
-                prefixNick=False,
-            )
-            return
-
-        try:
-            # Inside the executor cap like every other blocking LLM call —
-            # this used to be the only one that bypassed it.
-            with self._allow_concurrent(), self._llm_executor.permit():
-                outcome, _ = self._verse_upkeep.compact(channel, run_aging=False)
-        except Exception as exc:
-            self.log.exception("@versecompact failed for %s", channel)
-            irc.error(
-                f"compaction failed for {channel}: {type(exc).__name__}",
-                prefixNick=False,
-            )
-            return
-
-        outcome_msg = upkeep.format_outcome(outcome, None, min_keep_events=upkeep.MIN_KEEP_EVENTS)
-        irc.reply(
-            f"compaction outcome for {channel}: {outcome_msg}",
-            prefixNick=False,
-        )
-
-    versecompact = wrap(
-        versecompact,
-        [
-            ("checkCapability", "llm.verse.gm"),
-            "channel",
-        ],
-    )
 
 
 Class = LLM

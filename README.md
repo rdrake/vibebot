@@ -157,8 +157,8 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for the full workflow.
 ```
 vibebot/
 ├── plugins/llm/             # Main AI plugin
-│   ├── src/llm/             # plugin.py, service.py, assistant.py, config.py,
-│   │   └── verse/           # verse world store, avatars, compaction, tooling
+│   ├── src/llm/             # start at plugin.py, then answers.py and turn.py
+│   │   └── verse/           # the shared story; start at engine.py
 │   └── tests/               # unit + Hypothesis property tests
 ├── plugins/rejoin/          # Rejoin after kicks, bans and forced parts
 ├── docs/guide/              # MkDocs source for the published guide
@@ -169,7 +169,7 @@ vibebot/
 └── pyproject.toml           # Workspace and tool configuration
 ```
 
-`plugins/llm/README.md` describes the plugin internals for developers.
+To learn how it works, read [Internals](docs/guide/reference/internals.md): it follows one question from IRC to its reply.
 
 ## Licence
 

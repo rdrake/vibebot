@@ -120,10 +120,9 @@ class LLMService:
         Delegates to :func:`apikeys.scrub`, which collects every environment
         value that looks like a secret and replaces it with [REDACTED]. This is
         more reliable than regex patterns because it catches every key format
-        regardless of structure. The environment is the source of truth for
-        provider credentials (see ``apikeys.py``), not the registry — a key
-        that only lives in ``conf`` is no longer something this method can see,
-        by design.
+        regardless of structure. Keys come from the
+        environment only (see ``apikeys.py``), so one written into ``bot.conf``
+        is not seen here.
 
         Args:
             text: Text that may contain API keys
@@ -489,13 +488,9 @@ class LLMService:
         downstream (a volatile block further in, or the provider's cache having
         aged out — see ``gap_s``).
 
-        Deliberately NOT ``messages[:3]``, which this used to hash: on a
-        two-message call (``extract_memories``, ``ask_helper``) that swallowed
-        the entire per-turn user message, so the field reported a distinct
-        "prefix" on essentially every call — 4207 distinct values across 4220
-        extract_memories calls in the 2026-05→07 production logs. That made the
-        one field added to detect prefix churn incapable of ever showing
-        stability, and it read as churn where there was none.
+        Not the first few messages: on a two-message call such as memory
+        extraction that would take in the user's message, and every call would
+        look like a new prefix.
         """
         try:
             system = next(

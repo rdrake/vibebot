@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import inspect
 import threading
 import time
 from typing import TYPE_CHECKING
@@ -13,7 +12,6 @@ from llm.answers import Answers
 from llm.bot_guard import BotGuard
 from llm.identity import Caller, Identity
 from llm.line_ids import LineIds, reply_parent
-from llm.plugin import PreflightResult
 from llm.turn_log import TurnLog
 
 if TYPE_CHECKING:
@@ -105,7 +103,7 @@ class TestDoPrivmsg:
 
         Downstream code calls ircutils.nickFromHostmask which asserts
         user-hostmask form. Without this gate, services-originated PMs
-        would crash _run_preflight (seen as AssertionError on prod).
+        would crash _admit (seen as AssertionError on prod).
         """
         plugin, mock_irc, mock_msg = plugin_with_mocks
         mock_msg.prefix = "luna.AfterNET.Org"  # bare server prefix
@@ -620,13 +618,11 @@ class TestInvalidCommand:
         mock_msg.channel = None
 
         mocker.patch("llm.plugin.ircdb.checkCapability", return_value=True)
-        plugin._run_preflight = mocker.MagicMock(
-            return_value=PreflightResult(False, Caller(Identity("vibebot", None), "vibebot"))
-        )
+        plugin._admit = mocker.MagicMock(return_value=Caller(Identity("vibebot", None), "vibebot"))
         plugin.answers._answer = mocker.MagicMock()
         plugin.invalidCommand(mock_irc, mock_msg, ["VibeBot", "started"])
 
-        plugin._run_preflight.assert_not_called()
+        plugin._admit.assert_not_called()
         plugin.answers._answer.assert_not_called()
 
     def test_invalid_command_delegates_to_ask(
@@ -636,14 +632,14 @@ class TestInvalidCommand:
         plugin, mock_irc, mock_msg = plugin_with_mocks
 
         mocker.patch("llm.plugin.ircdb.checkCapability", return_value=True)
-        plugin._run_preflight = mocker.MagicMock(
-            return_value=PreflightResult(False, Caller(Identity("testuser", None), "#channel"))
+        plugin._admit = mocker.MagicMock(
+            return_value=Caller(Identity("testuser", None), "#channel")
         )
         plugin.answers._answer = mocker.MagicMock()
         plugin.invalidCommand(mock_irc, mock_msg, ["hello", "there"])
 
         plugin.answers._answer.assert_called_once()
-        plugin._run_preflight.assert_called_once()
+        plugin._admit.assert_called_once()
 
     def test_a_plain_addressed_line_is_a_chat_turn_not_roleplay(
         self, plugin_with_mocks: tuple, mocker: MockerFixture
@@ -653,8 +649,8 @@ class TestInvalidCommand:
         plugin, mock_irc, mock_msg = plugin_with_mocks
 
         mocker.patch("llm.plugin.ircdb.checkCapability", return_value=True)
-        plugin._run_preflight = mocker.MagicMock(
-            return_value=PreflightResult(False, Caller(Identity("testuser", None), "#channel"))
+        plugin._admit = mocker.MagicMock(
+            return_value=Caller(Identity("testuser", None), "#channel")
         )
         plugin.answers._answer = mocker.MagicMock()
         plugin.invalidCommand(mock_irc, mock_msg, ["hello", "there"])
@@ -669,9 +665,7 @@ class TestInvalidCommand:
         plugin, mock_irc, mock_msg = plugin_with_mocks
 
         mocker.patch("llm.plugin.ircdb.checkCapability", return_value=True)
-        plugin._run_preflight = mocker.MagicMock(
-            return_value=PreflightResult(True, Caller(Identity("testuser", None), "#channel"))
-        )
+        plugin._admit = mocker.MagicMock(return_value=None)
         dispatch = mocker.patch.object(plugin, "_dispatch_addressed_async")
         plugin.answers._answer = mocker.MagicMock()
         plugin.invalidCommand(mock_irc, mock_msg, ["hello", "there"])
@@ -698,9 +692,7 @@ class TestInvalidCommand:
         plugin, mock_irc, mock_msg = plugin_with_mocks
 
         mocker.patch("llm.plugin.ircdb.checkCapability", return_value=True)
-        plugin._run_preflight = mocker.MagicMock(
-            return_value=PreflightResult(False, Caller(Identity("rdrake", None), "#afternet"))
-        )
+        plugin._admit = mocker.MagicMock(return_value=Caller(Identity("rdrake", None), "#afternet"))
         fake_route = VerseRoute(
             avatar_id=1,
             system_prompt="verse system prompt",
@@ -733,13 +725,13 @@ class TestInvalidCommand:
         )
         plugin._verse.route_for = mocker.MagicMock(return_value=None)
         plugin.answers._answer = mocker.MagicMock()
-        preflight = PreflightResult(False, Caller(Identity("forest", None), "#afternet"))
+        caller = Caller(Identity("forest", None), "#afternet")
 
         plugin.answers.ask(
             mock_irc,
             mock_msg,
             "((what model are you running?))",
-            preflight.caller,
+            caller,
             entry_route="addressed",
         )
 
@@ -759,13 +751,13 @@ class TestInvalidCommand:
         )
         plugin._verse.route_for = mocker.MagicMock(return_value=None)
         plugin.answers._answer = mocker.MagicMock()
-        preflight = PreflightResult(False, Caller(Identity("forest", None), "#linux"))
+        caller = Caller(Identity("forest", None), "#linux")
 
         plugin.answers.ask(
             mock_irc,
             mock_msg,
             "((array[0]))",
-            preflight.caller,
+            caller,
             entry_route="addressed",
         )
 
@@ -786,13 +778,13 @@ class TestInvalidCommand:
         )
         plugin._verse.route_for = mocker.MagicMock(return_value=None)
         plugin.answers._answer = mocker.MagicMock()
-        preflight = PreflightResult(False, Caller(Identity("forest", None), "#afternet"))
+        caller = Caller(Identity("forest", None), "#afternet")
 
         plugin.answers.ask(
             mock_irc,
             mock_msg,
             "// what model are you running?",
-            preflight.caller,
+            caller,
             entry_route="addressed",
         )
 
@@ -819,13 +811,13 @@ class TestInvalidCommand:
         plugin.answers._answer = mocker.MagicMock()
         plugin._storybooks.ambient_brief = mocker.MagicMock(return_value="brief")
         plugin._storybooks.submit = mocker.MagicMock()
-        preflight = PreflightResult(False, Caller(Identity("forest", "forest"), "#afternet"))
+        caller = Caller(Identity("forest", "forest"), "#afternet")
 
         plugin.answers.ask(
             mock_irc,
             mock_msg,
             "// illustrate the stinky lads",
-            preflight.caller,
+            caller,
             entry_route="addressed",
         )
 
@@ -849,13 +841,13 @@ class TestInvalidCommand:
         plugin._verse.route_for = mocker.MagicMock(return_value=None)
         plugin.answers._answer = mocker.MagicMock()
         plugin._verse.wants_inline_story = mocker.MagicMock(return_value=True)
-        preflight = PreflightResult(False, Caller(Identity("forest", "forest"), "#afternet"))
+        caller = Caller(Identity("forest", "forest"), "#afternet")
 
         plugin.answers.ask(
             mock_irc,
             mock_msg,
             "((what have the stinky lads been up to))",
-            preflight.caller,
+            caller,
             entry_route="addressed",
         )
 
@@ -873,7 +865,7 @@ class TestRouteAddressedGates:
             "llm.plugin.ircdb.checkCapability",
             side_effect=lambda prefix, cap: cap.startswith("llm.") and cap != "llm.ask",
         )
-        preflight = mocker.patch.object(plugin, "_run_preflight")
+        preflight = mocker.patch.object(plugin, "_admit")
         dispatch = mocker.patch.object(plugin, "_dispatch_addressed_async")
 
         plugin._route_addressed_to_assistant(irc, msg, "hi")
@@ -883,9 +875,7 @@ class TestRouteAddressedGates:
 
     def test_blocked_preflight_stops_the_turn(self, plugin_env, mocker: MockerFixture) -> None:
         plugin, irc, msg = plugin_env
-        mocker.patch.object(
-            plugin, "_run_preflight", return_value=PreflightResult(True, Caller.from_msg(msg))
-        )
+        mocker.patch.object(plugin, "_admit", return_value=None)
         dispatch = mocker.patch.object(plugin, "_dispatch_addressed_async")
 
         plugin._route_addressed_to_assistant(irc, msg, "hi")
@@ -894,9 +884,7 @@ class TestRouteAddressedGates:
 
     def test_passing_gates_dispatch_once(self, plugin_env, mocker: MockerFixture) -> None:
         plugin, irc, msg = plugin_env
-        mocker.patch.object(
-            plugin, "_run_preflight", return_value=PreflightResult(False, Caller.from_msg(msg))
-        )
+        mocker.patch.object(plugin, "_admit", return_value=Caller.from_msg(msg))
         dispatch = mocker.patch.object(plugin, "_dispatch_addressed_async")
 
         plugin._route_addressed_to_assistant(irc, msg, "hi")
@@ -919,58 +907,43 @@ class TestRouteAddressedGates:
 
         irc.error.assert_not_called()
         dispatch.assert_called_once()
-        assert dispatch.call_args.args[3].caller.identity.account is None
+        assert dispatch.call_args.args[3].identity.account is None
 
 
-class TestGetPluginHelp:
-    """Tests for getPluginHelp() generation from COMMAND_REGISTRY."""
-
-    def test_get_plugin_help_lists_all_commands(self, mocker: MockerFixture) -> None:
-        """GIVEN plugin WHEN getPluginHelp called THEN lists all registered commands."""
-        from llm.plugin import COMMAND_REGISTRY, LLM
-
-        mocker.patch.object(LLM, "__init__", lambda self, irc: None)
-        plugin = LLM.__new__(LLM)
-        plugin.line_ids = LineIds(plugin)
-        plugin._lookup = irc_lookup.IrcLookup(None, None)
-        plugin.turn_log = TurnLog(plugin)
-        plugin.answers = Answers(plugin)
-        plugin.registryValue = mocker.MagicMock(return_value="https://example.com/help")
-
-        help_text = plugin.getPluginHelp()
-        for cmd in COMMAND_REGISTRY:
-            assert cmd.name in help_text, f"{cmd.name} missing from help"
-
-
-class TestCommandRegistryCompleteness:
-    """Drift-prevention: ensures registry stays in sync with actual commands."""
-
-    def test_all_wrapped_commands_in_registry(self) -> None:
-        """GIVEN plugin class WHEN checking command methods THEN all are in registry.
-
-        This test prevents adding a new command to plugin.py without updating
-        the command registry. It uses the same introspection as Limnoria's
-        isCommandMethod() to find all commands.
-        """
-        from llm.plugin import COMMAND_REGISTRY, LLM
-        from supybot.callbacks import canonicalName
-
-        registry_names = {cmd.name for cmd in COMMAND_REGISTRY}
-        command_args = ["self", "irc", "msg", "args"]
-
-        for name in dir(LLM):
-            if name.startswith("_"):
-                continue
-            if name != canonicalName(name):
-                continue  # filters getPluginHelp, invalidCommand, inFilter, etc.
-            obj = getattr(LLM, name, None)
-            if not inspect.isfunction(obj):
-                continue
-            if inspect.getargs(obj.__code__)[0] == command_args:
-                assert name in registry_names, (
-                    f"Command '{name}' is registered with Limnoria but missing from "
-                    f"COMMAND_REGISTRY. Add it to keep help in sync."
-                )
+class TestPluginHelp:
+    def test_it_names_the_commands_and_nothing_else(self, plugin_env) -> None:
+        """Including those from the mixins, and no method that isn't a command."""
+        help_text = plugin_env[0].getPluginHelp()
+        listed = help_text.partition("Commands: ")[2].partition(". Full")[0].split(", ")
+        assert listed == sorted(
+            [
+                "ask",
+                "avatar",
+                "botavatar",
+                "canon",
+                "channels",
+                "draw",
+                "forget",
+                "instruct",
+                "look",
+                "meme",
+                "memories",
+                "model",
+                "names",
+                "remind",
+                "rp",
+                "story",
+                "tz",
+                "usage",
+                "verse",
+                "versecompact",
+                "versedit",
+                "versedump",
+                "verseopt",
+                "versepurge",
+                "who",
+            ]
+        )
 
 
 class TestPatchedDoJoin:
@@ -1053,41 +1026,6 @@ class TestPatchedDoJoin:
         ]
         # Plain MODE <channel> has args=(channel,) — length 1.
         assert any(len(getattr(m, "args", ())) == 1 for m in mode_calls)
-
-
-class TestPluginDoJoinPendingChannels:
-    """Plugin's own doJoin must not add to _pending_channels when WHO is skipped."""
-
-    def test_pending_added_when_who_will_fire(self, plugin_env, mocker: MockerFixture):
-        plugin, mock_irc, _ = plugin_env
-        mock_irc.nick = "testbot"
-        mock_irc.state.capabilities_ack = set()  # no caps → WHO fires
-        plugin._pending_channels.clear()
-        msg = mocker.MagicMock()
-        msg.nick = "testbot"
-        msg.args = ("#test",)
-
-        plugin.doJoin(mock_irc, msg)
-
-        assert "#test" in plugin._pending_channels
-
-    def test_pending_NOT_added_when_who_will_be_skipped(  # noqa: N802
-        self, plugin_env, mocker: MockerFixture
-    ):
-        plugin, mock_irc, _ = plugin_env
-        mock_irc.nick = "testbot"
-        mock_irc.state.capabilities_ack = {"account-tag", "extended-join"}
-        plugin._pending_channels.clear()
-        msg = mocker.MagicMock()
-        msg.nick = "testbot"
-        msg.args = ("#test",)
-
-        plugin.doJoin(mock_irc, msg)
-
-        assert "#test" not in plugin._pending_channels, (
-            "When WHO is skipped, do315 won't fire — the bot must not add to "
-            "_pending_channels or startup notification will never send."
-        )
 
 
 class TestWrapCapabilityGate:

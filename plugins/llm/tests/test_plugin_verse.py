@@ -6,7 +6,6 @@ from typing import TYPE_CHECKING
 
 import pytest
 from llm.identity import Caller, Identity
-from llm.plugin import PreflightResult
 from llm.turn import AssistantResult, Spend
 from llm.verse.upkeep import COMPACTION_MODEL
 
@@ -2127,7 +2126,7 @@ class TestAskOnVerseChannelWithoutOptIn:
             assert name in handlers, name
             payload = json.loads(handlers[name]({}).content)
             assert "error" in payload
-            assert "opt-in" in payload["error"].lower()
+            assert "@verseopt in" in payload["error"].lower()
 
     def test_non_verse_tools_stay_dispatchable_for_a_non_opted_in_speaker(self, env) -> None:
         """Only the verse tools are denied; react, aurora and the rest still run."""
@@ -2393,9 +2392,7 @@ class TestRpCommandGates:
 
     def test_rate_limited_caller_gets_no_turn(self, rp_env, mocker: MockerFixture) -> None:
         plugin, irc, msg, dispatch = rp_env
-        mocker.patch.object(
-            plugin, "_run_preflight", return_value=PreflightResult(True, Caller.from_msg(msg))
-        )
+        mocker.patch.object(plugin, "_admit", return_value=None)
 
         plugin.rp(irc, msg, ["on"])
         plugin.rp(irc, msg, ["Archie kicks the door"])
@@ -2412,13 +2409,13 @@ class TestRpCommandGates:
     )
     def test_on_and_off_toggle_sticky_mode(self, rp_env, toggle, active, reply) -> None:
         plugin, irc, msg, dispatch = rp_env
-        pf = PreflightResult(False, Caller.from_msg(msg))
-        plugin._verse.set_roleplay(pf.caller, not active)
+        caller = Caller.from_msg(msg)
+        plugin._verse.set_roleplay(caller, not active)
 
         plugin.rp(irc, msg, [toggle])
 
         dispatch.assert_not_called()
-        assert plugin._verse.roleplay_active(pf.caller) is active
+        assert plugin._verse.roleplay_active(caller) is active
         assert irc.reply.call_args.args[0].startswith(reply)
 
 

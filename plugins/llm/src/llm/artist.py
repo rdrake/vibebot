@@ -121,12 +121,9 @@ _PICTURE_FRAME = (
 class BlockedAttempt(NamedTuple):
     """One image call the provider refused, superseded by a later attempt.
 
-    The rewrite loop used to swallow these. A refusal a rewrite recovered from
-    left no trace in the returned :class:`ImageResult`, so the usage table
-    booked a two-call turn as one success at the summed price, and the refused
-    prompt -- the only text known to have tripped the filter -- was never
-    written down. Carrying them out lets the accounting layer file one row per
-    provider call.
+    Kept so that usage has a row for each call the provider billed, and so the
+    refused prompt, the only text known to have tripped the filter, is
+    written down.
 
     ``cost`` is that attempt's own billed refusal (see ``_billed_failure_cost``),
     already included in ``ImageResult.cost``; the accounting layer subtracts it

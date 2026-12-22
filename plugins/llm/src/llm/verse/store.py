@@ -1138,8 +1138,7 @@ class VerseStore:
             else:
                 # New / reactivated avatar (or a legacy active avatar that never
                 # had a 'location' attribute): pick or create the starter place.
-                # Pull all active places in Python — small count in early-PR1
-                # use, avoids json_each complexity, and keeps SQL surface small.
+                # A verse has few places, so they are compared here, not in SQL.
                 place_rows = conn.execute(
                     "SELECT id, name, summary, updated_at FROM entities"
                     " WHERE kind = 'place' AND status = 'active'",
