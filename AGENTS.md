@@ -62,7 +62,7 @@ For `plugins/llm/src/llm/`:
 - `statuspage.py`: Atlassian Statuspage v2 model — fetch, strict parse, incident classification, sanitisation, line rendering; deliberately free of Limnoria and `service` imports
 - `redirects.py`: the one urllib opener that refuses redirects; every outbound fetch that carries a key or a checked URL uses it
 - `tracing.py`: per-request trace ids (`request_id` ContextVar, `generate_request_id`, and `TraceFilter`, which prefixes log lines with the id)
-- `verse/`: the verse subsystem (SQLite world store, avatars, aging, compaction, reactions, taste command-line tools, validation); the two-step `@versepurge` lives in `plugin.py`
+- `verse/`: the verse subsystem (SQLite world store, avatars, aging, compaction, validation); the two-step `@versepurge` lives in `plugin.py`
 
 Keep those boundaries intact:
 

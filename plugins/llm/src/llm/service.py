@@ -4959,7 +4959,7 @@ Examples (echo → action_prompt: ""):
 
         # Tag verse turns once (route_profile is a never-reassigned parameter) so
         # the content-bearing returns can mark AssistantResult.was_verse — read by
-        # the plugin's reaction send-hook (see verse/reactions.py).
+        # the plugin to pick the paste style.
         was_verse = route_profile == PROFILE_VERSE
         try:
             # PROFILES.get fallback preserves pre-refactor behavior: unknown

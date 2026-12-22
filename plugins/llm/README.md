@@ -8,7 +8,7 @@ This README covers plugin internals for developers. User and operator documentat
 
 ```
 src/llm/
-├── plugin.py           # IRC protocol layer: command wrappers, routing, doPrivmsg/doTagmsg
+├── plugin.py           # IRC protocol layer: command wrappers, routing, doPrivmsg
 ├── service.py          # Completions, tool loop, sanitization, output shaping, storybook generation
 ├── provider.py         # Stdlib HTTP to Anthropic and xAI: wire formats, prices, errors
 ├── assistant.py        # Tool-using chat profile and tool specs
@@ -37,9 +37,6 @@ src/llm/
     ├── avatar.py       # Verse prompt assembly, tool specs, verse_edit dispatch
     ├── aging.py        # Auto-created entity retirement sweep
     ├── compaction.py   # Daily retention job: old events become a lore digest
-    ├── reactions.py    # IRCv3 reaction capture and reporting
-    ├── taste_mine.py   # Offline CLI: mine style exemplar candidates from logs
-    ├── taste_report.py # Offline CLI: verse landing-rate report
     ├── validation.py   # Payload validation for verse mutations
     └── schema.sql      # Verse store schema
 ```

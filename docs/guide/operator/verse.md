@@ -191,27 +191,7 @@ Editors also get canon edits in-band: when a user holding `llm.verse.edit` trigg
 
 ## Style exemplars
 
-`verseStyleExemplars` holds a short list of curated lines that show the model what good verse output looks like in this channel. The injector enforces a hard budget: at most 5 lines and 600 characters in total, with sanitisation that drops lines mimicking prompt structure. Curate 3 or 4 short lines.
-
-Populate the list offline with the taste miner, which scans channel logs for lines that one designated taste-setter re-pasted or praised. That nick is hard-coded in `taste_mine.py` as a prefix match, so its `_away` and `|away` variants count too, and there is no flag to point it elsewhere. On a channel without that person the miner returns nothing:
-
-```bash
-python -m llm.verse.taste_mine <logfiles...> --verse-dir data/verse --channel "#afternet" --out taste_candidates.md
-```
-
-Review the candidates by hand, then set the survivors as a JSON list on the channel key.
-
-## Measurement
-
-Two signals tell you whether verse output lands:
-
-- **Reactions.** The bot records IRCv3 emoji reactions to its verse lines into `data/verse/reactions.jsonl`. Capture is measurement-only; the bot never replies to a reaction.
-- **Landing-rate report.** The offline `taste_report` CLI counts how often that same taste-setter reacts to verse output, with their own message volume in the same logs as the denominator. Log filenames must carry a `YYYY-MM-DD`; the rest are skipped. Pass `--reactions` to append the explicit thumbs section:
-
-```bash
-python -m llm.verse.taste_report <logfiles...> --verse-dir data/verse --channel "#afternet" \
-    --reactions data/verse/reactions.jsonl
-```
+`verseStyleExemplars` holds a short list of curated lines that show the model what good verse output looks like in this channel. The injector enforces a hard budget: at most 5 lines and 600 characters in total, with sanitisation that drops lines mimicking prompt structure. Curate 3 or 4 short lines and set them as a JSON list on the channel key.
 
 ## Storybook
 
