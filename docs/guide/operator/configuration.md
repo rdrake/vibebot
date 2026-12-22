@@ -135,7 +135,7 @@ The verse is the per-channel world model. See [The verse](verse.md) for concepts
 | `verseTriggerRegex` | channel | `\bverse\b` | Case-insensitive pattern that marks a message as a canon reference, alongside entity mentions. A match grounds the reply in canon and, for an avatar holder, turns it into a prose tale. It does not enter roleplay mode; that needs `@rp`. Empty disables the keyword signal |
 | `verseChatRecordEnabled` | channel | `False` | Let an opted-in avatar's ordinary chat turn call `verse_record`. Off keeps canon growing only during roleplay |
 | `verseRosterMaxChars` | channel | `4000` | Character cap on the canon-roster block in the verse system prompt |
-| `verseStyleExemplars` | channel | `[]` | Curated style exemplars injected into the verse prompt. Populate offline with the taste miner |
+| `verseStyleExemplars` | channel | `[]` | Curated style exemplars injected into the verse prompt. Curate them by hand |
 
 Fixed behaviour: sticky `@rp on` roleplay lapses after 15 minutes without an in-character turn, and each such turn restarts the clock. Compaction runs daily at 03:00 local time, compacts events older than 30 days, and skips verses with fewer than 20 events in total. Auto-created non-player characters (NPCs) retire after 14 days without a mention; pinned entities are exempt. One `verse_record` call names at most 8 actors. IRCv3 emoji reactions to verse lines are captured as an offline approval signal.
 

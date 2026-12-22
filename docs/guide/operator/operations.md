@@ -187,7 +187,7 @@ Everything the bot keeps lives under `~/.config/vibebot/`:
 | `bot.conf` | The Limnoria registry, including the LLM plugin's settings |
 | `conf/` | Limnoria's users, channels, networks and ignores |
 | `data/LLM.db` | Conversations, memories, custom instructions, reminders, scheduled tasks, usage |
-| `data/verse/` | One `.db` file per verse-enabled channel, and `reactions.jsonl` |
+| `data/verse/` | One `.db` file per verse-enabled channel |
 | `data/web/llm/` | `@draw` and `@story` output, while `httpRoot` is empty |
 | `data/` (the rest) | Other Limnoria plugins' data |
 

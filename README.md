@@ -161,9 +161,9 @@ vibebot/
 │   │   └── verse/           # verse world store, avatars, compaction, tooling
 │   └── tests/               # unit + Hypothesis property tests
 ├── plugins/rejoin/          # Rejoin after kicks, bans and forced parts
-├── go/                      # v9 Go rewrite (in progress)
 ├── docs/guide/              # MkDocs source for the published guide
-├── docs/plans/              # Design and implementation plans
+├── docs/adr/                # Decision records: why it is built this way
+├── docs/plans/              # Open notes on known problems
 ├── scripts/                 # Maintenance and compatibility scripts
 ├── bot.conf                 # Local development config (gitignored; create it yourself)
 └── pyproject.toml           # Workspace and tool configuration

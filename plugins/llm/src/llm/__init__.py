@@ -18,12 +18,12 @@ __version__ = "0.1.0"
 for _name in [m for m in list(sys.modules) if m.startswith(__name__ + ".")]:
     del sys.modules[_name]
 
-if not hasattr(__main__, "__file__"):  # pragma: no cover - offline CLI (python -m) only
+if not hasattr(__main__, "__file__"):  # pragma: no cover - no bot, no script
     # supybot i18n.getPluginDir() falls back to sys.modules['__main__'].__file__
-    # when the plugin isn't bot-loaded; under `python -m llm.…` the bootstrap
+    # when the plugin isn't bot-loaded; under `python -c` or a REPL,
     # __main__ has no __file__, raising AttributeError at import. A placeholder
     # lets getPluginDir degrade to the (caught) PluginNotFound path so the
-    # package imports cleanly outside the bot (e.g. the taste_mine CLI).
+    # package imports cleanly outside the bot (a REPL, a one-liner).
     __main__.__file__ = "<llm-standalone>"
 
 from . import config, plugin  # noqa: E402  (must follow the submodule purge)

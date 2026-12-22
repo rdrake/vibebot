@@ -1,7 +1,7 @@
 """Build the bundled meme catalog: templates.json + one JPEG per template.
 
 Inputs are the working files of the template harvest (see
-docs/plans/2026-10-13-meme-templater.md), none of which are committed:
+docs/adr/0010-draw-memes-in-the-plugin.md), none of which are committed:
 
 - a memegen checkout (its templates/<id>/config.yml + default.*: hand-made
   layouts, kept as they are);

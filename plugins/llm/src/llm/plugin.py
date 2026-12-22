@@ -91,7 +91,6 @@ from .usertz import (
     offset_from_ctcp_time,
     parse_zone,
 )
-from .verse import reactions
 from .verse.aging import AgingOutcome
 from .verse.avatar import (
     _VerseToolResult,
@@ -1020,7 +1019,7 @@ class LLM(callbacks.Plugin):
             )
 
         # Global concurrency cap for all LLM I/O. See
-        # docs/plans/2026-05-06-async-llm-concurrency.md
+        # docs/adr/0001-threads-and-one-cap-on-model-calls.md
         self._llm_executor = LLMExecutor(
             max_concurrency=_MAX_CONCURRENT_LLM_CALLS,
             log=self.log,
@@ -1107,11 +1106,6 @@ class LLM(callbacks.Plugin):
         # hand one single-use token to every caller waiting on the same key.
         self._filehost_token_lock = threading.Lock()
         self._bot_avatar_lock = threading.Lock()
-
-        # Recency-attributed verse reaction signal (see verse/reactions.py).
-        # Last verse line the bot said per (network, channel); read by doTagmsg.
-        self._last_bot_line: dict[tuple[str, str], dict] = {}
-        self._reaction_log_lock = threading.Lock()
 
         # Per-channel VerseStore cache (keyed by channel name).
         self._verse_stores: dict[str, VerseStore] = {}
@@ -3429,48 +3423,6 @@ class LLM(callbacks.Plugin):
                 window,
             )
         return blocked
-
-    def doTagmsg(self, irc: callbacks.Irc, msg: IrcMsg) -> None:  # noqa: N802
-        """Capture inbound IRCv3 emoji reactions (+draft/react) to verse lines.
-
-        Recency-attributed, measurement only (no reply). Fully exception-isolated
-        so a capture bug can never disturb the IRC event loop. See verse/reactions.py.
-        """
-        try:
-            server_tags = getattr(msg, "server_tags", None) or {}
-            react_emoji = server_tags.get("+draft/react")
-            if not react_emoji:
-                return
-            if ircutils.strEqual(msg.nick, irc.nick):  # never count the bot's own reactions
-                return
-            channel = msg.channel or (msg.args[0] if msg.args else "")
-            if not channel or not channel.startswith(("#", "&")):
-                return
-            with self._irc_send_lock:
-                last = self._last_bot_line.get((irc.network, ircutils.toLower(channel)))
-            event = reactions.process_reaction(
-                react_emoji=react_emoji,
-                reactor=msg.nick,
-                channel=channel,
-                network=irc.network,
-                target_msgid=_reply_parent(server_tags) or None,
-                last_bot_line=last,
-                now=time.time(),
-                capture_enabled=True,
-            )
-            if event is not None:
-                self._append_reaction_event(event)
-        except Exception:
-            self.log.exception("doTagmsg reaction capture failed")
-
-    def _append_reaction_event(self, event: dict) -> None:
-        """Append one reaction event to <data>/verse/reactions.jsonl (thread-safe)."""
-        base = Path(conf.supybot.directories.data()) / "verse"
-        path = base / "reactions.jsonl"
-        with self._reaction_log_lock:
-            base.mkdir(parents=True, exist_ok=True)
-            with path.open("a", encoding="utf-8") as fh:
-                fh.write(reactions.event_to_jsonl(event) + "\n")
 
     def doJoin(self, irc: callbacks.Irc, msg: IrcMsg) -> None:  # noqa: N802
         """Track channels the bot is joining for startup notification.
@@ -5872,20 +5824,6 @@ class LLM(callbacks.Plugin):
             irc.queueBatch(batch)
         return True
 
-    def _record_last_verse_line(self, irc: callbacks.Irc, channel: str, text: str, result) -> None:
-        """Remember the bot's last VERSE line per (network, channel) for reaction
-        attribution. No-op for non-verse turns. Never disturbs the reply path."""
-        if not getattr(result, "was_verse", False):
-            return
-        try:
-            with self._irc_send_lock:
-                self._last_bot_line[(irc.network, ircutils.toLower(channel))] = {
-                    "text": text,
-                    "ts": time.time(),
-                }
-        except Exception:
-            self.log.exception("last_bot_line store failed")
-
     def _dispatch_assistant_reply(
         self,
         irc: callbacks.Irc,
@@ -6001,10 +5939,8 @@ class LLM(callbacks.Plugin):
                 irc, ircmsgs.action(target, ircutils.safeArgument(action_line))
             ):
                 return response, False
-            self._record_last_verse_line(irc, channel, action_text, result)
             return f"* {irc.nick} {action_text}", True
 
-        display_response = f"{lead}{response}"
         self.log.info("replying to %s/%s", channel, nick)
         # Verse scenes that overflow to a paste render with the storybook
         # parchment theme — they're stories, not Q&A answers.
@@ -6012,7 +5948,6 @@ class LLM(callbacks.Plugin):
             irc, msg, response, prefixNick=False, style=style, icons=icons
         ):
             return response, False
-        self._record_last_verse_line(irc, channel, display_response, result)
         return response, True
 
     def _reply_and_book(

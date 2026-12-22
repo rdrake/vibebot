@@ -62,7 +62,7 @@ For `plugins/llm/src/llm/`:
 - `statuspage.py`: Atlassian Statuspage v2 model — fetch, strict parse, incident classification, sanitisation, line rendering; deliberately free of Limnoria and `service` imports
 - `redirects.py`: the one urllib opener that refuses redirects; every outbound fetch that carries a key or a checked URL uses it
 - `tracing.py`: per-request trace ids (`request_id` ContextVar, `generate_request_id`, and `TraceFilter`, which prefixes log lines with the id)
-- `verse/`: the verse subsystem (SQLite world store, avatars, aging, compaction, reactions, taste command-line tools, validation); the two-step `@versepurge` lives in `plugin.py`
+- `verse/`: the verse subsystem (SQLite world store, avatars, aging, compaction, validation); the two-step `@versepurge` lives in `plugin.py`
 
 Keep those boundaries intact:
 
@@ -121,7 +121,8 @@ Keep those boundaries intact:
 - `plugins/llm/src/llm/executor.py`: global LLM concurrency gate; the cap is `_MAX_CONCURRENT_LLM_CALLS` in `plugin.py`
 - `plugins/rejoin/src/rejoin/`: rejoin-after-kick/ban/part plugin
 - `mkdocs.yml` and `docs/guide/`: published guide source
-- `docs/plans/`: design and implementation plans; shipped plans move to `docs/plans/archive/`. Check the active list in [`docs/plans/README.md`](docs/plans/README.md) before starting work on a subsystem — it is where open follow-ups that are waiting on production traffic are parked, and the measurement they are waiting for is easy to do accidentally and then lose.
+- `docs/adr/`: decision records, one page each, on why the code is the way it is. Read the ones that touch your area before changing its design, and add one when you settle something a reader couldn't work out from the code
+- `docs/plans/`: open notes on known problems; check [`docs/plans/README.md`](docs/plans/README.md) before starting work on a subsystem
 
 ## Agent skills
 
@@ -135,8 +136,4 @@ The five default labels are used as-is: `needs-triage`, `needs-info`, `ready-for
 
 ### Domain docs
 
-Single-context: `GLOSSARY.md` and `docs/adr/` at the repo root (`docs/adr/` is created when the first decision is recorded). See `docs/agents/domain.md`.
-
-## Go rewrite (v9)
-
-The Go rewrite lives in `go/` with its own Makefile: build and test with `cd go && make all`. Specs and plans live under `docs/superpowers/`. The Python tree in `plugins/` remains the production bot.
+Single-context: `GLOSSARY.md` and `docs/adr/` at the repo root. See `docs/agents/domain.md`.

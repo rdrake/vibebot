@@ -165,7 +165,7 @@ class TestVerseAutoEntityKeys:
 
 
 class TestVerseStyleExemplars:
-    """registry.Json channel key for fc42 taste exemplars."""
+    """registry.Json channel key for verse style exemplars."""
 
     def test_verse_style_exemplars_json_roundtrips_quote_laden(self) -> None:
         """Strings with quotes and dashes survive the bot.conf read path."""
