@@ -19,6 +19,7 @@ from supybot.i18n import PluginInternationalization
 
 from . import meme, meme_render, meme_topics
 from .assistant import ToolResult
+from .pictures import download
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -329,7 +330,7 @@ class MemeMaker:
         """
         source: Path | bytes | None = template.image
         if template.background:
-            fetched = self._host.llm_service._download_image_bytes(template.background)
+            fetched = download(template.background, log=self._host.log)
             if fetched is None:
                 return None, _("Could not fetch that image.")
             source = fetched[0]
@@ -349,7 +350,7 @@ class MemeMaker:
         except Exception:
             self._host.log.exception("meme: render failed for %s", template.id)
             return None, _("Could not draw that meme.")
-        hosted = self._host.llm_service._save_image_bytes(png, "png")
+        hosted = self._host.llm_service.web.save_image(png, "png")
         return (hosted, "") if hosted else (None, _("Could not save that meme."))
 
     def _slot_pictures(

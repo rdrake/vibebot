@@ -31,7 +31,7 @@ from llm.turn import REFUSAL_FALLBACK_MODEL
 
 from .conftest import make_completion_response, make_tool_call
 
-# The two hosts _save_image_bytes can publish to: the upload service and the
+# The two hosts save_image can publish to: the upload service and the
 # local HTTP root it falls back to.
 OWN_HOSTS = frozenset({"irc.rdrake.org", "paste.boxlabs.uk"})
 

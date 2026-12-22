@@ -976,7 +976,7 @@ class LLM(callbacks.Plugin):
     def _run_file_cleanup(self) -> None:
         """Scheduled cleanup of old generated files."""
         try:
-            self.llm_service.run_scheduled_cleanup()
+            self.llm_service.web.clean_up()
             self.log.debug("Scheduled file cleanup completed")
         except Exception as e:
             self.log.error("Scheduled file cleanup failed: %s", e)
@@ -5475,7 +5475,7 @@ class LLM(callbacks.Plugin):
         # if the pastebin write fails (e.g. http server not configured).
         body = json.dumps(dump, indent=2)
         markdown_body = f"# versedump {channel}\n\n```json\n{body}\n```\n"
-        url = self.llm_service.save_markdown_to_http(markdown_body)
+        url = self.llm_service.web.save_page(markdown_body)
         if url:
             irc.reply(
                 f"versedump {channel}: {url}",

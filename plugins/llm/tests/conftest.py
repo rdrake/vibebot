@@ -960,7 +960,7 @@ class StatusHarness:
         self.host = mocker.MagicMock()
         self.host.registryValue = self._registry_value
         self.host._llm_executor.closing = False
-        self.host.llm_service._resolves_to_public.return_value = True
+        mocker.patch("llm.status_monitor.resolves_to_public", return_value=True)
         self.host.llm_service.sanitize_output.side_effect = lambda text: text or ""
         self.rewrite = self.host.llm_service.status_announce_completion
         self.rewrite.return_value = None

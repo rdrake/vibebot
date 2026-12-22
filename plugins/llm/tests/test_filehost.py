@@ -8,6 +8,7 @@ paste.boxlabs.uk sent a logged-in client on 2026-11-05: a one-line
 from __future__ import annotations
 
 import http.server
+import re
 import threading
 from typing import TYPE_CHECKING, ClassVar
 
@@ -25,7 +26,7 @@ if TYPE_CHECKING:
 
 ENDPOINT = "https://paste.boxlabs.uk/filehost"
 LINK = "https://paste.boxlabs.uk/filehost/LcznV0hJYMGeojXa81XYxe.png"
-# Not a PNG header, so _save_image_bytes sends these bytes as they are.
+# Not a PNG header, so save_image sends these bytes as they are.
 IMAGE = b"\xff\xd8\xffjpeg bytes"
 
 
@@ -195,14 +196,14 @@ class TestSavingAnImage:
             httpRoot=str(tmp_path), httpUrlBase="https://example.com/llm", timeout=30
         )
         # The local test host is loopback, which the real check rightly refuses.
-        mocker.patch("llm.service.validate_external_url", return_value=True)
-        mocker.patch.object(service, "_resolves_to_public", return_value=True)
+        mocker.patch("llm.webroot.validate_external_url", return_value=True)
+        mocker.patch("llm.webroot.resolves_to_public", return_value=True)
         plugin.filehost_token = lambda _endpoint: "a.b.c"
         return service
 
     def _save(self, service, url: str) -> str:
         service.plugin.filehost_endpoint = lambda: url
-        return service._save_image_bytes(IMAGE, "jpg")
+        return service.web.save_image(IMAGE, "jpg")
 
     def test_the_file_goes_up_raw_with_the_token_as_bearer(self, service, host, tmp_path) -> None:
         assert self._save(service, f"{host}/ok") == f"{host}/filehost/abc.jpg"
@@ -235,7 +236,7 @@ class TestSavingAnImage:
         assert self._save(service, f"{host}{path}").startswith("https://example.com/llm/img_")
 
     def test_a_refusal_logs_the_hosts_reason(self, service, host, mocker: MockerFixture) -> None:
-        log = mocker.patch.object(service, "log")
+        log = mocker.patch.object(service.web, "_log")
         self._save(service, f"{host}/replayed")
         assert "already been used" in log.warning.call_args[0][3]
 
@@ -260,7 +261,7 @@ class TestAnUnsafeHost:
         token = mocker.Mock()
         plugin.filehost_token = token
 
-        service._save_image_bytes(IMAGE, "jpg")
+        service.web.save_image(IMAGE, "jpg")
 
         token.assert_not_called()
 
@@ -273,34 +274,41 @@ class TestAnUnsafeHost:
         token = mocker.Mock()
         plugin.filehost_token = token
 
-        service._save_image_bytes(IMAGE, "jpg")
+        service.web.save_image(IMAGE, "jpg")
 
         token.assert_not_called()
 
 
 class TestHostCountsAsOurs:
     @pytest.fixture
-    def service(self, make_service):
-        service, plugin = make_service(httpUrlBase="https://bot.example/llm")
+    def service(self, make_service, tmp_path):
+        service, plugin = make_service(
+            httpRoot=str(tmp_path), httpUrlBase="https://bot.example/llm"
+        )
         plugin.filehost_endpoint = lambda: ENDPOINT
         return service
 
     def test_for_the_fabrication_guard(self, service) -> None:
-        assert service.own_image_hosts() == {"paste.boxlabs.uk", "bot.example"}
+        assert service.web.image_hosts() == {"paste.boxlabs.uk", "bot.example"}
 
-    def test_pages_keep_its_illustrations_and_drop_other_images(self, service) -> None:
-        html = f'<img src="{LINK}"><img src="img_local.png"><img src="https://evil.example/x.png">'
-        assert service._restrict_img_srcs(html, "https://bot.example/llm") == (
-            f'<img src="{LINK}"><img src="img_local.png">'
+    def _page(self, service, tmp_path, markdown: str) -> str:
+        url = service.web.save_page(markdown, title="t")
+        return (tmp_path / url.rsplit("/", 1)[1]).read_text()
+
+    def test_pages_keep_its_illustrations_and_drop_other_images(self, service, tmp_path) -> None:
+        page = self._page(
+            service,
+            tmp_path,
+            f"![a]({LINK}) ![b](img_local.png) ![c](https://evil.example/x.png)",
         )
+        assert re.findall(r'src="([^"]+\.png)"', page) == [LINK, "img_local.png"]
 
-    def test_pages_drop_its_images_when_the_network_has_no_host(self, service) -> None:
+    def test_pages_drop_its_images_when_the_network_has_no_host(self, service, tmp_path) -> None:
         service.plugin.filehost_endpoint = lambda: None
-        html = f'<img src="{LINK}">'
-        assert service._restrict_img_srcs(html, "https://bot.example/llm") == ""
+        assert LINK not in self._page(service, tmp_path, f"![a]({LINK})")
 
     def test_pages_embed_its_links_absolutely(self, service) -> None:
-        assert service._page_image_ref(LINK) == LINK
+        assert service.web.image_ref(LINK) == LINK
 
 
 class TestGuardsAcceptItsLinks:

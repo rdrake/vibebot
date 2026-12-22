@@ -21,7 +21,7 @@ from urllib.parse import urlparse
 
 from . import delivery, statuspage
 from .polling import Poller
-from .safe_fetch import validate_external_url
+from .safe_fetch import resolves_to_public, validate_external_url
 
 if TYPE_CHECKING:
     from .executor import LLMExecutor
@@ -263,7 +263,7 @@ class StatusPages:
             etag=cached.etag if cached else None,
             modified=cached.modified if cached else None,
             validate=validate_external_url,
-            resolves_public=self._host.llm_service._resolves_to_public,
+            resolves_public=resolves_to_public,
         )
         now = time.time()
         if result.not_modified:
@@ -309,7 +309,7 @@ class StatusPages:
                     source,
                     timeout=self._timeout(deadline),
                     validate=validate_external_url,
-                    resolves_public=self._host.llm_service._resolves_to_public,
+                    resolves_public=resolves_to_public,
                 )
                 self.history_cache[source] = statuspage.parse_incidents(result.payload)
                 self.history_at[source] = now

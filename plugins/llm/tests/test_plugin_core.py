@@ -1132,7 +1132,7 @@ class TestRunFileCleanup:
         mocker.patch.object(LLM, "__init__", lambda self, irc: None)
         plugin = LLM.__new__(LLM)
         plugin.llm_service = mocker.MagicMock()
-        plugin.llm_service.run_scheduled_cleanup.side_effect = Exception("test error")
+        plugin.llm_service.web.clean_up.side_effect = Exception("test error")
         plugin.log = mocker.MagicMock()
 
         # Should not raise
@@ -2243,11 +2243,11 @@ class TestChatProfileBridgeWiring:
         plugin.llm_service.detect_images.return_value = []
         plugin.llm_service.assistant_completion.return_value = self._make_assistant_result()
 
-        plugin.llm_service.save_markdown_to_http.return_value = "http://h/a.html"
+        plugin.llm_service.web.save_page.return_value = "http://h/a.html"
 
         plugin.ask(mock_irc, mock_msg, ["hello"])
 
-        saved = plugin.llm_service.save_markdown_to_http.call_args
+        saved = plugin.llm_service.web.save_page.call_args
         return mock_irc.reply.call_args[0][0], saved[0][0] if saved else None
 
     def test_no_bridge_debug_footer_unless_the_channel_opts_in(

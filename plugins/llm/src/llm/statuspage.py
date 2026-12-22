@@ -852,7 +852,7 @@ def _fetch_json(
 
     ``validate`` and ``resolves_public`` are injected so this function stays
     testable without network; the plugin passes ``validate_external_url`` and
-    ``LLMService._resolves_to_public``. Guard order matters: both checks run
+    ``resolves_to_public``. Guard order matters: both checks run
     before any socket is opened.
 
     Raises FetchError on any refusal or failure. A 304 returns

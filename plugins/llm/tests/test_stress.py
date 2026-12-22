@@ -447,7 +447,7 @@ class TestHighVolumeFileOperations:
             try:
                 # Create unique "image" data
                 data = f"FAKE_IMAGE_DATA_{image_id}".encode()
-                url = service._save_image_bytes(data, "png")
+                url = service.web.save_image(data, "png")
                 if url:
                     with lock:
                         urls.append(url)

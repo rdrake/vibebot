@@ -22,7 +22,7 @@ from urllib.parse import urlparse
 
 from supybot.i18n import PluginInternationalization
 
-from . import provider
+from . import pictures, provider
 from .assistant import AssistantToolExecutor, ToolResult, get_tools_for_profile
 from .context import Role
 from .profile import PROFILE_CHAT, PROFILE_VERSE, PROFILES
@@ -607,7 +607,7 @@ class AssistantTurn:
         # the system prompt cacheable across users.
         return service._build_messages(
             request.prompt,
-            service._filter_images(request.images),
+            self._usable_images(),
             history=past.history,
             channel_history=past.channel_history,
             system_prompt=system_prompt_for(request),
@@ -616,6 +616,13 @@ class AssistantTurn:
             memories=request.memories,
             user_instruction=request.user_instruction,
         )
+
+    def _usable_images(self) -> list[str]:
+        images = self._request.images or []
+        usable = [url for url in images if pictures.is_image_url(url)]
+        if len(usable) != len(images):
+            self._log.warning("Filtered out %i invalid image URLs", len(images) - len(usable))
+        return usable
 
     def _log_history_strip(self, past: CleanHistory) -> None:
         """One line per turn that removed poisoned history; silent otherwise.
@@ -834,7 +841,7 @@ class AssistantTurn:
         unminted = unminted_image_urls(
             content,
             self._minted_urls,
-            self._service.own_image_hosts(),
+            self._service.web.image_hosts(),
             input_text(self._messages),
         )
         # Forced only when the tool is on offer: naming one the request does

@@ -85,7 +85,7 @@ class TestDeliveryLine:
         """GIVEN a result too long for one line WHEN the pastebin
         save fails THEN the whole collapsed line goes out, not a bare teaser."""
         mocker.patch.object(plugin.delivery, "line_budget", return_value=100)
-        plugin.llm_service.save_markdown_to_http.return_value = None
+        plugin.llm_service.web.save_page.return_value = None
         content = "first part of the answer\n" + "word " * 40
 
         line = plugin.delivery.unattended_line("alice", content, "#test")
@@ -96,7 +96,7 @@ class TestDeliveryLine:
         """GIVEN a result too long for one line WHEN it is saved THEN the line
         carries the link and fits the budget."""
         mocker.patch.object(plugin.delivery, "line_budget", return_value=200)
-        plugin.llm_service.save_markdown_to_http.return_value = "http://h/a.html"
+        plugin.llm_service.web.save_page.return_value = "http://h/a.html"
         content = "\n\n".join(f"Paragraph {i}: " + "word " * 60 for i in range(6))
 
         line = plugin.delivery.unattended_line("alice", content, "#test")

@@ -217,7 +217,7 @@ def test_service_price_lookup_is_used_for_successful_generations(
         httpUrlBase="https://example.com/llm",
     )
     mocker.patch("llm.service.provider.draw", return_value=_picture())
-    mocker.patch.object(service, "_save_image_bytes", return_value=SAVED)
+    mocker.patch.object(service.web, "save_image", return_value=SAVED)
 
     result = service.image_generation("a party")
 
@@ -257,7 +257,7 @@ class TestRefusedAttemptsSurviveTheRewriteLoop:
             "llm.service.provider.chat",
             return_value=make_completion_response("something milder"),
         )
-        mocker.patch.object(service, "_save_image_bytes", return_value=SAVED)
+        mocker.patch.object(service.web, "save_image", return_value=SAVED)
 
         result = service.image_generation("bunga bunga party")
 
@@ -317,7 +317,7 @@ class TestRefusedAttemptsSurviveTheRewriteLoop:
             "llm.service.provider.chat",
             return_value=make_completion_response("something milder"),
         )
-        mocker.patch.object(service, "_save_image_bytes", return_value=SAVED)
+        mocker.patch.object(service.web, "save_image", return_value=SAVED)
 
         result = service.image_generation("bunga bunga party")
 
