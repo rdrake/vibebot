@@ -1,15 +1,9 @@
 """Tests for the history-strip instrument.
 
-The strips were the unmeasured half of the guard stack. Every retry logs a
-line; the strips ran silently on every turn, so the only visible evidence of
-self-imitation was the fraction that survived as far as the retry path. On
-2026-08-01 a five-hour run of poisoned replies in #afternet produced exactly
-ONE guard-fire line, which made the load look negligible when it was not — and
-a six-month log analysis could measure retries per model but not strips.
-
-``history_strip`` closes that gap. These tests pin the two things that make it
-trustworthy: that counting cannot change what the model sees, and that the
-line only appears when something was actually removed.
+A strip changes what the model sees without a trace in the reply, so the log line
+is the only way to tell whether one still does anything. These tests pin that
+counting cannot change the history, and that the line appears only when
+something was removed.
 """
 
 from __future__ import annotations
@@ -23,7 +17,7 @@ from llm.service import LLMService
 from .conftest import make_completion_response
 
 LOGGER = "supybot.plugins.LLM.service"
-POISON = "Tool's still choking on the request."
+POISON = "Image generation failed."
 
 
 class TestCountedStrip:
@@ -113,7 +107,7 @@ class TestHistoryStripLine:
         lines = [ln for ln in caplog.text.splitlines() if "history_strip" in ln]
         assert len(lines) == 1, caplog.text
         line = lines[0]
-        assert "tool_complaint=1" in line
+        assert "image_failure=1" in line
         assert "removed=1" in line
         assert "channel=#afternet" in line
         assert "route=chat" in line
@@ -132,7 +126,7 @@ class TestHistoryStripLine:
                 mocker,
                 history=[
                     {"role": "assistant", "content": POISON},
-                    {"role": "assistant", "content": "The tool's fucked."},
+                    {"role": "assistant", "content": "The picture was rejected."},
                     {"role": "assistant", "content": "Bacon it is."},
                 ],
             )
@@ -152,4 +146,4 @@ class TestHistoryStripLine:
                 channel_history=[{"role": "assistant", "content": POISON}],
             )
         line = next(ln for ln in caplog.text.splitlines() if "history_strip" in ln)
-        assert "tool_complaint=2" in line
+        assert "image_failure=2" in line

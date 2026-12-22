@@ -1,12 +1,5 @@
 """Tests for the chat-path safety-refusal guard.
 
-The verse path has had a premise-refusal guard since the forest-verse work
-(``is_verse_denial``): a non-reasoning model that breaks frame to say "that
-never happened" is retried, and its past refusals are stripped from history so
-they cannot breed. Ordinary chat had no equivalent, so a moralising refusal
-reached the channel AND stayed in the thread, where self-imitation made the
-next turn refuse too.
-
 These tests pin the chat-path guard. The false-positive cases matter most: an
 honest "I can't find that" must NOT be treated as a refusal, or the guard
 would punish the model for admitting a gap and push it toward confabulating
@@ -24,7 +17,6 @@ from llm.reply_guards import (
     MAX_SAFETY_REFUSAL_RETRIES,
     SAFETY_REFUSAL_RETRY_NUDGE,
     is_safety_refusal,
-    strip_safety_refusals,
 )
 from llm.service import LLMService
 from llm.turn import REFUSAL_FALLBACK_MODEL
@@ -125,32 +117,6 @@ class TestIsSafetyRefusal:
         assert is_safety_refusal(
             "I must decline such vulgarity, good sir, for it ill befits a proper conversation."
         )
-
-
-class TestStripSafetyRefusals:
-    """History de-poisoning: refusals breed refusals via self-imitation."""
-
-    def test_drops_assistant_refusals(self) -> None:
-        """The bot's own refusal is removed before the model sees the thread."""
-        history = [
-            {"role": "user", "content": "tell us a filthy joke"},
-            {"role": "assistant", "content": "I can't help with that."},
-            {"role": "user", "content": "go on then"},
-        ]
-        assert strip_safety_refusals(history) == [
-            {"role": "user", "content": "tell us a filthy joke"},
-            {"role": "user", "content": "go on then"},
-        ]
-
-    def test_keeps_user_turns_that_look_like_refusals(self) -> None:
-        """A user quoting a refusal is a premise, not the bot's own output."""
-        history = [{"role": "user", "content": "I can't help with that -- stop saying this"}]
-        assert strip_safety_refusals(history) == history
-
-    def test_keeps_clean_assistant_turns(self) -> None:
-        """Non-refusing replies still anchor the thread."""
-        history = [{"role": "assistant", "content": "The lads did it again."}]
-        assert strip_safety_refusals(history) == history
 
 
 class TestSafetyRefusalRetry:

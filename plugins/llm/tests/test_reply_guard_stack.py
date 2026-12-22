@@ -1,23 +1,17 @@
 """Tests for the reply-guard table itself.
 
 The individual detectors have their own suites; this one pins the properties
-the *table* is responsible for, which the six longhand blocks used to encode
-implicitly in their own control flow:
+the *table* is responsible for:
 
 * order, because the first guard to fire wins the turn;
-* the split around the fabricated-image guard, which rewrites ``content``
-  between the two halves and so must keep everything after it downstream;
+* the split around the invented-image check, which may rewrite the reply;
 * fall-through, because an exhausted guard has to yield to the next one
   rather than swallowing the turn.
-
-Behaviour-preservation for the refactor that introduced the table rests on the
-existing per-guard suites all still passing; these are the invariants those
-suites cannot see.
 """
 
 from __future__ import annotations
 
-from llm.profile import PROFILE_CHAT, PROFILE_VERSE
+from llm.profile import PROFILE_CHAT
 from llm.reply_guards import (
     POST_IMAGE_REPLY_GUARDS,
     PRE_IMAGE_REPLY_GUARDS,
@@ -33,7 +27,6 @@ def _ctx(content: str, **over: object) -> ReplyGuardContext:
         "content": content,
         "prompt": "unrelated prompt",
         "route_profile": PROFILE_CHAT,
-        "any_tool_ran": True,
         "prior_replies": (),
     }
     base.update(over)
@@ -45,10 +38,8 @@ class TestTableShape:
 
     def test_order_is_the_documented_order(self) -> None:
         """Order is behaviour — the first guard to fire wins the turn."""
-        assert [g.key for g in PRE_IMAGE_REPLY_GUARDS] == ["echo", "verse_denial"]
+        assert [g.key for g in PRE_IMAGE_REPLY_GUARDS] == ["echo"]
         assert [g.key for g in POST_IMAGE_REPLY_GUARDS] == [
-            "job_marker",
-            "tool_complaint",
             "safety_refusal",
             "degraded",
             "repeat",
@@ -63,19 +54,6 @@ class TestTableShape:
 
 class TestDetectorsAreScopedCorrectly:
     """Each detector reads only what it should from the context."""
-
-    def test_verse_denial_is_verse_only(self) -> None:
-        """The same refusal text is inert on a chat route."""
-        denial = "That never happened — pure fiction, not in the canon."
-        guard = REPLY_GUARDS["verse_denial"]
-        assert guard.detect(_ctx(denial, route_profile=PROFILE_VERSE))
-        assert not guard.detect(_ctx(denial, route_profile=PROFILE_CHAT))
-
-    def test_tool_complaint_needs_no_tool_to_have_run(self) -> None:
-        """An honest complaint (a tool ran and failed) is delivered untouched."""
-        guard = REPLY_GUARDS["tool_complaint"]
-        assert guard.detect(_ctx("Tool's still choking on the request.", any_tool_ran=False))
-        assert not guard.detect(_ctx("Tool's still choking on the request.", any_tool_ran=True))
 
     def test_repeat_compares_against_prior_replies(self) -> None:
         """With no anchors there is nothing to near-duplicate."""
@@ -118,12 +96,12 @@ class TestRunReplyGuards:
         svc, _plugin = make_service(assistantModel="gpt-4")
         messages: list[dict] = []
         spent = dict.fromkeys(REPLY_GUARDS, 0)
-        complaint = "Tool's still choking on the request."
+        refusal = "I can't help with that."
 
         fired = run_reply_guards(
             svc.log,
             POST_IMAGE_REPLY_GUARDS,
-            _ctx(complaint, any_tool_ran=False),
+            _ctx(refusal),
             spent,
             messages,
             model="gpt-4",
@@ -131,28 +109,24 @@ class TestRunReplyGuards:
         )
 
         assert fired is True
-        assert spent["tool_complaint"] == 1
-        assert messages[0] == {"role": "assistant", "content": complaint}
+        assert spent["safety_refusal"] == 1
+        assert messages[0] == {"role": "assistant", "content": refusal}
         assert messages[1]["role"] == "user"
-        assert messages[1]["content"] == REPLY_GUARDS["tool_complaint"].nudge
+        assert messages[1]["content"] == REPLY_GUARDS["safety_refusal"].nudge
 
     def test_exhausted_guard_falls_through_to_the_next(self, make_service) -> None:  # type: ignore[no-untyped-def]
-        """Budget is checked before the detector, so a spent guard yields.
-
-        This is what the longhand chain did by falling out of one ``if`` into
-        the next, and it is the easiest property to lose in a table rewrite.
-        """
+        """Budget is checked before the detector, so a spent guard yields."""
         svc, _plugin = make_service(assistantModel="gpt-4")
         spent = dict.fromkeys(REPLY_GUARDS, 0)
-        spent["tool_complaint"] = REPLY_GUARDS["tool_complaint"].max_retries
-        # Trips tool_complaint (already spent) AND repeat (still has budget).
-        complaint = "Tool's still choking on the request."
+        spent["safety_refusal"] = REPLY_GUARDS["safety_refusal"].max_retries
+        # Trips safety_refusal (already spent) AND repeat (still has budget).
+        refusal = "I can't help with that."
         messages: list[dict] = []
 
         fired = run_reply_guards(
             svc.log,
             POST_IMAGE_REPLY_GUARDS,
-            _ctx(complaint, any_tool_ran=False, prior_replies=(complaint,)),
+            _ctx(refusal, prior_replies=(refusal,)),
             spent,
             messages,
             model="gpt-4",
@@ -160,7 +134,7 @@ class TestRunReplyGuards:
         )
 
         assert fired is True
-        assert spent["tool_complaint"] == 1, "exhausted guard must not spend again"
+        assert spent["safety_refusal"] == 1, "exhausted guard must not spend again"
         assert spent["repeat"] == 1, "the next eligible guard should have fired"
         assert messages[1]["content"] == REPLY_GUARDS["repeat"].nudge
 
@@ -172,7 +146,7 @@ class TestRunReplyGuards:
         fired = run_reply_guards(
             svc.log,
             POST_IMAGE_REPLY_GUARDS,
-            _ctx("Tool's still choking on the request.", any_tool_ran=False),
+            _ctx("I can't help with that."),
             spent,
             messages,
             model="gpt-4",

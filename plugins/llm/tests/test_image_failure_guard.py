@@ -11,11 +11,9 @@ Observed in #afternet on 2026-08-01. "draw a tit" was content-moderated by xAI
 identical sentence at ``tool_calls=0`` -- the image API was never contacted, so
 image generation looked broken when only the first prompt ever was.
 
-None of the sibling guards catch it, each for its own structural reason, so the
-regression tests below pin that gap as much as they pin the new guard:
-``is_safety_refusal`` deliberately excludes image refusals,
-``strip_repeated_replies`` never judges a reply under its distinct-word floor,
-and ``strip_degraded`` needs a long passage.
+The other guards miss it, each for its own reason, and the tests below pin that
+too: ``is_safety_refusal`` leaves image refusals out, and a line said once is
+not a repeat.
 """
 
 from __future__ import annotations

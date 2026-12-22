@@ -258,8 +258,7 @@ The daily pass's log line also reports aging: `aged N entities (kept M)` counts 
 
 Verse output runs through guards that keep long-form roleplay from degrading:
 
-- **Denial retry.** Some non-reasoning models refuse fictional premises. A detected refusal triggers one retry with a corrective nudge, and past refusals are stripped from the history each turn so they cannot become self-reinforcing.
-- **Degradation detection.** One retry when a reply collapses into run-on or looping text: over 90 words per sentence, or under 22% unique words, judged only on replies of 150 words or more. The collapsed turn is stripped from history so it cannot seed the next one. This guard is not verse-specific; it runs on every route.
+- **Degradation detection.** One retry when a reply collapses into run-on or looping text: over 90 words per sentence, or under 22% unique words, judged only on replies of 150 words or more. This guard is not verse-specific; it runs on every route.
 - **Repeat stripping.** The bot's own near-duplicate replies are dropped from verse history too, so a stuck phrase cannot re-imitate itself.
 - **History window.** Verse history is trimmed to the 10 most recent messages, which limits self-imitation drift.
 
