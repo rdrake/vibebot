@@ -34,6 +34,8 @@ src/llm/
 ├── irc_lookup.py       # Sends those queries; the irc_lookup tool
 ├── reminders.py        # Sets, lists and cancels reminders; the reminder tools
 ├── agenda_runner.py    # The one scheduler wakeup: fires whatever is due
+├── scheduled_tasks.py  # An @ask that runs later, once or on a repeat
+├── unattended.py       # Model turns nobody is waiting on
 ├── client_clock.py     # A user's time zone, stored or asked of their client
 ├── github.py           # Reads GitHub links through GitHub's public API
 ├── spaceweather.py     # Space-weather feeds, parsing and astronomy

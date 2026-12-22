@@ -33,6 +33,7 @@ if TYPE_CHECKING:
     from .delivery import Delivery
     from .executor import LLMExecutor
     from .persistence import LLMDatabase, ReminderRow, ScheduledLlmTaskRow
+    from .scheduled_tasks import ScheduledTasks
     from .service import LLMService
 
 _ = PluginInternationalization("LLM")
@@ -69,6 +70,7 @@ class RemindersHost(Protocol):
     db: LLMDatabase
     agenda: agenda.Agenda
     agenda_runner: AgendaRunner
+    scheduled_tasks: ScheduledTasks
     clock: ClientClock
     delivery: Delivery
     llm_service: LLMService
@@ -174,7 +176,7 @@ class Reminders:
         scheduling refuses without an authenticated account, so an accountless
         caller owns no tasks. :meth:`_cancel_task` applies the same rule.
         """
-        return self._host.llm_service.list_scheduled_llm_tasks(
+        return self._host.scheduled_tasks.owned_by(
             creator_nick=caller.raw_nick, account=caller.account
         )
 
@@ -344,7 +346,7 @@ class Reminders:
         here.
         """
         event_name = TASK_PREFIX + task_id.removeprefix(TASK_PREFIX)
-        result = self._host.llm_service.cancel_scheduled_llm_task(
+        result = self._host.scheduled_tasks.cancel(
             event_name=event_name,
             creator_nick=caller.raw_nick,
             account=caller.account,
@@ -562,7 +564,7 @@ class Reminders:
             # neither does a relative time, which lands the same in any zone.
             probe = needs_zone(f"{when_natural} {prompt}")
             user_tz = self._host.clock.resolve(identity, irc=react_irc if probe else None)
-            result = self._host.llm_service.schedule_llm_task(
+            result = self._host.scheduled_tasks.schedule(
                 irc=irc,
                 msg=msg,
                 creator_nick=identity.raw_nick,
@@ -593,7 +595,7 @@ class Reminders:
                         "description": data.message,
                     }
                 )
-            for row in self._host.llm_service.list_scheduled_llm_tasks(
+            for row in self._host.scheduled_tasks.owned_by(
                 creator_nick=identity.raw_nick, account=identity.account
             ):
                 tasks.append(
@@ -614,7 +616,7 @@ class Reminders:
 
         def cancel_pending_task_fn(task_id: str) -> dict[str, object]:
             if task_id.startswith(TASK_PREFIX):
-                result = self._host.llm_service.cancel_scheduled_llm_task(
+                result = self._host.scheduled_tasks.cancel(
                     event_name=task_id,
                     creator_nick=identity.raw_nick,
                     account=identity.account,
@@ -635,12 +637,12 @@ class Reminders:
 
         def cancel_all_pending_tasks_fn() -> dict[str, object]:
             reminder_msg = self.clear_for_assistant(identity, irc=react_irc, msg=react_msg)
-            scheduled_rows = self._host.llm_service.list_scheduled_llm_tasks(
+            scheduled_rows = self._host.scheduled_tasks.owned_by(
                 creator_nick=identity.raw_nick, account=identity.account
             )
             scheduled_cancelled = 0
             for row in scheduled_rows:
-                result = self._host.llm_service.cancel_scheduled_llm_task(
+                result = self._host.scheduled_tasks.cancel(
                     event_name=row.event_name,
                     creator_nick=identity.raw_nick,
                     account=identity.account,

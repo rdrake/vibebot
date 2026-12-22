@@ -1,4 +1,4 @@
-"""Service scheduling: schedule_llm_task, reply-target resolution, scheduled-fire (local db/llm_service fixtures + helpers)."""
+"""Scheduled tasks: setting, listing, cancelling and firing them."""
 
 from __future__ import annotations
 
@@ -7,7 +7,9 @@ from typing import TYPE_CHECKING
 
 import pytest
 from llm import delivery
+from llm.scheduled_tasks import ScheduledTasks
 from llm.service import LLMService, ReminderParseResult
+from llm.unattended import UnattendedTurns
 
 if TYPE_CHECKING:
     from pytest_mock import MockerFixture
@@ -22,6 +24,8 @@ def db(test_db):
 def llm_service(make_service, db):
     service, plugin = make_service()
     plugin.db = db
+    plugin.llm_service = service
+    plugin.scheduled_tasks = ScheduledTasks(plugin)
     return service
 
 
@@ -38,7 +42,7 @@ def _stored_fire(llm_service):
     """The fire the agenda wakeup would run for the one stored task."""
     [(name, _at)] = llm_service.plugin.db.scheduled_llm_task_fire_times()
     row = llm_service.plugin.db.get_scheduled_llm_task(name)
-    return lambda: llm_service.fire_scheduled_llm_task(row, _time.time())
+    return lambda: llm_service.plugin.scheduled_tasks.fire(row, _time.time())
 
 
 def _irc_mock(mocker: MockerFixture):
@@ -72,7 +76,7 @@ def test_schedule_llm_task_creates_db_row_and_schedules_event(
     )
     llm_service.plugin.registryValue.side_effect = lambda k, ch=None: None
 
-    result = llm_service.schedule_llm_task(
+    result = llm_service.plugin.scheduled_tasks.schedule(
         irc=irc,
         msg=msg,
         creator_nick="rdrake",
@@ -120,7 +124,7 @@ def test_schedule_llm_task_recurrence_seconds(llm_service, db, mocker: MockerFix
         ),
     )
     llm_service.plugin.registryValue.side_effect = lambda k, ch=None: None
-    result = llm_service.schedule_llm_task(
+    result = llm_service.plugin.scheduled_tasks.schedule(
         irc=irc,
         msg=msg,
         creator_nick="n",
@@ -159,7 +163,7 @@ def test_schedule_llm_task_recurrence_rrule(llm_service, db, mocker: MockerFixtu
         ),
     )
     llm_service.plugin.registryValue.side_effect = lambda k, ch=None: None
-    result = llm_service.schedule_llm_task(
+    result = llm_service.plugin.scheduled_tasks.schedule(
         irc=irc,
         msg=msg,
         creator_nick="n",
@@ -181,7 +185,7 @@ def test_schedule_llm_task_refuses_when_depth_tag_set(llm_service, mocker: Mocke
     """B1 + D4: a fired task can't recursively call schedule_llm_task."""
     msg = _msg_mock(mocker, depth=1)
     irc = _irc_mock(mocker)
-    result = llm_service.schedule_llm_task(
+    result = llm_service.plugin.scheduled_tasks.schedule(
         irc=irc,
         msg=msg,
         creator_nick="n",
@@ -226,7 +230,7 @@ def test_schedule_llm_task_enforces_per_creator_limit(llm_service, db, mocker: M
         ),
     )
 
-    result = llm_service.schedule_llm_task(
+    result = llm_service.plugin.scheduled_tasks.schedule(
         irc=irc,
         msg=msg,
         creator_nick="n",
@@ -254,7 +258,7 @@ def test_schedule_llm_task_clarify_returns_clarify_envelope(llm_service, mocker:
     )
     llm_service.plugin.registryValue.side_effect = lambda k, ch=None: None
 
-    result = llm_service.schedule_llm_task(
+    result = llm_service.plugin.scheduled_tasks.schedule(
         irc=irc,
         msg=msg,
         creator_nick="n",
@@ -272,7 +276,7 @@ def test_schedule_llm_task_requires_account(llm_service, mocker: MockerFixture):
     msg = _msg_mock(mocker)
     irc = _irc_mock(mocker)
     llm_service.plugin.registryValue.side_effect = lambda k, ch=None: None
-    result = llm_service.schedule_llm_task(
+    result = llm_service.plugin.scheduled_tasks.schedule(
         irc=irc,
         msg=msg,
         creator_nick="anon",
@@ -324,7 +328,7 @@ def test_list_scheduled_llm_tasks_filters_by_owner(llm_service, db):
         fire_at=_time.time() + 600,
     )
 
-    rows = llm_service.list_scheduled_llm_tasks(creator_nick="rdrake", account="rdrake_a")
+    rows = llm_service.plugin.scheduled_tasks.owned_by(creator_nick="rdrake", account="rdrake_a")
     names = {r.event_name for r in rows}
     assert names == {"ev1", "ev2"}
 
@@ -352,14 +356,14 @@ def test_cancel_scheduled_llm_task_owner_scoped(llm_service, db, mocker: MockerF
         fire_at=_time.time() + 60,
     )
 
-    ok = llm_service.cancel_scheduled_llm_task(
+    ok = llm_service.plugin.scheduled_tasks.cancel(
         event_name="mine", creator_nick="rdrake", account="rdrake_a"
     )
     assert ok.status == "ok"
     # Cancel deleted the row, so a follow-up delete returns False.
     assert db.delete_scheduled_llm_task("mine") is False
 
-    foreign = llm_service.cancel_scheduled_llm_task(
+    foreign = llm_service.plugin.scheduled_tasks.cancel(
         event_name="theirs", creator_nick="rdrake", account="rdrake_a"
     )
     assert foreign.status == "error"
@@ -387,7 +391,7 @@ def test_cancel_scheduled_llm_task_refuses_unidentified_nick_squatter(
         fire_at=_time.time() + 60,
     )
 
-    squatter = llm_service.cancel_scheduled_llm_task(
+    squatter = llm_service.plugin.scheduled_tasks.cancel(
         event_name="alices", creator_nick="alice", account=None
     )
 
@@ -399,7 +403,7 @@ def test_cancel_scheduled_llm_task_refuses_unidentified_nick_squatter(
 
 
 def test_cancel_scheduled_llm_task_unknown_returns_error(llm_service):
-    out = llm_service.cancel_scheduled_llm_task(
+    out = llm_service.plugin.scheduled_tasks.cancel(
         event_name="does_not_exist", creator_nick="x", account=None
     )
     assert out.status == "error"
@@ -407,7 +411,9 @@ def test_cancel_scheduled_llm_task_unknown_returns_error(llm_service):
 
 def test_cancel_of_an_unknown_id_says_so_to_an_identified_caller(llm_service):
     """Real cancels always carry an account; the id simply does not exist."""
-    out = llm_service.cancel_scheduled_llm_task(event_name="nope", creator_nick="x", account="acct")
+    out = llm_service.plugin.scheduled_tasks.cancel(
+        event_name="nope", creator_nick="x", account="acct"
+    )
     assert out.status == "error"
     assert out.message == "No scheduled task with id nope."
 
@@ -439,7 +445,7 @@ def test_fired_task_cannot_schedule_a_nested_task(llm_service, db, mocker: Mocke
     )
     llm_service.plugin.registryValue.side_effect = lambda k, ch=None: None
 
-    res = llm_service.schedule_llm_task(
+    res = llm_service.plugin.scheduled_tasks.schedule(
         irc=irc,
         msg=msg,
         creator_nick="rdrake",
@@ -452,13 +458,11 @@ def test_fired_task_cannot_schedule_a_nested_task(llm_service, db, mocker: Mocke
 
     fire_callable = _stored_fire(llm_service)
 
-    fake_world = mocker.patch("llm.service.world", autospec=False, create=True)
+    fake_world = mocker.patch("llm.scheduled_tasks.world", autospec=False, create=True)
     fake_world.getIrc.return_value = irc
     fake_world.ircs = [irc]
 
-    mocker.patch("llm.service.ircdb.checkCapability", return_value=True)
-
-    from llm.plugin import LLM
+    mocker.patch("llm.scheduled_tasks.ircdb.checkCapability", return_value=True)
 
     plugin = llm_service.plugin
     plugin._check_rate_limit.return_value = False
@@ -466,18 +470,17 @@ def test_fired_task_cannot_schedule_a_nested_task(llm_service, db, mocker: Mocke
     plugin._get_user_memories.return_value = []
     mocker.patch.object(plugin.db, "get_instruction", return_value="")
     plugin.reminders.tool_callbacks.return_value = {}
-    # The fire plumbing lives in plugin._run_unattended_assistant (shared
+    # The fire plumbing lives in UnattendedTurns.run (shared
     # with reminder action fires); bind the real helpers to the mock plugin
     # so the dispatch path reaches the patched assistant_completion.
-    plugin.llm_service = llm_service
-    plugin._unattended_ask_rate_limited = LLM._unattended_ask_rate_limited.__get__(plugin)
-    plugin._run_unattended_assistant = LLM._run_unattended_assistant.__get__(plugin)
+    plugin.unattended = UnattendedTurns(plugin)
+    plugin._usage_status.return_value = ("ok", "")
 
     captured: dict[str, object] = {}
 
     def fake_assistant_completion(*, msg, **_kwargs):
         captured["depth"] = msg.tagged("llm_schedule_depth")
-        nested = llm_service.schedule_llm_task(
+        nested = llm_service.plugin.scheduled_tasks.schedule(
             irc=irc,
             msg=msg,
             creator_nick="rdrake",
@@ -569,7 +572,7 @@ def test_reply_target_channel_membership_ok_persists_override(
         }
     )
 
-    res = llm_service.schedule_llm_task(
+    res = llm_service.plugin.scheduled_tasks.schedule(
         irc=irc,
         msg=msg,
         creator_nick="rdrake",
@@ -592,7 +595,7 @@ def test_reply_target_channel_bot_absent_refused(llm_service, mocker: MockerFixt
     _patch_parser(llm_service, mocker)
     llm_service.plugin.registryValue.side_effect = _registry({})
 
-    res = llm_service.schedule_llm_task(
+    res = llm_service.plugin.scheduled_tasks.schedule(
         irc=irc,
         msg=msg,
         creator_nick="rdrake",
@@ -616,7 +619,7 @@ def test_reply_target_channel_creator_absent_refused(llm_service, mocker: Mocker
         }
     )
 
-    res = llm_service.schedule_llm_task(
+    res = llm_service.plugin.scheduled_tasks.schedule(
         irc=irc,
         msg=msg,
         creator_nick="rdrake",
@@ -640,7 +643,7 @@ def test_reply_target_channel_bridge_disabled_refused(llm_service, mocker: Mocke
         }
     )
 
-    res = llm_service.schedule_llm_task(
+    res = llm_service.plugin.scheduled_tasks.schedule(
         irc=irc,
         msg=msg,
         creator_nick="rdrake",
@@ -664,7 +667,7 @@ def test_reply_target_naming_the_origin_channel_is_always_allowed(
     _patch_parser(llm_service, mocker)
     llm_service.plugin.registryValue.side_effect = _registry({})
 
-    res = llm_service.schedule_llm_task(
+    res = llm_service.plugin.scheduled_tasks.schedule(
         irc=irc,
         msg=msg,
         creator_nick="rdrake",
@@ -684,7 +687,7 @@ def test_reply_target_pm_self_ok(llm_service, db, mocker: MockerFixture):
     _patch_parser(llm_service, mocker)
     llm_service.plugin.registryValue.side_effect = _registry({})
 
-    res = llm_service.schedule_llm_task(
+    res = llm_service.plugin.scheduled_tasks.schedule(
         irc=irc,
         msg=msg,
         creator_nick="rdrake",
@@ -707,7 +710,7 @@ def test_reply_target_pm_other_refused(llm_service, mocker: MockerFixture):
     _patch_parser(llm_service, mocker)
     llm_service.plugin.registryValue.side_effect = _registry({})
 
-    res = llm_service.schedule_llm_task(
+    res = llm_service.plugin.scheduled_tasks.schedule(
         irc=irc,
         msg=msg,
         creator_nick="rdrake",
@@ -732,7 +735,7 @@ def test_reply_target_overrides_dispatch_target(llm_service, db, mocker: MockerF
         }
     )
 
-    res = llm_service.schedule_llm_task(
+    res = llm_service.plugin.scheduled_tasks.schedule(
         irc=irc,
         msg=msg,
         creator_nick="rdrake",
@@ -745,10 +748,10 @@ def test_reply_target_overrides_dispatch_target(llm_service, db, mocker: MockerF
     assert res.status == "ok"
 
     fire_callable = _stored_fire(llm_service)
-    fake_world = mocker.patch("llm.service.world", autospec=False, create=True)
+    fake_world = mocker.patch("llm.scheduled_tasks.world", autospec=False, create=True)
     fake_world.getIrc.return_value = irc
     fake_world.ircs = [irc]
-    mocker.patch("llm.service.ircdb.checkCapability", return_value=True)
+    mocker.patch("llm.scheduled_tasks.ircdb.checkCapability", return_value=True)
 
     plugin = llm_service.plugin
     plugin._check_rate_limit.return_value = False
@@ -807,7 +810,7 @@ def _fire_with_answer(
     llm_service.plugin.registryValue.side_effect = _registry(
         {("bridgeEnabled", "#deliver"): True, "assistantSystemPrompt": overlay}
     )
-    res = llm_service.schedule_llm_task(
+    res = llm_service.plugin.scheduled_tasks.schedule(
         irc=irc,
         msg=_msg_mock(mocker),
         creator_nick="rdrake",
@@ -817,21 +820,19 @@ def _fire_with_answer(
         prompt="say hi",
     )
     assert res.status == "ok"
-    fake_world = mocker.patch("llm.service.world", autospec=False, create=True)
+    fake_world = mocker.patch("llm.scheduled_tasks.world", autospec=False, create=True)
     fake_world.getIrc.return_value = irc
     fake_world.ircs = [irc]
-    mocker.patch("llm.service.ircdb.checkCapability", return_value=True)
+    mocker.patch("llm.scheduled_tasks.ircdb.checkCapability", return_value=True)
     plugin = llm_service.plugin
     plugin._check_rate_limit.return_value = False
     plugin._gather_history.return_value = ([], [])
     plugin._get_user_memories.return_value = []
     mocker.patch.object(plugin.db, "get_instruction", return_value=instruction)
     plugin.reminders.tool_callbacks.return_value = {}
-    plugin.llm_service = llm_service
-    from llm.plugin import LLM
 
-    plugin._unattended_ask_rate_limited = LLM._unattended_ask_rate_limited.__get__(plugin)
-    plugin._run_unattended_assistant = LLM._run_unattended_assistant.__get__(plugin)
+    plugin.unattended = UnattendedTurns(plugin)
+    plugin._usage_status.return_value = ("ok", "")
     _bind_real_delivery(plugin)
     mocker.patch.object(
         llm_service,
@@ -876,7 +877,7 @@ def test_fired_task_sends_the_instruction_as_user_data(
 def test_fired_answer_neutralizes_irc_injection(llm_service, db, mocker: MockerFixture):
     """A scheduled answer carrying CR/LF/NUL must not smuggle an IRC command.
 
-    The fired-answer path (service.py) sends raw ``ircmsgs.privmsg`` via
+    The fired-answer path sends raw ``ircmsgs.privmsg`` via
     ``Delivery.queue``, bypassing the ``safeArgument`` that ``irc.reply`` applies.
     Model output is attacker-influenceable, so the queued body must be free of
     the bytes that frame a second IRC line (\\r, \\n, \\x00).
@@ -903,7 +904,7 @@ def test_fire_auto_cancels_when_creator_lost_llm_ask(llm_service, db, mocker: Mo
     _patch_parser(llm_service, mocker)
     llm_service.plugin.registryValue.side_effect = _registry({})
 
-    res = llm_service.schedule_llm_task(
+    res = llm_service.plugin.scheduled_tasks.schedule(
         irc=irc,
         msg=msg,
         creator_nick="rdrake",
@@ -916,10 +917,10 @@ def test_fire_auto_cancels_when_creator_lost_llm_ask(llm_service, db, mocker: Mo
     event_name = res.event_name
 
     fire_callable = _stored_fire(llm_service)
-    fake_world = mocker.patch("llm.service.world", autospec=False, create=True)
+    fake_world = mocker.patch("llm.scheduled_tasks.world", autospec=False, create=True)
     fake_world.getIrc.return_value = irc
     fake_world.ircs = [irc]
-    mocker.patch("llm.service.ircdb.checkCapability", return_value=False)
+    mocker.patch("llm.scheduled_tasks.ircdb.checkCapability", return_value=False)
 
     assistant = mocker.patch.object(llm_service, "assistant_completion")
 
@@ -969,7 +970,7 @@ class TestScheduleLlmTaskFailurePaths:
         bad_db.save_scheduled_llm_task.side_effect = sqlite3.IntegrityError("UNIQUE")
         llm_service.plugin.db = bad_db
 
-        result = llm_service.schedule_llm_task(
+        result = llm_service.plugin.scheduled_tasks.schedule(
             irc=irc,
             msg=msg,
             creator_nick="rdrake",
@@ -1011,7 +1012,7 @@ def test_scheduled_fire_short_circuits_when_closing(llm_service, db, mocker: Moc
     _patch_parser(llm_service, mocker)
     llm_service.plugin.registryValue.side_effect = _registry({})
 
-    llm_service.schedule_llm_task(
+    llm_service.plugin.scheduled_tasks.schedule(
         irc=irc,
         msg=msg,
         creator_nick="rdrake",
@@ -1051,11 +1052,13 @@ def test_scheduled_fire_settles_with_the_agenda_after_the_turn(
     from llm.agenda import Kind
 
     row = _stored_task(db)
-    fake_world = mocker.patch("llm.service.world")
+    fake_world = mocker.patch("llm.scheduled_tasks.world")
     fake_world.getIrc.return_value = _irc_mock(mocker)
-    mocker.patch.object(llm_service, "_dispatch_scheduled_task", side_effect=RuntimeError("boom"))
+    mocker.patch.object(
+        llm_service.plugin.scheduled_tasks, "_dispatch", side_effect=RuntimeError("boom")
+    )
 
-    llm_service.fire_scheduled_llm_task(row, 123.0)
+    llm_service.plugin.scheduled_tasks.fire(row, 123.0)
 
     llm_service.plugin.agenda_runner.finish.assert_called_once_with(
         Kind.TASK, "llm_task_abc", 123.0
@@ -1068,11 +1071,11 @@ def test_scheduled_fire_without_irc_settles_without_a_worker(
     from llm.agenda import Kind
 
     row = _stored_task(db)
-    fake_world = mocker.patch("llm.service.world")
+    fake_world = mocker.patch("llm.scheduled_tasks.world")
     fake_world.getIrc.return_value = None
     fake_world.ircs = []
 
-    llm_service.fire_scheduled_llm_task(row, 123.0)
+    llm_service.plugin.scheduled_tasks.fire(row, 123.0)
 
     llm_service.plugin._llm_executor.submit.assert_not_called()
     llm_service.plugin.agenda_runner.finish.assert_called_once_with(
@@ -1088,11 +1091,11 @@ def test_scheduled_fire_books_usage_while_closing(llm_service, mocker: MockerFix
 
     plugin = llm_service.plugin
     plugin._llm_executor.closing = True
-    plugin._unattended_ask_rate_limited.return_value = False
-    plugin._run_unattended_assistant.return_value = AssistantResult(
+    plugin.unattended.rate_limited.return_value = False
+    plugin.unattended.run.return_value = AssistantResult(
         content="ok", spend=Spend(prompt_tokens=5, completion_tokens=2, cost=0.01), model="m"
     )
-    mocker.patch("llm.service.ircdb.checkCapability", return_value=True)
+    mocker.patch("llm.scheduled_tasks.ircdb.checkCapability", return_value=True)
     row = ScheduledLlmTaskRow(
         id=1,
         event_name="scheduled_llm_task_1",
@@ -1111,10 +1114,10 @@ def test_scheduled_fire_books_usage_while_closing(llm_service, mocker: MockerFix
         reply_target=None,
     )
 
-    llm_service._dispatch_scheduled_task(_irc_mock(mocker), _msg_mock(mocker), row)
+    llm_service.plugin.scheduled_tasks._dispatch(_irc_mock(mocker), _msg_mock(mocker), row)
 
-    plugin._log_unattended_usage.assert_called_once()
-    assert plugin._log_unattended_usage.call_args.kwargs["result"].cost == 0.01
+    plugin.unattended.log_usage.assert_called_once()
+    assert plugin.unattended.log_usage.call_args.kwargs["result"].cost == 0.01
 
 
 def _task_row(*, watch_mode: bool = False):
@@ -1144,14 +1147,12 @@ def _dispatch_with_reply(llm_service, mocker: MockerFixture, row, reply: str):
     from llm.service import AssistantResult, Spend
 
     plugin = llm_service.plugin
-    plugin._unattended_ask_rate_limited.return_value = False
-    plugin._run_unattended_assistant.return_value = AssistantResult(
-        content=reply, spend=Spend.ZERO, model="m"
-    )
-    mocker.patch("llm.service.ircdb.checkCapability", return_value=True)
+    plugin.unattended.rate_limited.return_value = False
+    plugin.unattended.run.return_value = AssistantResult(content=reply, spend=Spend.ZERO, model="m")
+    mocker.patch("llm.scheduled_tasks.ircdb.checkCapability", return_value=True)
     _bind_real_delivery(plugin)
     irc = _irc_mock(mocker)
-    llm_service._dispatch_scheduled_task(irc, _msg_mock(mocker), row)
+    llm_service.plugin.scheduled_tasks._dispatch(irc, _msg_mock(mocker), row)
     return irc
 
 
@@ -1183,12 +1184,12 @@ def test_fire_uses_the_connection_for_the_stored_network(
     llm_service, db, mocker: MockerFixture
 ) -> None:
     irc_a, irc_b = _irc_mock(mocker), _irc_mock(mocker)
-    fake_world = mocker.patch("llm.service.world")
+    fake_world = mocker.patch("llm.scheduled_tasks.world")
     fake_world.getIrc.return_value = irc_a
     fake_world.ircs = [irc_b]
-    dispatch = mocker.patch.object(llm_service, "_dispatch_scheduled_task")
+    dispatch = mocker.patch.object(llm_service.plugin.scheduled_tasks, "_dispatch")
 
-    llm_service.fire_scheduled_llm_task(_stored_task(db), 123.0)
+    llm_service.plugin.scheduled_tasks.fire(_stored_task(db), 123.0)
 
     fake_world.getIrc.assert_called_once_with("afternet")
     assert dispatch.call_args.args[0] is irc_a
@@ -1196,12 +1197,12 @@ def test_fire_uses_the_connection_for_the_stored_network(
 
 def test_fire_falls_back_to_the_first_connection(llm_service, db, mocker: MockerFixture) -> None:
     irc_b = _irc_mock(mocker)
-    fake_world = mocker.patch("llm.service.world")
+    fake_world = mocker.patch("llm.scheduled_tasks.world")
     fake_world.getIrc.return_value = None
     fake_world.ircs = [irc_b]
-    dispatch = mocker.patch.object(llm_service, "_dispatch_scheduled_task")
+    dispatch = mocker.patch.object(llm_service.plugin.scheduled_tasks, "_dispatch")
 
-    llm_service.fire_scheduled_llm_task(_stored_task(db), 123.0)
+    llm_service.plugin.scheduled_tasks.fire(_stored_task(db), 123.0)
 
     assert dispatch.call_args.args[0] is irc_b
 
@@ -1227,7 +1228,7 @@ def test_a_recurring_task_fires_exactly_five_times(llm_service, db, mocker: Mock
         ),
     )
     llm_service.plugin.registryValue.side_effect = lambda k, ch=None: None
-    res = llm_service.schedule_llm_task(
+    res = llm_service.plugin.scheduled_tasks.schedule(
         irc=_irc_mock(mocker),
         msg=_msg_mock(mocker),
         creator_nick="n",

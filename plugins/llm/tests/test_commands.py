@@ -2266,7 +2266,7 @@ class TestRemindUserScheduledTasks:
     def test_list_includes_own_scheduled_tasks(self, plugin_env, mocker: MockerFixture):
         """GIVEN a scheduled task WHEN remind list THEN it appears with a [task] marker."""
         plugin, mock_irc, mock_msg = plugin_env
-        plugin.llm_service.list_scheduled_llm_tasks.return_value = [
+        plugin.scheduled_tasks.owned_by.return_value = [
             _fake_task(mocker, "llm_task_abc123", "check my open PRs"),
         ]
 
@@ -2278,7 +2278,7 @@ class TestRemindUserScheduledTasks:
         assert "[task]" in reply_text
         # The lookup must be scoped to the caller, or list leaks other users'
         # tasks. Without this a hardcoded/empty owner passes every other case.
-        plugin.llm_service.list_scheduled_llm_tasks.assert_called_once_with(
+        plugin.scheduled_tasks.owned_by.assert_called_once_with(
             creator_nick="testnick", account=None
         )
 
@@ -2286,7 +2286,7 @@ class TestRemindUserScheduledTasks:
         """A task prompt over 40 characters shows its opening and '...'."""
         plugin, mock_irc, mock_msg = plugin_env
         prompt = "c" * 40 + "TAIL-NOT-SHOWN" + "d" * 46
-        plugin.llm_service.list_scheduled_llm_tasks.return_value = [
+        plugin.scheduled_tasks.owned_by.return_value = [
             _fake_task(mocker, "llm_task_abc123", prompt),
         ]
 
@@ -2306,15 +2306,15 @@ class TestRemindUserScheduledTasks:
         """
         plugin, mock_irc, mock_msg = plugin_env
         mock_irc.state.nickToAccount = mocker.MagicMock(return_value="TESTACC")
-        plugin.llm_service.cancel_scheduled_llm_task.return_value = mocker.MagicMock(status="ok")
+        plugin.scheduled_tasks.cancel.return_value = mocker.MagicMock(status="ok")
 
         plugin.remind(mock_irc, mock_msg, ["list"])
-        plugin.llm_service.list_scheduled_llm_tasks.assert_called_once_with(
+        plugin.scheduled_tasks.owned_by.assert_called_once_with(
             creator_nick="testnick", account="TESTACC"
         )
 
         plugin.remind(mock_irc, mock_msg, ["del abc123"])
-        assert plugin.llm_service.cancel_scheduled_llm_task.call_args.kwargs["account"] == "TESTACC"
+        assert plugin.scheduled_tasks.cancel.call_args.kwargs["account"] == "TESTACC"
 
     def test_list_shows_reminders_and_tasks_together(self, plugin_env, mocker: MockerFixture):
         """GIVEN both kinds WHEN remind list THEN both are listed in one reply."""
@@ -2328,7 +2328,7 @@ class TestRemindUserScheduledTasks:
                 message="check build",
             ),
         )
-        plugin.llm_service.list_scheduled_llm_tasks.return_value = [
+        plugin.scheduled_tasks.owned_by.return_value = [
             _fake_task(mocker, "llm_task_deadbeef", "summarise the news"),
         ]
 
@@ -2341,12 +2341,12 @@ class TestRemindUserScheduledTasks:
     def test_delete_cancels_task_by_bare_id(self, plugin_env, mocker: MockerFixture):
         """GIVEN the id shown by list WHEN remind del THEN the task is cancelled."""
         plugin, mock_irc, mock_msg = plugin_env
-        plugin.llm_service.cancel_scheduled_llm_task.return_value = mocker.MagicMock(status="ok")
+        plugin.scheduled_tasks.cancel.return_value = mocker.MagicMock(status="ok")
 
         plugin.remind(mock_irc, mock_msg, ["del abc123"])
 
-        plugin.llm_service.cancel_scheduled_llm_task.assert_called_once()
-        kwargs = plugin.llm_service.cancel_scheduled_llm_task.call_args.kwargs
+        plugin.scheduled_tasks.cancel.assert_called_once()
+        kwargs = plugin.scheduled_tasks.cancel.call_args.kwargs
         assert kwargs["event_name"] == "llm_task_abc123"
         assert kwargs["creator_nick"] == "testnick"
         assert "1 scheduled task" in mock_irc.reply.call_args[0][0]
@@ -2354,17 +2354,17 @@ class TestRemindUserScheduledTasks:
     def test_delete_accepts_full_event_name(self, plugin_env, mocker: MockerFixture):
         """GIVEN the full llm_task_ name WHEN remind del THEN it is not double-prefixed."""
         plugin, mock_irc, mock_msg = plugin_env
-        plugin.llm_service.cancel_scheduled_llm_task.return_value = mocker.MagicMock(status="ok")
+        plugin.scheduled_tasks.cancel.return_value = mocker.MagicMock(status="ok")
 
         plugin.remind(mock_irc, mock_msg, ["del llm_task_abc123"])
 
-        kwargs = plugin.llm_service.cancel_scheduled_llm_task.call_args.kwargs
+        kwargs = plugin.scheduled_tasks.cancel.call_args.kwargs
         assert kwargs["event_name"] == "llm_task_abc123"
 
     def test_delete_reports_someone_elses_task_as_no_match(self, plugin_env, mocker: MockerFixture):
         """GIVEN the service refuses on ownership WHEN remind del THEN the user gets an error."""
         plugin, mock_irc, mock_msg = plugin_env
-        plugin.llm_service.cancel_scheduled_llm_task.return_value = mocker.MagicMock(
+        plugin.scheduled_tasks.cancel.return_value = mocker.MagicMock(
             status="error", message="belongs to someone else"
         )
 
@@ -2385,7 +2385,7 @@ class TestRemindUserScheduledTasks:
                 message="mine",
             ),
         )
-        plugin.llm_service.cancel_scheduled_llm_task.return_value = mocker.MagicMock(status="ok")
+        plugin.scheduled_tasks.cancel.return_value = mocker.MagicMock(status="ok")
 
         plugin.remind(mock_irc, mock_msg, ["del 7 abc123"])
 
@@ -2404,19 +2404,16 @@ class TestRemindUserScheduledTasks:
                 message="mine",
             ),
         )
-        plugin.llm_service.list_scheduled_llm_tasks.return_value = [
+        plugin.scheduled_tasks.owned_by.return_value = [
             _fake_task(mocker, "llm_task_aaa", "one"),
             _fake_task(mocker, "llm_task_bbb", "two"),
         ]
-        plugin.llm_service.cancel_scheduled_llm_task.return_value = mocker.MagicMock(status="ok")
+        plugin.scheduled_tasks.cancel.return_value = mocker.MagicMock(status="ok")
 
         plugin.remind(mock_irc, mock_msg, ["clear"])
 
-        assert plugin.llm_service.cancel_scheduled_llm_task.call_count == 2
-        cancelled = {
-            c.kwargs["event_name"]
-            for c in plugin.llm_service.cancel_scheduled_llm_task.call_args_list
-        }
+        assert plugin.scheduled_tasks.cancel.call_count == 2
+        cancelled = {c.kwargs["event_name"] for c in plugin.scheduled_tasks.cancel.call_args_list}
         assert cancelled == {"llm_task_aaa", "llm_task_bbb"}
         assert "1 reminder and 2 scheduled tasks" in mock_irc.reply.call_args[0][0]
 
@@ -2443,7 +2440,7 @@ class TestRemindUserScheduledTasks:
 
         assert "llm_remind_100_1" in reminder_names(plugin)
         plugin.db.delete_reminder.assert_not_called()
-        plugin.llm_service.cancel_scheduled_llm_task.assert_not_called()
+        plugin.scheduled_tasks.cancel.assert_not_called()
 
     def test_clear_reports_nothing_when_every_cancel_fails(self, plugin_env, mocker: MockerFixture):
         """GIVEN tasks that vanish mid-clear THEN the bot does not claim success.
@@ -2452,10 +2449,10 @@ class TestRemindUserScheduledTasks:
         which case the service refuses every one and nothing is cleared.
         """
         plugin, mock_irc, mock_msg = plugin_env
-        plugin.llm_service.list_scheduled_llm_tasks.return_value = [
+        plugin.scheduled_tasks.owned_by.return_value = [
             _fake_task(mocker, "llm_task_aaa", "one"),
         ]
-        plugin.llm_service.cancel_scheduled_llm_task.return_value = mocker.MagicMock(
+        plugin.scheduled_tasks.cancel.return_value = mocker.MagicMock(
             status="error", message="No scheduled task with id llm_task_aaa."
         )
 
@@ -2468,11 +2465,11 @@ class TestRemindUserScheduledTasks:
     def test_clear_counts_only_tasks_the_service_cancelled(self, plugin_env, mocker: MockerFixture):
         """GIVEN one cancel fails WHEN remind clear THEN the count reflects reality."""
         plugin, mock_irc, mock_msg = plugin_env
-        plugin.llm_service.list_scheduled_llm_tasks.return_value = [
+        plugin.scheduled_tasks.owned_by.return_value = [
             _fake_task(mocker, "llm_task_aaa", "one"),
             _fake_task(mocker, "llm_task_bbb", "two"),
         ]
-        plugin.llm_service.cancel_scheduled_llm_task.side_effect = [
+        plugin.scheduled_tasks.cancel.side_effect = [
             mocker.MagicMock(status="ok"),
             mocker.MagicMock(status="error", message="gone"),
         ]

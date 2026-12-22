@@ -1038,7 +1038,7 @@ class TestUsageBooking:
         """Reminder and scheduled-task fires share the command path's statuses."""
         plugin, _irc, _msg = plugin_env
         result = AssistantResult(content=content, spend=self.SPEND, model="m")
-        plugin._log_unattended_usage(
+        plugin.unattended.log_usage(
             nick="n",
             account=None,
             channel="#c",
@@ -1632,7 +1632,7 @@ class TestAgendaRestart:
         [wakeup] = self._wakeups(add_event)
         assert wakeup.args[1] == row.fire_at
 
-    def test_overdue_scheduled_task_is_handed_to_the_service(self, boot) -> None:
+    def test_overdue_scheduled_task_is_fired(self, boot, mocker: MockerFixture) -> None:
         seed, start = boot
         seed.save_scheduled_llm_task(
             "llm_task_abc",
@@ -1646,9 +1646,9 @@ class TestAgendaRestart:
         )
 
         plugin, add_event = start()
+        fire = mocker.patch.object(plugin.scheduled_tasks, "fire")
         self._wakeups(add_event)[0].args[0]()
 
-        fire = plugin.llm_service.fire_scheduled_llm_task
         fire.assert_called_once()
         assert fire.call_args.args[0].event_name == "llm_task_abc"
 
@@ -1827,10 +1827,12 @@ class TestRateLimiter:
 
     def test_unattended_fires_never_spend_the_owners_ask_slots(self, plugin, mocker) -> None:
         """A busy reminder/task chain must not rate-limit its owner's live @ask."""
+        from llm.unattended import UnattendedTurns
+
         now = 1000.0
+        unattended = UnattendedTurns(plugin)
         peeks = [
-            plugin._unattended_ask_rate_limited(account="alice", nick="alice", now=now + i)
-            for i in range(20)
+            unattended.rate_limited(account="alice", nick="alice", now=now + i) for i in range(20)
         ]
 
         assert peeks == [False] * 20
@@ -2637,7 +2639,6 @@ def test_unattended_assistant_reads_state_under_account_key(mocker: MockerFixtur
     """GIVEN a fire owned by an account whose nick differs WHEN the unattended
     turn gathers context THEN history, memories and @instruct use the account
     key the commands stored them under, not the raw nick."""
-    from llm.plugin import LLM
 
     plugin = mocker.MagicMock()
     plugin._gather_history.return_value = ([], [])
@@ -2645,8 +2646,9 @@ def test_unattended_assistant_reads_state_under_account_key(mocker: MockerFixtur
     plugin.db.get_instruction.return_value = ""
     plugin.reminders.tool_callbacks.return_value = {}
 
-    LLM._run_unattended_assistant(
-        plugin,
+    from llm.unattended import UnattendedTurns
+
+    UnattendedTurns(plugin).run(
         irc=mocker.MagicMock(),
         msg=mocker.MagicMock(),
         prompt="check the build",
