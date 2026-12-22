@@ -9,7 +9,6 @@ This file is the canonical repository guidance for coding agents. `CLAUDE.md` po
 Workspace members:
 
 - `plugins/llm/`: the main LLM plugin (assistant, verse, scheduler, persistence)
-- `plugins/nickinmiddle/`: companion `inFilter` plugin that moves a mid-message bot nick to the front, so Limnoria's normal addressing logic fires
 - `plugins/rejoin/`: companion plugin that rejoins configured channels after kicks, bans and forced parts (X3 ChanServ's games), asking ChanServ for UNBANME/INVITEME, plus `@rejoin`
 
 Core documentation and tools:
@@ -61,6 +60,7 @@ For `plugins/llm/src/llm/`:
 - `apikeys.py`: provider-scoped key resolution (model → provider → environment variable) and the `SecretFilter` that scrubs key values out of every log handler
 - `agenda.py`: the agenda — when reminders and scheduled LLM tasks fire: the one-minute cadence floor, next-fire anchoring, per-kind chain caps, the row-is-the-cancel-truth check, restart recovery, and the next due time the plugin's single wakeup timer is armed for; free of Limnoria imports, tested against real SQLite and a fake clock
 - `statuspage.py`: Atlassian Statuspage v2 model — fetch, strict parse, incident classification, sanitisation, line rendering; deliberately free of Limnoria and `service` imports
+- `redirects.py`: the one urllib opener that refuses redirects; every outbound fetch that carries a key or a checked URL uses it
 - `tracing.py`: per-request trace ids (`request_id` ContextVar, `generate_request_id`, and `TraceFilter`, which prefixes log lines with the id)
 - `verse/`: the verse subsystem (SQLite world store, avatars, aging, compaction, reactions, taste command-line tools, validation); the two-step `@versepurge` lives in `plugin.py`
 
@@ -88,7 +88,7 @@ Keep those boundaries intact:
 
 - Add or update tests for behaviour changes.
 - Before writing or reviewing tests, read `.claude/skills/writing-tests/SKILL.md`. It covers where expected values come from, what to assert, which fakes to use, and the scoped mutation check that proves a new test kills something.
-- LLM plugin tests live under `plugins/llm/tests/`; nickinmiddle tests under `plugins/nickinmiddle/tests/`; rejoin tests under `plugins/rejoin/tests/`.
+- LLM plugin tests live under `plugins/llm/tests/`; rejoin tests under `plugins/rejoin/tests/`.
 - Keep the **93%** coverage floor (enforced by `pyproject.toml` and `make test`).
 - Follow existing test style, including behaviour-driven docstrings where that pattern already exists.
 - Property-based tests (Hypothesis) live as `test_*_properties.py` alongside example tests; prefer extending a property test over adding a new example when the invariant generalizes.
@@ -119,7 +119,6 @@ Keep those boundaries intact:
 - `plugins/llm/src/llm/agenda.py`: the single source of reminder and scheduled-task timing; change cadence, cap, or restart rules here, not in `plugin.py` or `service.py`
 - `plugins/llm/src/llm/{service,plugin,assistant,persistence}.py`: native `schedule_llm_task` plus the unified `list_pending_tasks` / `cancel_pending_task` / `cancel_all_pending_tasks` tool surface
 - `plugins/llm/src/llm/executor.py`: global LLM concurrency gate; the cap is `_MAX_CONCURRENT_LLM_CALLS` in `plugin.py`
-- `plugins/nickinmiddle/src/nickinmiddle/`: nick-in-middle `inFilter` plugin
 - `plugins/rejoin/src/rejoin/`: rejoin-after-kick/ban/part plugin
 - `mkdocs.yml` and `docs/guide/`: published guide source
 - `docs/plans/`: design and implementation plans; shipped plans move to `docs/plans/archive/`. Check the active list in [`docs/plans/README.md`](docs/plans/README.md) before starting work on a subsystem — it is where open follow-ups that are waiting on production traffic are parked, and the measurement they are waiting for is easy to do accidentally and then lose.

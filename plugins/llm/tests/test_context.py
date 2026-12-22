@@ -100,20 +100,6 @@ class TestConversationContext:
         cleared = ctx.clear("nonexistent", "#channel")
         assert cleared is False
 
-    def test_context_clear_all(self) -> None:
-        """GIVEN context WHEN clear all THEN all contexts cleared."""
-        config = ContextConfig(max_messages=20, timeout_minutes=30)
-        ctx = ConversationContext(config)
-
-        ctx.add_message("user1", "#channel1", "user", "Hello")
-        ctx.add_message("user2", "#channel2", "user", "World")
-
-        count = ctx.clear_all()
-        assert count == 2
-
-        assert len(ctx.get_messages("user1", "#channel1")) == 0
-        assert len(ctx.get_messages("user2", "#channel2")) == 0
-
     def test_context_stats(self) -> None:
         """GIVEN context WHEN get stats THEN accurate counts returned."""
         config = ContextConfig(max_messages=20, timeout_minutes=30)
@@ -324,19 +310,6 @@ class TestChannelContext:
         assert stats["channel_messages"] == 2
         assert stats["channel_max_messages"] == 10
 
-    def test_channel_context_clear_all(self) -> None:
-        """GIVEN channel context WHEN clear all THEN channel context also cleared."""
-        config = ContextConfig(max_messages=20, timeout_minutes=30)
-        ctx = ConversationContext(config)
-
-        ctx.add_message("user1", "#channel", "user", "Personal")
-        ctx.add_channel_message("#channel", "alice", "user", "Channel")
-
-        ctx.clear_all()
-
-        assert len(ctx.get_messages("user1", "#channel")) == 0
-        assert len(ctx.get_channel_messages("#channel")) == 0
-
     def test_channel_context_returns_copies(self) -> None:
         """GIVEN channel context WHEN get messages THEN returns copies."""
         config = ContextConfig(max_messages=20, timeout_minutes=30)
@@ -392,15 +365,6 @@ class TestPersistentContext:
         ctx, db = self._make_ctx(test_db)
         ctx.add_message("user1", "#chan", "user", "Hello")
         ctx.clear("user1", "#chan")
-
-        assert len(db.load_conversations()) == 0
-
-    def test_clear_all_deletes_from_db(self, test_db: LLMDatabase) -> None:
-        """GIVEN persisted conversations WHEN clear_all THEN all removed from SQLite."""
-        ctx, db = self._make_ctx(test_db)
-        ctx.add_message("user1", "#chan", "user", "Hello")
-        ctx.add_message("user2", "#chan", "user", "Hi")
-        ctx.clear_all()
 
         assert len(db.load_conversations()) == 0
 

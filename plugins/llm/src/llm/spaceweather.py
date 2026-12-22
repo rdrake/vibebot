@@ -25,6 +25,8 @@ from datetime import UTC, date, datetime, time, timedelta
 from typing import Any
 from zoneinfo import ZoneInfo
 
+from .redirects import no_redirect_opener
+
 # Distance from L1 to Earth, km. Lead time = distance / wind speed.
 L1_DISTANCE_KM = 1.5e6
 
@@ -478,16 +480,6 @@ class FetchError(RuntimeError):
     """A fixed-host fetch failed, was refused, or returned unusable data."""
 
 
-def _no_redirect_opener():
-    """An opener that refuses redirects (same idea as ``statuspage``)."""
-
-    class _NoRedirect(urllib.request.HTTPRedirectHandler):
-        def redirect_request(self, *_args: object, **_kwargs: object) -> None:
-            return None
-
-    return urllib.request.build_opener(_NoRedirect())
-
-
 def _gunzip(body: bytes, limit: int) -> bytes:
     """Inflate one gzip member, never producing more than ``limit + 1`` bytes."""
     inflater = zlib.decompressobj(16 + zlib.MAX_WBITS)
@@ -527,7 +519,7 @@ def fetch_json(
     if parts.scheme != "https" or parts.hostname not in allowed_hosts:
         raise FetchError(f"host not allowed: {parts.hostname}")
     if opener is None:
-        opener = _no_redirect_opener()
+        opener = no_redirect_opener()
     req = urllib.request.Request(  # noqa: S310
         url,
         headers={

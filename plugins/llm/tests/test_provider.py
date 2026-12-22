@@ -21,6 +21,7 @@ from typing import Any
 
 import pytest
 from llm import provider
+from llm.redirects import NoRedirect
 
 WIRE = Path(__file__).parent / "fixtures" / "provider_wire"
 
@@ -1161,7 +1162,7 @@ class TestTransport:
     def test_redirect_is_refused(self) -> None:
         request = urllib.request.Request("https://api.x.ai/v1/x", data=b"{}", method="POST")
         with pytest.raises(urllib.error.HTTPError, match="refused redirect"):
-            provider._NoRedirect().redirect_request(
+            NoRedirect().redirect_request(
                 request, io.BytesIO(), 307, "moved", Message(), "https://elsewhere.example/"
             )
 

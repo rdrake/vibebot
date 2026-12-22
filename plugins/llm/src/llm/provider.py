@@ -34,6 +34,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from . import apikeys
+from .redirects import no_redirect_opener
 
 _log = logging.getLogger("supybot.plugins.LLM.provider")
 
@@ -329,17 +330,7 @@ def _http_error(status: int, body: str, provider: str) -> ProviderError:
 # ---------------------------------------------------------------------------
 
 
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    """Refuse redirects. urllib would follow a POST's redirect as a GET and
-    carry the API key header to whatever host it names."""
-
-    def redirect_request(self, req, fp, code, msg, headers, newurl):  # noqa: ANN001, ANN201
-        raise urllib.error.HTTPError(
-            req.full_url, code, f"refused redirect to {newurl}", headers, fp
-        )
-
-
-_opener = urllib.request.build_opener(_NoRedirect)
+_opener = no_redirect_opener()
 
 
 def _error_body(exc: urllib.error.HTTPError) -> str:

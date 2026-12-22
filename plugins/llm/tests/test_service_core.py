@@ -978,50 +978,6 @@ class TestBuildSpeakerMessageWithRoles:
         assert "Channel role: op" in result["content"]
 
 
-class TestGetUptimeInfo:
-    """Tests for _get_uptime_info() method."""
-
-    @pytest.fixture(autouse=True)
-    def setup(self, make_service, mocker: MockerFixture) -> None:
-        """Set up test fixtures."""
-        self.mocker = mocker
-        self.service, self.mock_plugin = make_service()
-
-    def test_get_uptime_info_minutes(self) -> None:
-        """GIVEN bot started 5 minutes ago WHEN getting uptime THEN returns minutes."""
-        mock_world = self.mocker.patch("llm.service.world")
-        mock_time = self.mocker.patch("llm.service.time.time")
-        mock_world.startedAt = 1000.0
-        mock_time.return_value = 1000.0 + 5 * 60 + 30
-        result = self.service._get_uptime_info()
-        assert result == "5m 30s"
-
-    def test_get_uptime_info_days(self) -> None:
-        """GIVEN bot started 3 days ago WHEN getting uptime THEN returns days."""
-        mock_world = self.mocker.patch("llm.service.world")
-        mock_time = self.mocker.patch("llm.service.time.time")
-        mock_world.startedAt = 1000.0
-        mock_time.return_value = 1000.0 + 3 * 86400 + 5 * 3600
-        result = self.service._get_uptime_info()
-        assert result == "3d 5h"
-
-    def test_get_uptime_info_no_started_at(self) -> None:
-        """GIVEN no startedAt WHEN getting uptime THEN returns None."""
-        mock_world = self.mocker.patch("llm.service.world")
-        mock_world.startedAt = None
-        result = self.service._get_uptime_info()
-        assert result is None
-
-    def test_get_uptime_info_negative(self) -> None:
-        """GIVEN startedAt in the future WHEN getting uptime THEN returns None."""
-        mock_world = self.mocker.patch("llm.service.world")
-        mock_time = self.mocker.patch("llm.service.time.time")
-        mock_world.startedAt = 2000.0
-        mock_time.return_value = 1000.0  # Current time before startedAt
-        result = self.service._get_uptime_info()
-        assert result is None
-
-
 class TestHtmlSanitizationSecurity:
     """Additional tests for XSS prevention via nh3."""
 

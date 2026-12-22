@@ -1299,12 +1299,12 @@ class TestInFilterPreservesActions:
         assert ircmsgs.isAction(result)
 
 
-class TestNickInMiddleOfAction:
-    """A nick mid-way through a ``/me`` addresses the bot too.
+class TestNickInMiddle:
+    """A line naming the bot mid-sentence addresses it too.
 
-    NickInMiddle skips CTCP by design — its front-shifting rewrite would turn
-    "asks vibebot for a beer" into "vibebot asks for a beer" and invert who is
-    asking. The action path cuts the nick in place instead.
+    The nick is cut out in place: moving it to the front would turn "asks
+    vibebot for a beer" into "vibebot asks for a beer". Plain lines follow the
+    channel's ``nickInMiddle`` setting; ``/me`` lines always match.
     """
 
     @pytest.fixture
@@ -1314,6 +1314,7 @@ class TestNickInMiddleOfAction:
 
         mock_irc = mocker.MagicMock()
         mock_irc.nick = "botname"
+        mock_irc.network = "test"
         mock_irc.state.nickToAccount = mocker.MagicMock(return_value=None)
 
         mock_msg = mocker.MagicMock()
@@ -1383,16 +1384,89 @@ class TestNickInMiddleOfAction:
             == "* usernick waves at botnamesomething today"
         )
 
-    def test_plain_message_mid_nick_is_left_to_nickinmiddle(self, plugin_with_mocks: tuple) -> None:
-        """GIVEN a non-action mid-sentence mention THEN this plugin stays out of it.
-
-        NickInMiddle owns that rewrite, and it is per-channel switchable.
-        Matching it here too would defeat that switch.
-        """
+    @pytest.mark.parametrize(
+        ("line", "asked"),
+        [
+            ("can you, botname, tell me the weather", "can you, tell me the weather"),
+            ("can you botname tell me", "can you tell me"),
+            ("ok so botname: what now", "ok so what now"),
+            ("why is that, botname?  what's up", "why is that, what's up"),
+            ("can you, BotName, help", "can you, help"),
+            # Third-person talk is not told apart from a request.
+            ("I asked botname about it", "I asked about it"),
+        ],
+    )
+    def test_a_line_naming_the_bot_mid_sentence_is_answered(
+        self, plugin_with_mocks: tuple, line: str, asked: str
+    ) -> None:
         plugin, mock_irc, mock_msg = plugin_with_mocks
-        mock_msg.args = ("#channel", "can you, botname, tell me the weather")
+        mock_msg.args = ("#channel", line)
+
+        plugin.doPrivmsg(mock_irc, mock_msg)
+
+        plugin._route_addressed_to_assistant.assert_called_once_with(mock_irc, mock_msg, asked)
+
+    @pytest.mark.parametrize(
+        "line",
+        [
+            "hey mybotnamefriend do stuff",
+            "is botname's answer right",
+            "ask @botname about it",
+            "botname? are you there",
+            ", botname, hello",
+        ],
+    )
+    def test_a_line_without_the_nick_as_its_own_word_is_chatter(
+        self, plugin_with_mocks: tuple, line: str
+    ) -> None:
+        plugin, mock_irc, mock_msg = plugin_with_mocks
+        mock_msg.args = ("#channel", line)
 
         plugin.doPrivmsg(mock_irc, mock_msg)
 
         plugin._route_addressed_to_assistant.assert_not_called()
-        plugin.context.add_message.assert_called_once()
+
+    def test_a_command_naming_the_bot_stays_a_command(self, plugin_with_mocks: tuple) -> None:
+        plugin, mock_irc, mock_msg = plugin_with_mocks
+        mock_msg.args = ("#channel", "@later tell botname hello there")
+
+        plugin.doPrivmsg(mock_irc, mock_msg)
+
+        plugin._route_addressed_to_assistant.assert_not_called()
+
+    def test_a_channel_can_switch_it_off_for_plain_lines_only(
+        self, plugin_with_mocks: tuple
+    ) -> None:
+        plugin, mock_irc, mock_msg = plugin_with_mocks
+
+        def registry_value(key, channel=None, network=None):
+            if key == "nickInMiddle":
+                return (channel, network) != ("#channel", "test")
+            return key != "privacyOptInOnly"
+
+        plugin.registryValue = registry_value
+
+        mock_msg.args = ("#channel", "can you, botname, help")
+        plugin.doPrivmsg(mock_irc, mock_msg)
+        plugin._route_addressed_to_assistant.assert_not_called()
+
+        mock_msg.args = ("#channel", "\x01ACTION asks botname for a beer\x01")
+        plugin.doPrivmsg(mock_irc, mock_msg)
+        plugin._route_addressed_to_assistant.assert_called_once()
+
+    def test_a_configured_alias_counts_as_the_nick(self, plugin_with_mocks: tuple) -> None:
+        import supybot.conf as supy_conf
+
+        plugin, mock_irc, mock_msg = plugin_with_mocks
+        aliases = supy_conf.supybot.reply.whenAddressedBy.nicks
+        original = list(aliases())
+        aliases.setValue(["helper"])
+        mock_msg.args = ("#channel", "can you, helper, sing")
+        try:
+            plugin.doPrivmsg(mock_irc, mock_msg)
+        finally:
+            aliases.setValue(original)
+
+        plugin._route_addressed_to_assistant.assert_called_once_with(
+            mock_irc, mock_msg, "can you, sing"
+        )

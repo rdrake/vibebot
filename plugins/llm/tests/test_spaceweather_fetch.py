@@ -72,10 +72,11 @@ def test_non_https_rejected():
 def test_redirect_refused():
     import urllib.request
 
-    handler = sw._no_redirect_opener().handlers
+    handler = sw.no_redirect_opener().handlers
     nr = next(h for h in handler if isinstance(h, urllib.request.HTTPRedirectHandler))
     req = urllib.request.Request(sw.SWPC + sw.MAG_PATH)
-    assert nr.redirect_request(req, None, 302, "Found", {}, "http://169.254.169.254/") is None
+    with pytest.raises(urllib.error.HTTPError, match="refused redirect"):
+        nr.redirect_request(req, None, 302, "Found", {}, "http://169.254.169.254/")
 
 
 def test_oversize_gzip_body_raises():
@@ -160,7 +161,7 @@ def test_full_size_ovation_grid_fetches():
 
 def test_no_opener_uses_the_no_redirect_opener(monkeypatch):
     opener = opener_for({"ok": True})
-    monkeypatch.setattr(sw, "_no_redirect_opener", lambda: opener)
+    monkeypatch.setattr(sw, "no_redirect_opener", lambda: opener)
     assert sw.fetch_json(sw.SWPC + sw.KP_PATH, max_bytes=1000) == {"ok": True}
     assert opener.request is not None
 

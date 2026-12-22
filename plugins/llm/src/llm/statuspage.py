@@ -19,42 +19,15 @@ from datetime import datetime
 from typing import Any
 from urllib.parse import urlparse
 
-INDICATORS: frozenset[str] = frozenset({"none", "minor", "major", "critical"})
+from .redirects import no_redirect_opener
 
-# Retained as documentation of Statuspage's own incident-lifecycle vocabulary.
-# Neither _parse_incident (summary.json) nor parse_incidents (incidents.json
-# history) enforces it — an unrecognised status keeps the incident/entry
-# instead of rejecting the whole page or batch (see finding 2, 2026-08-17,
-# and its follow-up the same day) — so this constant no longer gates parsing
-# anywhere. Its remaining job is
-# classification: TERMINAL_STATUSES membership is what decides whether an
-# incident is treated as over. A value added to TERMINAL_STATUSES silently
-# ends every incident carrying it, including one this constant never named,
-# so extend that set with care.
-INCIDENT_STATUSES: frozenset[str] = frozenset(
-    {"investigating", "identified", "monitoring", "resolved", "postmortem"}
-)
+INDICATORS: frozenset[str] = frozenset({"none", "minor", "major", "critical"})
 
 # An incident in one of these statuses is over. Statuspage normally drops a
 # resolved incident straight out of summary.json's unresolved set, but the
 # schema permits it to sit there terminal-but-present, so an incident can
 # reach the end of its life by either route. Both collapse to one event.
 TERMINAL_STATUSES: frozenset[str] = frozenset({"resolved", "postmortem"})
-
-# Retained as documentation of Statuspage's own component-status vocabulary.
-# parse_summary no longer enforces it — an unrecognised status keeps the
-# component instead of rejecting the whole page (see the comment at its
-# component loop) — so do not re-adopt this as a guard; that reintroduces the
-# whole-page rejection this module deliberately removed.
-COMPONENT_STATUSES: frozenset[str] = frozenset(
-    {
-        "operational",
-        "degraded_performance",
-        "partial_outage",
-        "major_outage",
-        "under_maintenance",
-    }
-)
 
 # Free-text fields quoted from the status page are capped before they reach
 # either the model or the wire.
@@ -856,22 +829,6 @@ class FetchResult:
     modified: str | None
 
 
-def _default_opener_factory():
-    """An opener that refuses redirects.
-
-    A 302 to http://169.254.169.254/ would otherwise land instance metadata in
-    the poller cache and announce it to the channel — the exact primitive the
-    bridge denies web.location for.
-    """
-    import urllib.request
-
-    class _NoRedirect(urllib.request.HTTPRedirectHandler):
-        def redirect_request(self, *_args: object, **_kwargs: object) -> None:
-            return None
-
-    return urllib.request.build_opener(_NoRedirect())
-
-
 def _fetch_json(
     base_url: str,
     path: str,
@@ -937,7 +894,7 @@ def _fetch_json(
     if not public:
         raise FetchError("host did not resolve to a public IP")
 
-    opener = (opener_factory or _default_opener_factory)()
+    opener = (opener_factory or no_redirect_opener)()
 
     headers = {"User-Agent": "VibeBot/8", "Accept": "application/json"}
     if etag:

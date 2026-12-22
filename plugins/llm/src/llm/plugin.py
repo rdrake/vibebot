@@ -53,7 +53,13 @@ from .config import migrate_command_prefixes
 from .context import ContextConfig, ConversationContext, Role
 from .executor import LLMExecutor, RecursiveSubmitError
 from .identity import UNAUTHENTICATED_KEY_PREFIX, Caller, Identity
-from .persistence import LLMDatabase, ReminderRow, ScheduledLlmTaskRow
+from .persistence import (
+    LLMDatabase,
+    ReminderRow,
+    ScheduledLlmTaskRow,
+    UsageRank,
+    UsageSummary,
+)
 from .profile import (
     PROFILE_CHAT,
     PROFILE_DRAW,
@@ -153,8 +159,7 @@ _CTRL_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _ACTION_RE = re.compile(r"^\x01ACTION\s+(.*)\x01$", re.DOTALL)
 
 # Characters that may sit between a bot-nick address and the rest of the
-# line. Same set NickInMiddle uses, so the two matchers agree on what a
-# word boundary is.
+# line.
 _ADDRESS_SEPARATORS = " \t,:;"
 _NICK_TOKEN_RE = re.compile(r"[^\s,;:]+")
 
@@ -843,37 +848,6 @@ def _patch_irc_dojoin(plugin: LLM) -> None:
     irclib.Irc.doJoin = doJoin
 
 
-def _patch_irc_docapnew() -> None:
-    """Make doCapNew also request experimental caps (draft/multiline et al).
-
-    Why: Limnoria's stock doCapNew filters CAP NEW announcements through
-    REQUEST_CAPABILITIES only, ignoring REQUEST_EXPERIMENTAL_CAPABILITIES
-    even when experimentalExtensions is enabled. AfterNET's bouncer
-    advertises draft/multiline via CAP NEW post-SASL, so without this
-    patch Limnoria never requests it and long replies fall back to
-    @more pagination.
-    """
-    from supybot import conf, irclib
-
-    def doCapNew(self, msg):  # noqa: N802
-        if len(msg.args) != 3:
-            log.warning("Bad CAP NEW from server: %r", msg)
-            return
-        caps = msg.args[2].split()
-        assert caps, "Empty list of capabilities"
-        self._addCapabilities(msg.args[2], msg)
-        if self.state.fsm.state == irclib.IrcStateFsm.States.SHUTTING_DOWN:
-            return
-        want = irclib.Irc.REQUEST_CAPABILITIES
-        if conf.supybot.protocols.irc.experimentalExtensions():
-            want = want | irclib.Irc.REQUEST_EXPERIMENTAL_CAPABILITIES
-        new = set(self.state.capabilities_ls) & want - self.state.capabilities_ack
-        if new:
-            self.requestCapabilities(new)
-
-    irclib.Irc.doCapNew = doCapNew
-
-
 # Draft caps irc_lookup kind=history, delete_last_reply, file host uploads and
 # the bot's own avatar (set_bot_avatar, @botavatar) need. Limnoria's list has none of them, and AfterNET (Nefarious) gates
 # CHATHISTORY and REDACT on theirs. Requested like draft/multiline: only with
@@ -909,12 +883,20 @@ def _bot_avatar_url_problem(url: str) -> str | None:
 
 
 def _patch_request_caps() -> None:
-    """Add _EXTRA_EXPERIMENTAL_CAPS to what Limnoria asks for at connect."""
+    """Widen the capability sets Limnoria requests from.
+
+    Its CAP LS handler asks for the experimental set when
+    experimentalExtensions is on, but its CAP NEW handler reads only
+    REQUEST_CAPABILITIES, and AfterNET's bouncer advertises draft/multiline by
+    CAP NEW after SASL. So with the setting on, the experimental set joins the
+    standard one, and the stock handlers do the rest.
+    """
     from supybot import irclib
 
-    irclib.Irc.REQUEST_EXPERIMENTAL_CAPABILITIES = (
-        set(irclib.Irc.REQUEST_EXPERIMENTAL_CAPABILITIES) | _EXTRA_EXPERIMENTAL_CAPS
-    )
+    experimental = set(irclib.Irc.REQUEST_EXPERIMENTAL_CAPABILITIES) | _EXTRA_EXPERIMENTAL_CAPS
+    irclib.Irc.REQUEST_EXPERIMENTAL_CAPABILITIES = experimental
+    if conf.supybot.protocols.irc.experimentalExtensions():
+        irclib.Irc.REQUEST_CAPABILITIES = set(irclib.Irc.REQUEST_CAPABILITIES) | experimental
 
 
 def _format_compaction_outcome(
@@ -947,6 +929,43 @@ def _format_compaction_outcome(
         return head
     aged_kept = ao.scanned - ao.retired
     return f"{head}; aged {ao.retired} entities (kept {aged_kept})"
+
+
+def _drop_event(name: str) -> None:
+    """Remove a scheduled event if it is there. Limnoria's addEvent asserts on
+    a name it already holds, so drop before every named add."""
+    with contextlib.suppress(KeyError):
+        schedule.removeEvent(name)
+
+
+def _submit_poll(
+    executor: LLMExecutor,
+    inflight: threading.Event,
+    name: str,
+    poll: Callable[[], None],
+    *,
+    rearm: Callable[[], None] | None = None,
+) -> None:
+    """Run ``poll`` on the executor unless one is already in flight.
+
+    ``rearm`` schedules the next pass of a one-shot poller once this one is
+    over, however it ended. A call that finds a poll in flight does not
+    re-arm: that poll's own callback will, and a second one would race it.
+    """
+    if executor.closing or inflight.is_set():
+        return
+    inflight.set()
+    try:
+        fut = executor.submit(name, poll)
+    except Exception:
+        # A synchronous submit failure must not leave the flag stuck set.
+        inflight.clear()
+        if rearm:
+            rearm()
+        raise
+    fut.add_done_callback(lambda _f: inflight.clear())
+    if rearm:
+        fut.add_done_callback(lambda _f: rearm())
 
 
 def _format_ago(seconds: float) -> str:
@@ -1012,7 +1031,6 @@ class LLM(callbacks.Plugin):
         self.db = LLMDatabase(str(Path(conf.supybot.directories.data()) / "LLM.db"))
 
         _patch_irc_dojoin(self)
-        _patch_irc_docapnew()
         _patch_request_caps()
 
         # Initialize conversation context (loads persisted conversations from DB)
@@ -1121,8 +1139,7 @@ class LLM(callbacks.Plugin):
 
         # Schedule periodic file cleanup (runs every hour)
         # Defensive: remove any existing event first (handles plugin reloads)
-        with contextlib.suppress(KeyError):
-            schedule.removeEvent("llm_file_cleanup")
+        _drop_event("llm_file_cleanup")
 
         schedule.addPeriodicEvent(
             self._run_file_cleanup,
@@ -1131,8 +1148,7 @@ class LLM(callbacks.Plugin):
             now=False,  # Don't run immediately on startup
         )
 
-        with contextlib.suppress(KeyError):
-            schedule.removeEvent("llm_last_msgids_flush")
+        _drop_event("llm_last_msgids_flush")
         schedule.addPeriodicEvent(
             self._flush_last_msgids, 60, name="llm_last_msgids_flush", now=False
         )
@@ -1141,8 +1157,7 @@ class LLM(callbacks.Plugin):
         # Initialize the in-flight gate BEFORE scheduling — a synchronous fire
         # during construction would NameError without the flag.
         self._safety_poll_inflight = threading.Event()
-        with contextlib.suppress(KeyError):
-            schedule.removeEvent("llm_pending_tasks")
+        _drop_event("llm_pending_tasks")
 
         schedule.addPeriodicEvent(
             self._enqueue_safety_poll,
@@ -1174,8 +1189,6 @@ class LLM(callbacks.Plugin):
         self._weather = weather.Weather(log=self.log)
         self._sw_cache: dict[str, tuple[datetime, Any]] = {}
         self._sw_places: dict[str, tuple[float, spaceweather.Place | None]] = {}
-        with contextlib.suppress(KeyError):
-            schedule.removeEvent("llm_status_poll")
         self._schedule_status_poll()
 
         # Storm announcer. _sw_state is advanced by the poller only, one pass
@@ -1183,8 +1196,6 @@ class LLM(callbacks.Plugin):
         self._sw_state = spaceweather.SwState()
         self._sw_poll_inflight = threading.Event()
         self._sw_place_warned: set[str] = set()
-        with contextlib.suppress(KeyError):
-            schedule.removeEvent("llm_spaceweather_poll")
         self._schedule_spaceweather_poll()
 
         # Event-driven queue wakeup state
@@ -1222,23 +1233,17 @@ class LLM(callbacks.Plugin):
             # under reload-heavy/test-heavy workloads (see pyproject.toml).
             self.db.close()
 
-        # Remove scheduled cleanup event
-        with contextlib.suppress(KeyError):
-            schedule.removeEvent("llm_file_cleanup")
-        with contextlib.suppress(KeyError):
-            schedule.removeEvent("llm_pending_tasks")
-        with contextlib.suppress(KeyError):
-            schedule.removeEvent("llm_last_msgids_flush")
-        with contextlib.suppress(KeyError):
-            schedule.removeEvent("llm_status_poll")
-        with contextlib.suppress(KeyError):
-            schedule.removeEvent("llm_spaceweather_poll")
-        with contextlib.suppress(KeyError):
-            schedule.removeEvent("llm_startup_check")
-        with contextlib.suppress(KeyError):
-            schedule.removeEvent("llm_queue_wakeup")
-        with contextlib.suppress(KeyError):
-            schedule.removeEvent(self._AGENDA_WAKEUP_EVENT)
+        for name in (
+            "llm_file_cleanup",
+            "llm_pending_tasks",
+            "llm_last_msgids_flush",
+            "llm_status_poll",
+            "llm_spaceweather_poll",
+            "llm_startup_check",
+            "llm_queue_wakeup",
+            self._AGENDA_WAKEUP_EVENT,
+        ):
+            _drop_event(name)
         # Daily compaction timer teardown (PR 3 / E3).
         if hasattr(self, "_compaction_timer_name"):
             self._cancel_compaction_timer()
@@ -1257,23 +1262,10 @@ class LLM(callbacks.Plugin):
             self.log.error("Scheduled file cleanup failed: %s", e)
 
     def _enqueue_safety_poll(self) -> None:
-        """Submit a single safety-poll worker, deduped by ``_safety_poll_inflight``.
-
-        The flag prevents overlapping polls when a long LLM dispatch holds
-        the worker; we never queue more than one inflight at a time.
-        """
-        if self._llm_executor.closing:
-            return
-        if self._safety_poll_inflight.is_set():
-            return
-        self._safety_poll_inflight.set()
-        try:
-            fut = self._llm_executor.submit("safety_poll", self._check_pending_tasks)
-        except Exception:
-            # Synchronous submit failure must not leave the flag stuck set.
-            self._safety_poll_inflight.clear()
-            raise
-        fut.add_done_callback(lambda _f: self._safety_poll_inflight.clear())
+        """Deliver due pending tasks on a worker, one poll at a time."""
+        _submit_poll(
+            self._llm_executor, self._safety_poll_inflight, "safety_poll", self._check_pending_tasks
+        )
 
     def _schedule_queue_wakeup(self, at_time: float | None = None) -> None:
         """Schedule a one-shot wakeup for the next due queue task.
@@ -1311,8 +1303,7 @@ class LLM(callbacks.Plugin):
             return
 
         # Replace any existing wakeup
-        with contextlib.suppress(KeyError):
-            schedule.removeEvent("llm_queue_wakeup")
+        _drop_event("llm_queue_wakeup")
 
         schedule.addEvent(
             self._enqueue_safety_poll,
@@ -1524,8 +1515,7 @@ class LLM(callbacks.Plugin):
         """
         if self._llm_executor.closing:
             return
-        with contextlib.suppress(KeyError):
-            schedule.removeEvent("llm_status_poll")
+        _drop_event("llm_status_poll")
         schedule.addEvent(
             self._enqueue_status_poll,
             self._status_now() + self._STATUS_POLL_INTERVAL,
@@ -1533,29 +1523,14 @@ class LLM(callbacks.Plugin):
         )
 
     def _enqueue_status_poll(self) -> None:
-        """Submit one status-poll worker, deduped by ``_status_poll_inflight``.
-
-        Mirrors _enqueue_safety_poll: never more than one inflight, and the
-        flag is cleared by a done-callback so a hung poll cannot wedge it.
-
-        When a poll is already inflight this returns without re-arming: the
-        inflight poll's own done-callback re-arms unconditionally, so a
-        second call here would race it (``schedule.addEvent`` asserts the
-        name isn't already present, outside its own lock).
-        """
-        if self._llm_executor.closing:
-            return
-        if self._status_poll_inflight.is_set():
-            return
-        self._status_poll_inflight.set()
-        try:
-            fut = self._llm_executor.submit("status_poll", self._run_status_poll)
-        except Exception:
-            self._status_poll_inflight.clear()
-            self._schedule_status_poll()
-            raise
-        fut.add_done_callback(lambda _f: self._status_poll_inflight.clear())
-        fut.add_done_callback(lambda _f: self._schedule_status_poll())
+        """Submit one status poll, which re-arms the next when it ends."""
+        _submit_poll(
+            self._llm_executor,
+            self._status_poll_inflight,
+            "status_poll",
+            self._run_status_poll,
+            rearm=self._schedule_status_poll,
+        )
 
     # --- storm announcer -----------------------------------------------------
 
@@ -1572,8 +1547,7 @@ class LLM(callbacks.Plugin):
         """
         if self._llm_executor.closing:
             return
-        with contextlib.suppress(KeyError):
-            schedule.removeEvent("llm_spaceweather_poll")
+        _drop_event("llm_spaceweather_poll")
         schedule.addEvent(
             self._enqueue_spaceweather_poll,
             self._status_now() + self._SPACEWEATHER_POLL_INTERVAL,
@@ -1581,24 +1555,14 @@ class LLM(callbacks.Plugin):
         )
 
     def _enqueue_spaceweather_poll(self) -> None:
-        """Submit one announcer pass, deduped by ``_sw_poll_inflight``.
-
-        Same contract as _enqueue_status_poll: an inflight pass re-arms from
-        its own done-callback, so this returns without re-arming.
-        """
-        if self._llm_executor.closing:
-            return
-        if self._sw_poll_inflight.is_set():
-            return
-        self._sw_poll_inflight.set()
-        try:
-            fut = self._llm_executor.submit("spaceweather_poll", self._run_spaceweather_poll)
-        except Exception:
-            self._sw_poll_inflight.clear()
-            self._schedule_spaceweather_poll()
-            raise
-        fut.add_done_callback(lambda _f: self._sw_poll_inflight.clear())
-        fut.add_done_callback(lambda _f: self._schedule_spaceweather_poll())
+        """Submit one announcer pass, which re-arms the next when it ends."""
+        _submit_poll(
+            self._llm_executor,
+            self._sw_poll_inflight,
+            "spaceweather_poll",
+            self._run_spaceweather_poll,
+            rearm=self._schedule_spaceweather_poll,
+        )
 
     def _sw_announce_channels(self) -> list[str]:
         # Copy before iterating, as _announce_status does: channel state
@@ -2916,8 +2880,17 @@ class LLM(callbacks.Plugin):
         target = msg.args[0]
         is_pm = ircutils.nickEqual(target, irc.nick)
         addressed_text = text.strip() if is_pm else self._strip_nick_address(irc.nick, text)
-        if not addressed_text and action_body is not None and not is_pm:
-            addressed_text = self._strip_nick_mention(irc.nick, text)
+        if (
+            not addressed_text
+            and not is_pm
+            and (
+                action_body is not None
+                or self.registryValue("nickInMiddle", msg.channel, irc.network)
+            )
+        ):
+            addressed_text = self._strip_nick_mention(
+                self._addressing_nicks(irc, msg.channel), text
+            )
         # A bot replying to one of our lines is not talking to us: Ender
         # answers every link with a reply carrying its title.
         if (
@@ -3550,8 +3523,7 @@ class LLM(callbacks.Plugin):
                 self._startup_notified = True
 
         # Schedule check after 2 seconds to allow join commands to be processed
-        with contextlib.suppress(KeyError):
-            schedule.removeEvent("llm_startup_check")
+        _drop_event("llm_startup_check")
         schedule.addEvent(check_no_channels, time.time() + 2, name="llm_startup_check")
 
     def _ensure_rejoin_loaded(self, irc: callbacks.Irc) -> None:
@@ -3586,8 +3558,7 @@ class LLM(callbacks.Plugin):
         Message format: VibeBot started | N channel(s) | YYYY-MM-DD HH:MM:SS UTC
         """
         # Remove the scheduled check event if it exists
-        with contextlib.suppress(KeyError):
-            schedule.removeEvent("llm_startup_check")
+        _drop_event("llm_startup_check")
 
         # Find users with owner capability.
         users_mod = getattr(ircdb, "users", None)
@@ -3712,8 +3683,7 @@ class LLM(callbacks.Plugin):
         current = self._agenda_wakeup_at
         if current is not None and now < current <= effective:
             return
-        with contextlib.suppress(KeyError):
-            schedule.removeEvent(self._AGENDA_WAKEUP_EVENT)
+        _drop_event(self._AGENDA_WAKEUP_EVENT)
         schedule.addEvent(self._agenda_tick, effective, name=self._AGENDA_WAKEUP_EVENT)
         self._agenda_wakeup_at = effective
 
@@ -4205,9 +4175,8 @@ class LLM(callbacks.Plugin):
 
         The nick must sit on a non-alnum boundary at both ends, so neither
         ``vibebotter`` (leading) nor ``reboot`` for nick ``bot`` (trailing) is
-        an address. A mention with running text on both sides — "I asked
-        vibebot about it" — is deliberately NOT an address: third-person talk
-        about the bot should not summon it.
+        an address. A mention with running text on both sides is
+        ``_strip_nick_mention``'s job, and a channel can switch that off.
         """
         stripped = text.strip()
         if not stripped:
@@ -4230,32 +4199,31 @@ class LLM(callbacks.Plugin):
         return rest.rstrip(_ADDRESS_SEPARATORS).strip() or None
 
     @staticmethod
-    def _strip_nick_mention(bot_nick: str, text: str) -> str | None:
+    def _strip_nick_mention(nicks: tuple[str, ...], text: str) -> str | None:
         """Return ``text`` with a mid-line bot-nick token cut out, or ``None``.
 
-        The ACTION-only counterpart to the NickInMiddle plugin. That plugin
-        skips CTCP on purpose: it addresses the bot by shifting the nick to the
-        front, which would turn "asks vibebot for a beer" into "vibebot asks
-        for a beer" and invert who is asking. Here the nick is cut in place,
-        leaving "asks for a beer".
-
-        Plain messages are left alone — NickInMiddle owns that rewrite and is
-        switchable per channel, and matching it here too would defeat the
-        switch.
+        ``can you, vibebot, help`` yields ``can you, help``: the separator
+        before the nick stays, the one after it goes. The nick must be a word
+        of its own between separators, with text on both sides; a trailing
+        ``?``, ``.`` or ``!`` is ignored. Cut in place rather than moved to
+        the front, so ``/me asks vibebot for a beer`` keeps its subject.
         """
         for match in _NICK_TOKEN_RE.finditer(text):
             start, end = match.span()
-            if start == 0 or end == len(text):
+            if not any(ircutils.nickEqual(match.group(0).rstrip("?.!"), n) for n in nicks):
                 continue
-            if text[start - 1] not in _ADDRESS_SEPARATORS or text[end] not in _ADDRESS_SEPARATORS:
-                continue
-            if not ircutils.nickEqual(match.group(0).rstrip("?.!"), bot_nick):
-                continue
-            before = text[:start].rstrip(_ADDRESS_SEPARATORS)
-            after = text[end:].lstrip(_ADDRESS_SEPARATORS)
-            if before and after:
+            before = text[:start].strip()
+            after = text[end:].lstrip(_ADDRESS_SEPARATORS).rstrip()
+            if before.strip(_ADDRESS_SEPARATORS) and after:
                 return f"{before} {after}"
         return None
+
+    def _addressing_nicks(self, irc: callbacks.Irc, channel: str | None) -> tuple[str, ...]:
+        """The bot's nick plus the aliases in supybot.reply.whenAddressedBy.nicks."""
+        aliases = conf.supybot.reply.whenAddressedBy.nicks.getSpecific(
+            network=irc.network, channel=channel
+        )()
+        return (irc.nick, *aliases)
 
     @staticmethod
     def _action_payload(msg: IrcMsg) -> str | None:
@@ -9747,46 +9715,45 @@ class LLM(callbacks.Plugin):
 
         irc.reply(" | ".join(parts), private=True)
 
+    @staticmethod
+    def _usage_text(label: str, summary: UsageSummary, rank: UsageRank, group: str) -> str:
+        """``label: $cost (N requests, rank r/t group)``; no rank without usage."""
+        ranked = f", rank {rank.rank}/{rank.total} {group}" if rank.rank > 0 else ""
+        return f"{label}: ${summary.total_cost:.4f} ({summary.total_requests} requests{ranked})"
+
+    def _channel_usage_text(self, channel: str, since: float) -> str:
+        return self._usage_text(
+            f"{channel} this month",
+            self.db.get_usage_summary_for_channel(channel, since=since),
+            self.db.get_channel_rank(channel, since=since),
+            "channels",
+        )
+
+    def _nick_usage_text(self, label: str, key: str, channel: str | None, since: float) -> str:
+        return self._usage_text(
+            label,
+            self.db.get_usage_summary_for_nick(key, since=since, channel=channel),
+            self.db.get_nick_rank(key, since=since, channel=channel),
+            "users",
+        )
+
     def _usage_channel(self, irc: callbacks.Irc, msg: IrcMsg) -> None:
         """Show channel and personal usage stats in-channel."""
         channel = msg.channel
         identity = self._resolve_caller(irc, msg).identity
+        since = self._month_start_ts()
 
-        # This month: first of month midnight UTC
-        month_start = self._month_start_ts()
-
-        chan_summary = self.db.get_usage_summary_for_channel(channel, since=month_start)
-        nick_summary = self.db.get_usage_summary_for_nick(
-            identity.key, since=month_start, channel=channel
-        )
-        chan_rank = self.db.get_channel_rank(channel, since=month_start)
-        nick_rank = self.db.get_nick_rank(identity.key, since=month_start, channel=channel)
-
-        # Format channel part
-        chan_part = f"{channel} this month: ${chan_summary.total_cost:.4f}"
-        chan_part += f" ({chan_summary.total_requests} requests"
-        if chan_rank.rank > 0:
-            chan_part += f", rank {chan_rank.rank}/{chan_rank.total} channels"
-        chan_part += ")"
-
-        # Format personal part
-        nick_part = f"You: ${nick_summary.total_cost:.4f}"
-        nick_part += f" ({nick_summary.total_requests} requests"
-        if nick_rank.rank > 0:
-            nick_part += f", rank {nick_rank.rank}/{nick_rank.total} users"
-        nick_part += ")"
-
-        # Format context part
         ctx_cfg = self._get_context_config(channel)
         ctx_stats = self.context.get_user_stats(identity.key, channel, config=ctx_cfg)
         if ctx_stats["message_count"] == 0:
             ctx_part = "Context: empty"
         else:
-            remaining = ctx_stats["seconds_until_expiry"]
-            minutes = remaining // 60
+            minutes = ctx_stats["seconds_until_expiry"] // 60
             ctx_part = f"Context: {ctx_stats['message_count']}/{ctx_stats['max_messages']} msgs"
             ctx_part += f", expires in {minutes}m" if minutes > 0 else ", expiring soon"
 
+        chan_part = self._channel_usage_text(channel, since)
+        nick_part = self._nick_usage_text("You", identity.key, channel, since)
         irc.reply(f"{chan_part} | {nick_part} | {ctx_part}", prefixNick=False)
 
     def _usage_for_nick(self, irc: callbacks.Irc, msg: IrcMsg, nick: str) -> None:
@@ -9797,40 +9764,16 @@ class LLM(callbacks.Plugin):
         The display still uses the nick the caller typed.
         """
         channel = msg.channel
-
-        # Resolve target nick → account for the DB query
-        identity = self._resolve_nick_to_identity(irc, nick)
-
-        month_start = self._month_start_ts()
-
-        nick_summary = self.db.get_usage_summary_for_nick(
-            identity, since=month_start, channel=channel
-        )
-        nick_rank = self.db.get_nick_rank(identity, since=month_start, channel=channel)
-
         scope = f" in {channel}" if channel else ""
-        nick_part = f"{nick}{scope} this month: ${nick_summary.total_cost:.4f}"
-        nick_part += f" ({nick_summary.total_requests} requests"
-        if nick_rank.rank > 0:
-            nick_part += f", rank {nick_rank.rank}/{nick_rank.total} users"
-        nick_part += ")"
-
-        irc.reply(nick_part, prefixNick=False)
+        key = self._resolve_nick_to_identity(irc, nick)
+        text = self._nick_usage_text(
+            f"{nick}{scope} this month", key, channel, self._month_start_ts()
+        )
+        irc.reply(text, prefixNick=False)
 
     def _usage_for_channel(self, irc: callbacks.Irc, msg: IrcMsg, channel: str) -> None:
         """Show usage stats for a specific channel."""
-        month_start = self._month_start_ts()
-
-        chan_summary = self.db.get_usage_summary_for_channel(channel, since=month_start)
-        chan_rank = self.db.get_channel_rank(channel, since=month_start)
-
-        chan_part = f"{channel} this month: ${chan_summary.total_cost:.4f}"
-        chan_part += f" ({chan_summary.total_requests} requests"
-        if chan_rank.rank > 0:
-            chan_part += f", rank {chan_rank.rank}/{chan_rank.total} channels"
-        chan_part += ")"
-
-        irc.reply(chan_part, prefixNick=False)
+        irc.reply(self._channel_usage_text(channel, self._month_start_ts()), prefixNick=False)
 
     # Reminder helper methods (testable without Limnoria wrap decorator)
 

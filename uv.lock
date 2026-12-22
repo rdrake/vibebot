@@ -9,7 +9,6 @@ exclude-newer-span = "P7D"
 [manifest]
 members = [
     "llm",
-    "nickinmiddle",
     "rejoin",
     "vibebot-v8",
 ]
@@ -670,17 +669,6 @@ wheels = [
 ]
 
 [[package]]
-name = "nickinmiddle"
-version = "0.1.0"
-source = { editable = "plugins/nickinmiddle" }
-dependencies = [
-    { name = "limnoria" },
-]
-
-[package.metadata]
-requires-dist = [{ name = "limnoria", specifier = ">=2023.1.20" }]
-
-[[package]]
 name = "packaging"
 version = "26.3"
 source = { registry = "https://pypi.org/simple" }
@@ -1045,7 +1033,6 @@ source = { virtual = "." }
 dependencies = [
     { name = "feedparser" },
     { name = "llm" },
-    { name = "nickinmiddle" },
     { name = "rejoin" },
 ]
 
@@ -1066,7 +1053,6 @@ dev = [
 requires-dist = [
     { name = "feedparser", specifier = ">=6.0" },
     { name = "llm", editable = "plugins/llm" },
-    { name = "nickinmiddle", editable = "plugins/nickinmiddle" },
     { name = "rejoin", editable = "plugins/rejoin" },
 ]
 

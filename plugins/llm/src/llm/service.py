@@ -60,6 +60,7 @@ from .prompts import (
     REACT_GUIDANCE,
     REDACT_GUIDANCE,
 )
+from .redirects import no_redirect_opener
 from .tracing import TraceFilter, request_id
 from .typing_holds import TypingHolds
 from .usertz import SOURCE_CTCP, SOURCE_SET, UTC_DEFAULT, UserTz
@@ -108,7 +109,6 @@ _REWRITE_PADDING_FLOOR_CHARS = 40
 _ = PluginInternationalization("LLM")
 
 # Constants
-CLEANUP_INTERVAL_SECONDS = 3600
 CHANNEL_MSG_TRUNCATE_LEN = 150
 
 # Models for the jobs that do not run on the channel's assistantModel.
@@ -199,19 +199,6 @@ def exponential_backoff(attempt: int, *, base: float, cap: float) -> float:
     (``LLM._deliver_pending_result``) climb it with their own base and cap.
     """
     return min(base * (2**attempt), cap)
-
-
-def _no_redirect_opener() -> Any:
-    """urllib opener that refuses every 3xx (fail closed): a redirect could
-    point at a host the original URL check never saw, or carry a bearer token
-    off-host."""
-    import urllib.request
-
-    class _NoRedirect(urllib.request.HTTPRedirectHandler):
-        def redirect_request(self, *_args: object, **_kwargs: object) -> None:
-            return None
-
-    return urllib.request.build_opener(_NoRedirect())
 
 
 class _PinnedHTTPConnection(http.client.HTTPConnection):
@@ -328,6 +315,17 @@ def _shut(conn: _PinnedHTTPConnection | _PinnedHTTPSConnection) -> None:
     if sock is not None:
         with contextlib.suppress(OSError):
             sock.shutdown(socket.SHUT_RDWR)
+
+
+# Operating rules for the tools a caller injects per request, in prompt order.
+_INJECTED_TOOL_GUIDANCE: tuple[tuple[frozenset[str], str], ...] = (
+    (frozenset({"run_limnoria_command", "search_bridge_commands"}), BRIDGE_TOOLS_GUIDANCE),
+    (frozenset({"irc_lookup"}), IRC_LOOKUP_GUIDANCE),
+    (frozenset({"make_meme"}), MEME_GUIDANCE),
+    (frozenset({"react"}), REACT_GUIDANCE),
+    (frozenset({"delete_last_reply"}), REDACT_GUIDANCE),
+    (frozenset({"notify_when_online"}), NOTIFY_GUIDANCE),
+)
 
 
 def _has_tool(tools: list[dict[str, Any]], name: str) -> bool:
@@ -1477,23 +1475,6 @@ def _trim_history_window(
     return history[-max_messages:]
 
 
-def _depoison_verse_history(
-    history: list[dict[str, str]] | None,
-) -> list[dict[str, str]] | None:
-    """De-poison and window one verse history list before the model sees it.
-
-    Strips the bot's own frame-breaking refusals, collapsed (run-on /
-    looping) turns, and stuck-record repeats, then caps the result at the
-    tighter verse window. Safe on the personal thread and the shared channel
-    summary alike — the strips key on the assistant role, so other
-    participants' channel lines are kept.
-    """
-    history = _strip_verse_denials(history)
-    history = _strip_degraded(history)
-    history = _strip_repeated_replies(history)
-    return _trim_history_window(history, _VERSE_HISTORY_MAX_MESSAGES)
-
-
 def account_from_server_tags(msg: IrcMsg) -> str | None:
     """Layer 1 of the account resolver — IRCv3 ``account-tag`` only.
 
@@ -1728,28 +1709,6 @@ _EXTRACTION_SCHEMA: dict = {
         "reinforce": {"type": "array", "items": {"type": "integer"}},
     },
     "required": ["add", "reinforce"],
-    "additionalProperties": False,
-}
-
-# JSON schema for structured output from memory cleanup
-_CLEANUP_SCHEMA: dict = {
-    "type": "object",
-    "properties": {
-        "drop": {"type": "array", "items": {"type": "integer"}},
-        "merge": {
-            "type": "array",
-            "items": {
-                "type": "object",
-                "properties": {
-                    "indices": {"type": "array", "items": {"type": "integer"}},
-                    "text": {"type": "string"},
-                },
-                "required": ["indices", "text"],
-                "additionalProperties": False,
-            },
-        },
-    },
-    "required": ["drop", "merge"],
     "additionalProperties": False,
 }
 
@@ -2552,7 +2511,6 @@ class LLMService:
         # NB: Bot uptime intentionally omitted — it changes every minute and
         # killed xAI's automatic prompt cache for the entire context message
         # plus everything after it (cached_tokens stuck at ~128).
-        # _get_uptime_info() is still available for non-prompt callers.
 
         # Build info (version + git SHA) — only invalidates on deploy
         build_info = getattr(self.plugin, "build_info", None)
@@ -2706,46 +2664,6 @@ class LLMService:
             return "voice"
 
         return None
-
-    @staticmethod
-    def _format_duration(seconds: int) -> str:
-        """Coarse human duration: ``"6m 45s"``, ``"2h 5m"``, ``"0s"``.
-
-        Shared by the uptime line and the pending-task listing so the bot
-        says durations one way. Trailing zero units are dropped, and zero
-        itself still renders ``"0s"`` rather than an empty string.
-        """
-        days, remainder = divmod(max(0, int(seconds)), 86400)
-        hours, remainder = divmod(remainder, 3600)
-        minutes, secs = divmod(remainder, 60)
-
-        parts = []
-        if days:
-            parts.append(f"{days}d")
-        if hours:
-            parts.append(f"{hours}h")
-        if minutes:
-            parts.append(f"{minutes}m")
-        if secs or not parts:
-            parts.append(f"{secs}s")
-
-        return " ".join(parts)
-
-    def _get_uptime_info(self) -> str | None:
-        """Get bot uptime information.
-
-        Returns:
-            Human-readable uptime string, or None if unavailable
-        """
-        started_at = getattr(world, "startedAt", None)
-        if not isinstance(started_at, (int, float)):
-            return None
-
-        uptime_seconds = int(time.time() - started_at)
-        if uptime_seconds < 0:
-            return None
-
-        return self._format_duration(uptime_seconds)
 
     def send_reaction(
         self, irc: Irc, target: str, msgid: str, emoji: str, *, remove: bool = False
@@ -3334,21 +3252,6 @@ class LLMService:
                 schedule_wakeup(at_time=first_attempt_at)
 
         return True
-
-    @staticmethod
-    def _delete_stashed_task(db: object | None, task_id: int | None) -> None:
-        """Best-effort delete a stashed pending task row.
-
-        Used by foreground paths to clean up rows persisted for restart safety
-        when the foreground completes successfully or terminally.
-
-        Args:
-            db: Database instance (may be None).
-            task_id: Row ID to delete (may be None if persist failed).
-        """
-        if db is not None and task_id is not None:
-            with contextlib.suppress(Exception):
-                db.delete_pending_task(task_id)
 
     @staticmethod
     def _is_terminal_error(error: Exception) -> bool:
@@ -5118,41 +5021,12 @@ Examples (echo → action_prompt: ""):
             # miss per channel-session at first verse turn; subsequent verse
             # turns share a verse-mode prefix and hit cache among themselves.
             framework = PROMPTS[profile.prompt_id].format(bot_nick=bot_nick)
-            # Bridge operating rules ride only when the bridge tools are
-            # actually injected (extra_tools, bridgeEnabled channels) — the
-            # framework must not describe tools the model can't see. Stable
-            # per channel, so prefix caching is unaffected.
-            if any(
-                (t.get("function", t) or {}).get("name")
-                in ("run_limnoria_command", "search_bridge_commands")
-                for t in (extra_tools or [])
-            ):
-                framework += "\n" + BRIDGE_TOOLS_GUIDANCE
-            # Same rule for irc_lookup: its HARD RULE rides only when the
-            # tool is in the request.
-            if any(
-                (t.get("function", t) or {}).get("name") == "irc_lookup"
-                for t in (extra_tools or [])
-            ):
-                framework += "\n" + IRC_LOOKUP_GUIDANCE
-            # And make_meme: transcription rule, same gating.
-            if any(
-                (t.get("function", t) or {}).get("name") == "make_meme" for t in (extra_tools or [])
-            ):
-                framework += "\n" + MEME_GUIDANCE
-            # And react: when a bare emoji is the reply.
-            if any(
-                (t.get("function", t) or {}).get("name") == "react" for t in (extra_tools or [])
-            ):
-                framework += "\n" + REACT_GUIDANCE
-            for tool_name, guidance in (
-                ("delete_last_reply", REDACT_GUIDANCE),
-                ("notify_when_online", NOTIFY_GUIDANCE),
-            ):
-                if any(
-                    (t.get("function", t) or {}).get("name") == tool_name
-                    for t in (extra_tools or [])
-                ):
+            # A tool's operating rules ride only when the tool is actually
+            # injected: the framework must not describe tools the model can't
+            # see. Stable per channel, so prefix caching is unaffected.
+            injected = {t["function"]["name"] for t in extra_tools or []}
+            for tool_names, guidance in _INJECTED_TOOL_GUIDANCE:
+                if injected & tool_names:
                     framework += "\n" + guidance
             # Pending-task operating rules ride only when the reminder/
             # scheduled-task tools are in the request (chat profile with
@@ -6538,7 +6412,7 @@ Examples (echo → action_prompt: ""):
         )
         # A redirect could carry the bearer token to a host nobody checked.
         try:
-            with _no_redirect_opener().open(req, timeout=DRAW_TIMEOUT) as resp:  # noqa: S310
+            with no_redirect_opener().open(req, timeout=DRAW_TIMEOUT) as resp:  # noqa: S310
                 location = resp.headers.get("Location") or ""
         except urllib.error.HTTPError as e:
             reason = e.read(200).decode("utf-8", "replace")

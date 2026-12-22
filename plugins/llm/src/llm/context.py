@@ -118,22 +118,6 @@ class ConversationContext:
         if loaded:
             log.info("Loaded %i conversation(s) from database", loaded)
 
-    def update_config(self, config: ContextConfig) -> None:
-        """Update default configuration without losing conversation data.
-
-        Args:
-            config: New configuration to apply
-        """
-        with self._lock:
-            self.config = config
-
-    def __repr__(self) -> str:
-        """Return string representation for debugging."""
-        return (
-            f"ConversationContext(conversations={len(self._conversations)}, "
-            f"channels={len(self._channel_contexts)})"
-        )
-
     def _get_key(self, nick: str, channel: str) -> tuple[str, str]:
         """Generate conversation key.
 
@@ -385,19 +369,6 @@ class ConversationContext:
                 del self._channel_contexts[ch_key]
                 return True
             return False
-
-    def clear_all(self) -> int:
-        """Clear all conversation and channel contexts.
-
-        Returns:
-            Number of conversations cleared (not including channel contexts)
-        """
-        with self._lock:
-            count = len(self._conversations)
-            self._conversations.clear()
-            self._channel_contexts.clear()
-            self._best_effort_db("clear all", "delete_all_conversations")
-            return count
 
     def get_user_stats(
         self,

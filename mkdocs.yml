@@ -124,5 +124,4 @@ nav:
     - Command reference: reference/commands.md
     - Bridge tools: reference/bridge-tools.md
     - Internals: reference/internals.md
-    - NickInMiddle: reference/nickinmiddle.md
     - Rejoin: reference/rejoin.md

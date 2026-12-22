@@ -56,7 +56,7 @@ make test-all     # full suite, including slow tests
 Tests must keep at least **93%** branch coverage; `make test` enforces the floor. For a detailed report:
 
 ```bash
-uv run pytest plugins/llm/tests/ plugins/nickinmiddle/tests/ --cov --cov-report=term-missing
+uv run pytest plugins/llm/tests/ --cov --cov-report=term-missing
 ```
 
 ### Docs
