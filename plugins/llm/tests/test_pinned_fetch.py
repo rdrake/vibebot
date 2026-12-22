@@ -16,7 +16,7 @@ import time
 from collections.abc import Iterator
 
 import pytest
-from llm.service import fetch_public_bytes
+from llm.safe_fetch import fetch_public_bytes
 
 BODY = b"\x89PNG\r\n\x1a\n" + b"x" * 4096
 

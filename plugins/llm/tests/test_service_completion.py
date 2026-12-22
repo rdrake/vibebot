@@ -8,12 +8,7 @@ from typing import TYPE_CHECKING
 import pytest
 from llm import provider
 from llm.identity import Caller, Identity
-from llm.service import (
-    AssistantRequestContext,
-    AssistantResult,
-    LLMService,
-    Spend,
-)
+from llm.service import AssistantRequestContext, AssistantResult, LLMService, Spend
 
 from .conftest import make_completion_response
 

@@ -17,10 +17,10 @@ Two fixes, at two altitudes:
 * the generate_image short-circuit now fires when EVERY call in the step was a
   draw and AT LEAST ONE delivered, so the narrating step never runs (and the
   turn saves a completion); and
-* :func:`_strip_failed_attempt_narration` catches the residue — a step that
+* :func:`strip_failed_attempt_narration` catches the residue — a step that
   mixed a draw with another tool, where the post-tool text is still needed.
 
-The reply also has to stop poisoning the next turn. ``_is_image_failure``
+The reply also has to stop poisoning the next turn. ``is_image_failure``
 spares anything carrying an image URL, by design, so this line survived into
 history and seeded the same narration on the following draw. Delivering the URL
 alone removes the exemplar as well as the noise.
@@ -32,7 +32,8 @@ from typing import TYPE_CHECKING
 
 import pytest
 from llm.assistant import ToolCallbackResult, ToolResult
-from llm.service import LLMService, _strip_failed_attempt_narration
+from llm.reply_guards import strip_failed_attempt_narration
+from llm.service import LLMService
 
 from .conftest import make_completion_response, make_tool_call
 
@@ -50,12 +51,12 @@ class TestStripDetection:
 
     def test_strips_the_observed_reply_to_the_image(self) -> None:
         """The #afternet line reduces to the picture the user asked for."""
-        assert _strip_failed_attempt_narration(OBSERVED, {MINTED}, True) == MINTED
+        assert strip_failed_attempt_narration(OBSERVED, {MINTED}, True) == MINTED
 
     def test_keeps_every_delivered_image(self) -> None:
         """A partial failure across three draws still ships both successes."""
         content = f"Two ready, the third attempt failed. {MINTED} {MINTED_2}"
-        assert _strip_failed_attempt_narration(content, {MINTED, MINTED_2}, True) == (
+        assert strip_failed_attempt_narration(content, {MINTED, MINTED_2}, True) == (
             f"{MINTED} {MINTED_2}"
         )
 
@@ -72,12 +73,12 @@ class TestStripDetection:
             "The other one came back censored.",
             "Couldn't get the first one through.",
         ):
-            assert _strip_failed_attempt_narration(f"{line}\n{MINTED}", {MINTED}, True) == MINTED
+            assert strip_failed_attempt_narration(f"{line}\n{MINTED}", {MINTED}, True) == MINTED
 
     def test_plain_delivery_is_untouched(self) -> None:
         """A clean draw keeps whatever sentence the model wrote."""
         content = f"Here's your bunga bunga party. {MINTED}"
-        assert _strip_failed_attempt_narration(content, {MINTED}, True) == content
+        assert strip_failed_attempt_narration(content, {MINTED}, True) == content
 
     def test_inert_when_no_draw_actually_failed(self) -> None:
         """Without the evidence the guard does nothing, whatever the words.
@@ -87,7 +88,7 @@ class TestStripDetection:
         tool loop gets to arm this.
         """
         content = f"Here's your drawing of a failed rocket launch.\n{MINTED}"
-        assert _strip_failed_attempt_narration(content, {MINTED}, False) == content
+        assert strip_failed_attempt_narration(content, {MINTED}, False) == content
 
     def test_failure_report_with_nothing_delivered_is_untouched(self) -> None:
         """When the turn produced no image, the honest failure must survive.
@@ -96,7 +97,7 @@ class TestStripDetection:
         fall back on, so replacing the text would leave the user with silence.
         """
         content = "First attempt failed and so did the retry."
-        assert _strip_failed_attempt_narration(content, set(), True) == content
+        assert strip_failed_attempt_narration(content, set(), True) == content
 
     def test_unminted_url_is_not_treated_as_delivery(self) -> None:
         """A URL this turn did not mint cannot rescue a failure report.
@@ -106,10 +107,10 @@ class TestStripDetection:
         """
         stale = "https://paste.boxlabs.uk/img/img_deadbeef1234.jpg"
         content = f"First one failed, here's the earlier one. {stale}"
-        assert _strip_failed_attempt_narration(content, {MINTED}, True) == content
+        assert strip_failed_attempt_narration(content, {MINTED}, True) == content
 
     def test_empty_content_is_safe(self) -> None:
-        assert _strip_failed_attempt_narration("", {MINTED}, True) == ""
+        assert strip_failed_attempt_narration("", {MINTED}, True) == ""
 
 
 class TestParallelDrawShortCircuit:

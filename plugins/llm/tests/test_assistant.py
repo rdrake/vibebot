@@ -21,18 +21,18 @@ from llm.identity import Caller, Identity
 from llm.plugin import LLM, PreflightResult
 from llm.profile import PROFILE_CHAT, PROFILE_REMIND_ACTION
 from llm.prompts import CHAT_SYSTEM_PROMPT, PENDING_TASKS_GUIDANCE
-from llm.service import (
-    _REPEAT_RETRY_NUDGE,
-    LLMService,
-    _is_degraded_reply,
-    _is_echo_reply,
-    _is_verse_denial,
-    _replies_repetitive,
-    _strip_degraded,
-    _strip_repeated_replies,
-    _strip_verse_denials,
-    _trim_history_window,
+from llm.reply_guards import (
+    REPEAT_RETRY_NUDGE,
+    is_degraded_reply,
+    is_echo_reply,
+    is_verse_denial,
+    replies_repetitive,
+    strip_degraded,
+    strip_repeated_replies,
+    strip_verse_denials,
+    trim_history_window,
 )
+from llm.service import LLMService
 
 from .conftest import (
     make_completion_response,
@@ -1042,7 +1042,7 @@ class TestMetaCompletion:
         """Integration coverage for the pre-loop personal-history strip
         (service.py call site, gated on PROFILE_VERSE). A bot frame-refusal in
         the personal thread must NOT reach the outgoing messages — kills a
-        mutant that deletes the ``history = _strip_verse_denials(history)`` call.
+        mutant that deletes the ``history = strip_verse_denials(history)`` call.
         """
         from llm.service import PROFILE_VERSE
 
@@ -1365,7 +1365,8 @@ class TestMetaCompletion:
         self, service: LLMService, mocker: MockerFixture
     ) -> None:
         """A shorter window means fewer past replies to imitate."""
-        from llm.service import _VERSE_HISTORY_MAX_MESSAGES, PROFILE_VERSE
+        from llm.reply_guards import VERSE_HISTORY_MAX_MESSAGES
+        from llm.service import PROFILE_VERSE
 
         chat = mocker.patch(
             "llm.service.provider.chat", return_value=make_completion_response("Done.")
@@ -1384,7 +1385,7 @@ class TestMetaCompletion:
 
         blob = "\n".join(str(m.get("content", "")) for m in chat.call_args.kwargs["messages"])
         kept = [i for i in range(20) if f"alpha{i} " in blob]
-        assert kept == list(range(20 - _VERSE_HISTORY_MAX_MESSAGES, 20))
+        assert kept == list(range(20 - VERSE_HISTORY_MAX_MESSAGES, 20))
 
     def test_chat_keeps_its_history_and_strips_channel_repeats(
         self, service: LLMService, mocker: MockerFixture
@@ -2089,7 +2090,7 @@ class TestAssistantCompletionEchoGuard:
     Fast non-reasoning models intermittently reply with the user's own
     message verbatim (observed on xai/grok-4-1-fast-non-reasoning — a
     follow-up "finish the story" came back as the literal reply "finish
-    the story"). _is_echo_reply detects that; the loop nudges and retries
+    the story"). is_echo_reply detects that; the loop nudges and retries
     once, then surfaces an error rather than relaying the echo.
     """
 
@@ -2105,13 +2106,13 @@ class TestAssistantCompletionEchoGuard:
 
     def test_is_echo_reply_detects_verbatim_echo(self) -> None:
         """GIVEN a reply equal to the prompt WHEN checked THEN it is an echo."""
-        assert _is_echo_reply("finish the story", "finish the story") is True
-        assert _is_echo_reply("finish the story", '"Finish the story."') is True
+        assert is_echo_reply("finish the story", "finish the story") is True
+        assert is_echo_reply("finish the story", '"Finish the story."') is True
 
     def test_is_echo_reply_false_for_empty_prompt(self) -> None:
         """GIVEN an empty prompt WHEN checked THEN it is never an echo."""
-        assert _is_echo_reply("", "") is False
-        assert _is_echo_reply("   ", "anything") is False
+        assert is_echo_reply("", "") is False
+        assert is_echo_reply("   ", "anything") is False
 
     def test_retries_and_recovers_when_model_echoes_prompt(
         self, service: LLMService, mocker: MockerFixture
@@ -2180,7 +2181,7 @@ class TestVerseDenialGuard:
     Verse mode is improv — the user's premise is always true in-world. A
     history-poisoned thread makes the model parrot its own past refusals
     ("that never happened … pure fiction not in the canon") despite the
-    system prompt. _is_verse_denial detects the meta-refusal; the loop
+    system prompt. is_verse_denial detects the meta-refusal; the loop
     nudges and retries once (verse profile only), so the refusal never
     reaches the channel or pollutes the next turn's history.
     """
@@ -2208,7 +2209,7 @@ class TestVerseDenialGuard:
     )
     def test_is_verse_denial_detects_premise_refusal(self, reply: str) -> None:
         """GIVEN a frame-breaking refusal WHEN checked THEN it is a denial."""
-        assert _is_verse_denial(reply) is True
+        assert is_verse_denial(reply) is True
 
     @pytest.mark.parametrize(
         "reply",
@@ -2221,7 +2222,7 @@ class TestVerseDenialGuard:
     )
     def test_is_verse_denial_false_for_real_scene(self, reply: str) -> None:
         """GIVEN an in-world scene WHEN checked THEN it is not a denial."""
-        assert _is_verse_denial(reply) is False
+        assert is_verse_denial(reply) is False
 
     def test_is_verse_denial_ignores_phrase_deep_in_prose(self) -> None:
         """A refusal phrase far past the opening must not trip the guard —
@@ -2230,7 +2231,7 @@ class TestVerseDenialGuard:
             "The lads stormed the lab in a fog of methane, breakdancing across "
             "the benches while disco demons grinded on the safety posters. "
         ) * 3 + "Professor Blenkinsop swore it never happened, but it did."
-        assert _is_verse_denial(scene) is False
+        assert is_verse_denial(scene) is False
 
     def test_retries_and_recovers_when_verse_reply_denies_premise(
         self, service: LLMService, mocker: MockerFixture
@@ -2349,7 +2350,7 @@ class TestVerseDenialGuard:
                 "content": "The lads stormed the lab in a fog of guff-grenades.",
             },
         ]
-        stripped = _strip_verse_denials(history)
+        stripped = strip_verse_denials(history)
         assert stripped == [
             {"role": "user", "content": "what happened at alton towers"},
             {"role": "user", "content": "tell me about the science lab"},
@@ -2367,7 +2368,7 @@ class TestVerseDegradedGuard:
     model imitates its own recent prose, so one degraded reply (a long
     run-on, or text looping the same few words) seeds a spiral into
     grammar-free gibberish even though no message ever refused the premise.
-    _is_degraded_reply detects the collapse; the loop nudges and retries
+    is_degraded_reply detects the collapse; the loop nudges and retries
     once on every route (verse scenes and @ask long answers alike) and the
     every-turn strip keeps collapsed turns out of future history.
     """
@@ -2409,7 +2410,7 @@ class TestVerseDegradedGuard:
     @pytest.mark.parametrize("reply", [LOOPING, RUN_ON])
     def test_is_degraded_reply_detects_collapse(self, reply: str) -> None:
         """GIVEN run-on or looping prose WHEN checked THEN it is degraded."""
-        assert _is_degraded_reply(reply) is True
+        assert is_degraded_reply(reply) is True
 
     @pytest.mark.parametrize(
         "reply",
@@ -2425,7 +2426,7 @@ class TestVerseDegradedGuard:
     )
     def test_is_degraded_reply_false_for_clean_or_short(self, reply: str) -> None:
         """GIVEN a clean scene or a short reply WHEN checked THEN not degraded."""
-        assert _is_degraded_reply(reply) is False
+        assert is_degraded_reply(reply) is False
 
     def test_is_degraded_reply_ellipsis_prose_not_flagged(self) -> None:
         """Long, varied prose broken mainly with the Unicode ellipsis (…) must
@@ -2438,7 +2439,7 @@ class TestVerseDegradedGuard:
         words = [f"word{i}" for i in range(160)]  # 160 distinct words, high diversity
         reply = "… ".join(words) + "."
         assert len(reply.split()) >= 150  # long enough to be judged
-        assert _is_degraded_reply(reply) is False
+        assert is_degraded_reply(reply) is False
 
     def test_strip_degraded_removes_assistant_collapses(self) -> None:
         """GIVEN a thread with a collapsed turn WHEN stripped THEN only the
@@ -2449,7 +2450,7 @@ class TestVerseDegradedGuard:
             {"role": "user", "content": "and after that"},
             {"role": "assistant", "content": "The lads stormed the dorm next."},
         ]
-        assert _strip_degraded(history) == [
+        assert strip_degraded(history) == [
             {"role": "user", "content": "what happened in the science lab"},
             {"role": "user", "content": "and after that"},
             {"role": "assistant", "content": "The lads stormed the dorm next."},
@@ -2459,7 +2460,7 @@ class TestVerseDegradedGuard:
         """GIVEN history longer than the window WHEN trimmed THEN only the
         most recent entries survive."""
         history = [{"role": "user", "content": str(i)} for i in range(15)]
-        trimmed = _trim_history_window(history, 10)
+        trimmed = trim_history_window(history, 10)
         assert trimmed == history[-10:]
         assert len(trimmed) == 10
 
@@ -2468,9 +2469,9 @@ class TestVerseDegradedGuard:
         """GIVEN history within the window, None, empty, or a non-positive
         cap WHEN trimmed THEN it is returned unchanged."""
         short = [{"role": "user", "content": "a"}, {"role": "assistant", "content": "b"}]
-        assert _trim_history_window(short, max_messages) == short
-        assert _trim_history_window(None, max_messages) is None
-        assert _trim_history_window([], max_messages) == []
+        assert trim_history_window(short, max_messages) == short
+        assert trim_history_window(None, max_messages) is None
+        assert trim_history_window([], max_messages) == []
 
     def test_chat_profile_retries_and_recovers_when_reply_collapses(
         self, service: LLMService, mocker: MockerFixture
@@ -2545,8 +2546,8 @@ class TestRepeatReplyGuard:
     passage): the failure here is a SHORT reply the bot converges on and
     parrots across turns and days ("Riding a flaming cheese comet…"),
     re-seeded every turn by its own stored conversation history.
-    _replies_repetitive detects near-duplicate reply pairs;
-    _strip_repeated_replies drops the whole duplicate cluster from history
+    replies_repetitive detects near-duplicate reply pairs;
+    strip_repeated_replies drops the whole duplicate cluster from history
     (a lone survivor would just re-seed the schtick); the loop nudges and
     retries once when a fresh reply parrots a prior one.
     """
@@ -2577,7 +2578,7 @@ class TestRepeatReplyGuard:
 
     def test_replies_repetitive_detects_stuck_schtick(self) -> None:
         """GIVEN two near-duplicate replies WHEN compared THEN repetitive."""
-        assert _replies_repetitive(self.COMET_A, self.COMET_B) is True
+        assert replies_repetitive(self.COMET_A, self.COMET_B) is True
 
     @pytest.mark.parametrize(
         ("a", "b"),
@@ -2591,7 +2592,7 @@ class TestRepeatReplyGuard:
     )
     def test_replies_repetitive_false_for_distinct(self, a: str, b: str) -> None:
         """GIVEN distinct replies WHEN compared THEN not repetitive."""
-        assert _replies_repetitive(a, b) is False
+        assert replies_repetitive(a, b) is False
 
     @pytest.mark.parametrize(
         ("a", "b"),
@@ -2607,7 +2608,7 @@ class TestRepeatReplyGuard:
     )
     def test_short_replies_are_judged_too(self, a: str, b: str) -> None:
         """Length is not a defence — a stuck record is a stuck record."""
-        assert _replies_repetitive(a, b) is True
+        assert replies_repetitive(a, b) is True
 
     def test_strip_repeated_replies_drops_whole_cluster(self) -> None:
         """GIVEN a thread with two near-duplicate assistant turns WHEN
@@ -2621,7 +2622,7 @@ class TestRepeatReplyGuard:
             {"role": "user", "content": "how's it going"},
             {"role": "assistant", "content": self.COMET_B},
         ]
-        assert _strip_repeated_replies(history) == [
+        assert strip_repeated_replies(history) == [
             {"role": "user", "content": "how's it going"},
             {"role": "user", "content": "say hi"},
             {"role": "assistant", "content": self.GREETING},
@@ -2642,7 +2643,7 @@ class TestRepeatReplyGuard:
             {"role": "assistant", "content": "[pending task cancelled: Cancelled reminder #1.]"},
             {"role": "assistant", "content": "[reminder set: Reminder set for 11:00 AM tomorrow.]"},
         ]
-        assert _strip_repeated_replies(history) == history
+        assert strip_repeated_replies(history) == history
 
     def test_strip_repeated_replies_keeps_clean_thread_intact(self) -> None:
         """GIVEN a thread with no repeats WHEN stripped THEN nothing drops."""
@@ -2652,7 +2653,7 @@ class TestRepeatReplyGuard:
             {"role": "user", "content": "what's new"},
             {"role": "assistant", "content": self.FRESH},
         ]
-        assert _strip_repeated_replies(history) == history
+        assert strip_repeated_replies(history) == history
 
     def test_chat_retries_and_recovers_when_reply_parrots_history(
         self, service: LLMService, mocker: MockerFixture
@@ -2690,7 +2691,7 @@ class TestRepeatReplyGuard:
         assert len(seen) == 2
         # The retry call carries the corrective nudge as a user message.
         assert any(
-            m.get("role") == "user" and str(m.get("content", "")) == _REPEAT_RETRY_NUDGE
+            m.get("role") == "user" and str(m.get("content", "")) == REPEAT_RETRY_NUDGE
             for m in seen[1]
         )
 
@@ -2731,7 +2732,7 @@ class TestRepeatReplyGuard:
         assert len(seen) == 2
         assert all(m.get("content") not in {self.COMET_A, self.COMET_B} for m in seen[0])
         assert any(
-            m.get("role") == "user" and str(m.get("content", "")) == _REPEAT_RETRY_NUDGE
+            m.get("role") == "user" and str(m.get("content", "")) == REPEAT_RETRY_NUDGE
             for m in seen[1]
         )
 
@@ -2743,9 +2744,9 @@ class TestRepeatReplyGuard:
         degraded = "The lads sharted and then. " * 40
         candidate = "The lads sharted and then."
         calls = 0
-        assert _is_degraded_reply(degraded) is True
-        assert _is_degraded_reply(candidate) is False
-        assert _replies_repetitive(candidate, degraded) is True
+        assert is_degraded_reply(degraded) is True
+        assert is_degraded_reply(candidate) is False
+        assert replies_repetitive(candidate, degraded) is True
 
         def fake_completion(**_kwargs: object) -> MagicMock:
             nonlocal calls
@@ -2778,9 +2779,9 @@ class TestRepeatReplyGuard:
         denial = "That never happened at all, pure fiction not in the canon."
         candidate = "In the canon, that fiction became spectacle at all."
         calls = 0
-        assert _is_verse_denial(denial) is True
-        assert _is_verse_denial(candidate) is False
-        assert _replies_repetitive(candidate, denial) is True
+        assert is_verse_denial(denial) is True
+        assert is_verse_denial(candidate) is False
+        assert replies_repetitive(candidate, denial) is True
 
         def fake_completion(**_kwargs: object) -> MagicMock:
             nonlocal calls
@@ -2812,7 +2813,7 @@ class TestRepeatReplyGuard:
         from llm.service import PROFILE_VERSE
 
         calls = 0
-        assert _replies_repetitive(self.COMET_A, self.COMET_B) is True
+        assert replies_repetitive(self.COMET_A, self.COMET_B) is True
 
         def fake_completion(**_kwargs: object) -> MagicMock:
             nonlocal calls

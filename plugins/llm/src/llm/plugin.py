@@ -73,8 +73,8 @@ from .profile import (
     PROFILE_VERSE,
     PROFILES,
 )
+from .reply_guards import REMINDER_MUTATION_CONTEXT_NOTES
 from .service import (
-    REMINDER_MUTATION_CONTEXT_NOTES,
     SILENT_TOOLS,
     AssistantRequestContext,
     AssistantResult,

@@ -317,9 +317,9 @@ class TestStripSelfLabel:
         ],
     )
     def test_strips_only_a_leading_self_label(self, reply: str, expected: str) -> None:
-        from llm.service import _strip_self_label
+        from llm.reply_guards import strip_self_label
 
-        assert _strip_self_label(reply, "vibebot") == expected
+        assert strip_self_label(reply, "vibebot") == expected
 
     def test_final_reply_is_unlabelled(self, make_service, mocker) -> None:
         """GIVEN the model labels its reply WHEN the turn ends THEN the label is gone."""

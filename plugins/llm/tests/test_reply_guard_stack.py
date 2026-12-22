@@ -18,15 +18,15 @@ suites cannot see.
 from __future__ import annotations
 
 from llm.profile import PROFILE_CHAT, PROFILE_VERSE
-from llm.service import (
-    _POST_IMAGE_REPLY_GUARDS,
-    _PRE_IMAGE_REPLY_GUARDS,
+from llm.reply_guards import (
+    POST_IMAGE_REPLY_GUARDS,
+    PRE_IMAGE_REPLY_GUARDS,
     REPLY_GUARDS,
-    _ReplyGuardContext,
+    ReplyGuardContext,
 )
 
 
-def _ctx(content: str, **over: object) -> _ReplyGuardContext:
+def _ctx(content: str, **over: object) -> ReplyGuardContext:
     """A context that trips nothing unless a field is overridden."""
     base: dict[str, object] = {
         "content": content,
@@ -36,7 +36,7 @@ def _ctx(content: str, **over: object) -> _ReplyGuardContext:
         "prior_replies": (),
     }
     base.update(over)
-    return _ReplyGuardContext(**base)  # type: ignore[arg-type]
+    return ReplyGuardContext(**base)  # type: ignore[arg-type]
 
 
 class TestTableShape:
@@ -44,8 +44,8 @@ class TestTableShape:
 
     def test_order_is_the_documented_order(self) -> None:
         """Order is behaviour — the first guard to fire wins the turn."""
-        assert [g.key for g in _PRE_IMAGE_REPLY_GUARDS] == ["echo", "verse_denial"]
-        assert [g.key for g in _POST_IMAGE_REPLY_GUARDS] == [
+        assert [g.key for g in PRE_IMAGE_REPLY_GUARDS] == ["echo", "verse_denial"]
+        assert [g.key for g in POST_IMAGE_REPLY_GUARDS] == [
             "job_marker",
             "tool_complaint",
             "safety_refusal",
@@ -55,7 +55,7 @@ class TestTableShape:
 
     def test_keys_are_unique_across_both_halves(self) -> None:
         """The retry ledger is keyed by guard key, so collisions would share budget."""
-        keys = [g.key for g in _PRE_IMAGE_REPLY_GUARDS + _POST_IMAGE_REPLY_GUARDS]
+        keys = [g.key for g in PRE_IMAGE_REPLY_GUARDS + POST_IMAGE_REPLY_GUARDS]
         assert len(keys) == len(set(keys))
         assert set(REPLY_GUARDS) == set(keys)
 
@@ -100,7 +100,7 @@ class TestRunReplyGuards:
         messages: list[dict] = []
         spent = dict.fromkeys(REPLY_GUARDS, 0)
         fired = svc._run_reply_guards(
-            _POST_IMAGE_REPLY_GUARDS,
+            POST_IMAGE_REPLY_GUARDS,
             _ctx("Here's your bacon, Jordan."),
             spent,
             messages,
@@ -119,7 +119,7 @@ class TestRunReplyGuards:
         complaint = "Tool's still choking on the request."
 
         fired = svc._run_reply_guards(
-            _POST_IMAGE_REPLY_GUARDS,
+            POST_IMAGE_REPLY_GUARDS,
             _ctx(complaint, any_tool_ran=False),
             spent,
             messages,
@@ -147,7 +147,7 @@ class TestRunReplyGuards:
         messages: list[dict] = []
 
         fired = svc._run_reply_guards(
-            _POST_IMAGE_REPLY_GUARDS,
+            POST_IMAGE_REPLY_GUARDS,
             _ctx(complaint, any_tool_ran=False, prior_replies=(complaint,)),
             spent,
             messages,
@@ -166,7 +166,7 @@ class TestRunReplyGuards:
         spent = {k: g.max_retries for k, g in REPLY_GUARDS.items()}
         messages: list[dict] = []
         fired = svc._run_reply_guards(
-            _POST_IMAGE_REPLY_GUARDS,
+            POST_IMAGE_REPLY_GUARDS,
             _ctx("Tool's still choking on the request.", any_tool_ran=False),
             spent,
             messages,

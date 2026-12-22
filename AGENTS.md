@@ -69,6 +69,8 @@ For `plugins/llm/src/llm/`:
 - `agenda_runner.py`: `AgendaRunner` — the one scheduler wakeup; fires what `agenda.py` says is due and settles it
 - `scheduled_tasks.py`: `ScheduledTasks` — an `@ask` that runs later: sets, lists, cancels and fires them
 - `unattended.py`: `UnattendedTurns` — a model turn with no command behind it (reminder actions, scheduled tasks): rate limit, context, usage row
+- `reply_guards.py`: what counts as a bad reply (echo, refusal, invented image link, repeat), the nudge for each, and the strips that keep them out of history
+- `safe_fetch.py`: fetches a supplied URL without reaching private addresses
 - `client_clock.py`: `ClientClock` — a user's time zone, stored or asked of their client by CTCP TIME; `usertz.py` parses the reply
 - `spaceweather.py` and `aurora.py`: the first parses NOAA feeds and does the astronomy, free of Limnoria; the second holds the cached feeds, the `aurora` tool and the storm announcer
 - `weather.py` and `weather_tools.py`: the forecast and aviation model, and the two tools built on it

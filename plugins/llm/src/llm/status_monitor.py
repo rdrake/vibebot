@@ -21,7 +21,7 @@ from urllib.parse import urlparse
 
 from . import delivery, statuspage
 from .polling import Poller
-from .service import validate_external_url
+from .safe_fetch import validate_external_url
 
 if TYPE_CHECKING:
     from .executor import LLMExecutor
