@@ -77,7 +77,7 @@ def _no_ctcp_time_wait(monkeypatch: pytest.MonkeyPatch) -> None:
     TIME probe; at the production timeout each one sleeps 3 seconds and skews
     tests that compare fire times against time.time().
     """
-    monkeypatch.setattr(LLM, "_CTCP_TIME_TIMEOUT_SECONDS", 0.0)
+    monkeypatch.setattr("llm.client_clock.REPLY_TIMEOUT", 0.0)
 
 
 @pytest.fixture(autouse=True)
@@ -428,7 +428,7 @@ def due_reminder(
             **fields,
         ),
     )
-    return plugin._agenda_tick
+    return plugin.agenda_runner.tick
 
 
 def reminder_names(plugin: Any) -> set[str]:
@@ -607,10 +607,10 @@ def plugin_env(mocker: MockerFixture, tmp_path: Path):
     plugin.llm_service.subject_dossier.return_value = SubjectDossier(text="")
 
     # No @tz set, and no CTCP TIME probe: a real one would wait on a client
-    # that is not there. Probe tests call LLM._probe_ctcp_tz directly.
+    # that is not there. Probe tests call ClientClock._probe directly.
     plugin.db.get_user_timezone.return_value = None
     plugin.db.get_clock_offset.return_value = None
-    plugin._probe_ctcp_tz = mocker.MagicMock(return_value=None)
+    plugin.clock._probe = mocker.MagicMock(return_value=None)
     # Reminder rows live in real SQLite: the row is the only cancel truth.
     back_reminders_with_sqlite(plugin.db, tmp_path / "reminders.db")
 

@@ -65,6 +65,8 @@ plugins/llm/src/llm/
 ├── executor.py        # LLMExecutor: global concurrency cap
 ├── persistence.py     # SQLite store (memories, reminders, schedules, usage)
 ├── agenda.py          # When reminders and scheduled tasks fire: cadence, caps, restart
+├── agenda_runner.py   # The scheduler wakeup that fires what is due
+├── reminders.py       # Setting, listing and cancelling reminders
 ├── limnoria_bridge.py # Allowlisted "Limnoria as tools" surface
 ├── statuspage.py      # Statuspage v2 fetching, parsing, and rendering
 ├── status_monitor.py  # Status tool and incident announcer

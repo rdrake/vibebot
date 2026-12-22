@@ -65,6 +65,9 @@ For `plugins/llm/src/llm/`:
 - `status_monitor.py`: which status pages are read, their cached readings, the `check_service_status` answer (`StatusPages`) and the incident announcer (`StatusAnnouncer`)
 - `meme_maker.py`: `MemeMaker` — picks, renders, illustrates and hosts a meme for `@meme` and the `make_meme` tool; `meme.py` resolves names and `meme_render.py` draws
 - `irc_lookup.py`: `IrcLookup` — sends LIST/NAMES/WHOIS and friends, waits for the answer, and serves the `irc_lookup` tool; `ircquery.py` matches replies to queries
+- `reminders.py`: `Reminders` — sets, lists, amends and cancels reminders for `@remind` and the reminder tools
+- `agenda_runner.py`: `AgendaRunner` — the one scheduler wakeup; fires what `agenda.py` says is due and settles it
+- `client_clock.py`: `ClientClock` — a user's time zone, stored or asked of their client by CTCP TIME; `usertz.py` parses the reply
 - `spaceweather.py` and `aurora.py`: the first parses NOAA feeds and does the astronomy, free of Limnoria; the second holds the cached feeds, the `aurora` tool and the storm announcer
 - `weather.py` and `weather_tools.py`: the forecast and aviation model, and the two tools built on it
 - `polling.py`: `Poller`, the self-re-arming background poll that the status page and the storm announcer run on

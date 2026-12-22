@@ -11,6 +11,7 @@ from zoneinfo import ZoneInfo
 
 import pytest
 from llm.identity import Caller, Identity
+from llm.reminders import MAX_PENDING_PER_USER, format_reminders
 from llm.service import AssistantResult, ReminderParseResult, Spend, seconds_until_local
 from llm.usertz import SOURCE_SET, UserTz
 
@@ -46,7 +47,7 @@ class TestReminderHelperMethods:
 
         return plugin
 
-    # Tests for _get_user_reminders
+    # Tests for owned_by
 
     def test_get_user_reminders_filters_by_nick(self, plugin: MagicMock) -> None:
         """GIVEN reminders from multiple users WHEN queried THEN filters."""
@@ -71,9 +72,9 @@ class TestReminderHelperMethods:
             ),
         )
 
-        result = plugin._get_user_reminders(Identity(raw_nick="testnick", account=None))
+        result = plugin.reminders.owned_by(Identity(raw_nick="testnick", account=None))
         assert len(result) == 1
-        assert result[0][1].message == "my msg"
+        assert result[0].message == "my msg"
 
     def test_get_user_reminders_matches_by_account(self, plugin: MagicMock) -> None:
         """GIVEN identified caller WHEN nick differs but account matches THEN matches."""
@@ -91,9 +92,9 @@ class TestReminderHelperMethods:
                 account="MyAccount",
             ),
         )
-        result = plugin._get_user_reminders(Identity(raw_nick="newnick", account="MyAccount"))
+        result = plugin.reminders.owned_by(Identity(raw_nick="newnick", account="MyAccount"))
         assert len(result) == 1
-        assert result[0][1].message == "my msg"
+        assert result[0].message == "my msg"
 
     def test_get_user_reminders_account_isolates_users(self, plugin: MagicMock) -> None:
         """GIVEN matching nicks but different accounts WHEN queried THEN isolated."""
@@ -121,26 +122,23 @@ class TestReminderHelperMethods:
                 account="AccountBeta",
             ),
         )
-        result = plugin._get_user_reminders(Identity(raw_nick="shared", account="AccountAlpha"))
+        result = plugin.reminders.owned_by(Identity(raw_nick="shared", account="AccountAlpha"))
         assert len(result) == 1
-        assert result[0][1].message == "alpha msg"
+        assert result[0].message == "alpha msg"
 
-    # Tests for _format_reminders
+    # Tests for format_reminders
 
     def test_format_reminders_single(self, plugin: MagicMock) -> None:
         """GIVEN single reminder WHEN formatted THEN shows ID and message."""
         reminders = [
-            (
-                "llm_remind_123_456",
-                make_reminder_row(
-                    event_name="llm_remind_123_456",
-                    nick="nick",
-                    channel="#chan",
-                    message="test message",
-                ),
+            make_reminder_row(
+                event_name="llm_remind_123_456",
+                nick="nick",
+                channel="#chan",
+                message="test message",
             )
         ]
-        result = plugin._format_reminders(reminders)
+        result = format_reminders(reminders)
         assert "#456" in result
         assert "test message" in result
 
@@ -168,8 +166,8 @@ class TestReminderHelperMethods:
                 message="echo this",
             ),
         )
-        formatted = plugin._format_reminders(
-            plugin._get_user_reminders(Identity(raw_nick="alice", account="alice"))
+        formatted = format_reminders(
+            plugin.reminders.owned_by(Identity(raw_nick="alice", account="alice"))
         )
         assert "[auto]" in formatted
         # Echo reminder must NOT be marked.
@@ -181,21 +179,18 @@ class TestReminderHelperMethods:
         """GIVEN long message WHEN formatted THEN truncates."""
         long_msg = "x" * 100
         reminders = [
-            (
-                "llm_remind_1_100",
-                make_reminder_row(
-                    event_name="llm_remind_1_100",
-                    nick="nick",
-                    channel="#chan",
-                    message=long_msg,
-                ),
+            make_reminder_row(
+                event_name="llm_remind_1_100",
+                nick="nick",
+                channel="#chan",
+                message=long_msg,
             )
         ]
-        result = plugin._format_reminders(reminders)
+        result = format_reminders(reminders)
         assert "..." in result
         assert len(result) < len(long_msg)
 
-    # Tests for _find_user_reminder
+    # Tests for find
 
     def test_find_user_reminder_found(self, plugin: MagicMock) -> None:
         """GIVEN matching reminder WHEN searched THEN returns event name."""
@@ -210,7 +205,7 @@ class TestReminderHelperMethods:
                 message="msg",
             ),
         )
-        result = plugin._find_user_reminder(Identity(raw_nick="testnick", account=None), "456")
+        result = plugin.reminders.find(Identity(raw_nick="testnick", account=None), "456")
         assert result == "llm_remind_123_456"
 
     def test_find_user_reminder_wrong_owner(self, plugin: MagicMock) -> None:
@@ -226,7 +221,7 @@ class TestReminderHelperMethods:
                 message="msg",
             ),
         )
-        result = plugin._find_user_reminder(Identity(raw_nick="testnick", account=None), "456")
+        result = plugin.reminders.find(Identity(raw_nick="testnick", account=None), "456")
         assert result is None
 
     def test_nick_squatter_cannot_see_or_clear_account_owned_reminder(
@@ -249,9 +244,9 @@ class TestReminderHelperMethods:
         )
         squatter = Identity(raw_nick="alice", account=None)
 
-        assert plugin._get_user_reminders(squatter) == []
-        assert plugin._find_user_reminder(squatter, "111") is None
-        plugin._remind_clear_for_assistant(squatter)
+        assert plugin.reminders.owned_by(squatter) == []
+        assert plugin.reminders.find(squatter, "111") is None
+        plugin.reminders.clear_for_assistant(squatter)
         remove.assert_not_called()
         assert "llm_remind_a_111" in reminder_names(plugin)
 
@@ -271,8 +266,8 @@ class TestReminderHelperMethods:
         )
         owner = Identity(raw_nick="alice_", account="alice")
 
-        assert len(plugin._get_user_reminders(owner)) == 1
-        assert plugin._find_user_reminder(owner, "111") == "llm_remind_a_111"
+        assert len(plugin.reminders.owned_by(owner)) == 1
+        assert plugin.reminders.find(owner, "111") == "llm_remind_a_111"
 
     def test_identified_caller_still_owns_nick_only_reminder(self, plugin: MagicMock) -> None:
         """GIVEN a reminder set before identifying (no account) WHEN the same nick
@@ -289,7 +284,7 @@ class TestReminderHelperMethods:
             ),
         )
 
-        assert len(plugin._get_user_reminders(Identity(raw_nick="alice", account="alice"))) == 1
+        assert len(plugin.reminders.owned_by(Identity(raw_nick="alice", account="alice"))) == 1
 
     def test_remind_clear_for_assistant_cancels_user_reminders_only(
         self, plugin: MagicMock, mocker: MockerFixture
@@ -328,7 +323,7 @@ class TestReminderHelperMethods:
             ),
         )
 
-        result = plugin._remind_clear_for_assistant(
+        result = plugin.reminders.clear_for_assistant(
             Identity(raw_nick="alice", account="alice"),
         )
 
@@ -341,13 +336,13 @@ class TestReminderHelperMethods:
         """GIVEN no reminders WHEN clear THEN returns 'no pending' message."""
         from llm.plugin import Identity
 
-        result = plugin._remind_clear_for_assistant(
+        result = plugin.reminders.clear_for_assistant(
             Identity(raw_nick="alice", account=None),
         )
         assert "no pending" in result.lower()
         plugin.db.delete_reminder.assert_not_called()
 
-    # Tests for chain caps in _schedule_reminder
+    # Tests for chain caps in schedule
 
     def _amend_msg(self, mocker: MockerFixture) -> MagicMock:
         """An incoming channel message from alice, with no msgid."""
@@ -372,7 +367,6 @@ class TestReminderHelperMethods:
         self, plugin: MagicMock, mock_irc: MagicMock, mocker: MockerFixture
     ) -> None:
         """GIVEN per-user pending cap reached WHEN scheduling fresh THEN refuses."""
-        from llm.plugin import LLM
 
         plugin._MetaSynchronized_rlock = threading.RLock()
         self._stub_parse_for_schedule(plugin)
@@ -384,7 +378,7 @@ class TestReminderHelperMethods:
         msg.server_tags = {}
 
         # Pre-populate with the cap number of pending reminders for alice.
-        for i in range(LLM._REMINDER_MAX_PENDING_PER_USER):
+        for i in range(MAX_PENDING_PER_USER):
             put_reminder(
                 plugin,
                 make_reminder_row(
@@ -397,7 +391,7 @@ class TestReminderHelperMethods:
                 ),
             )
 
-        result = plugin._schedule_reminder(
+        result = plugin.reminders.schedule(
             mock_irc,
             msg,
             Caller.from_row("alice", "alice", msg.args[0]),
@@ -416,7 +410,7 @@ class TestReminderHelperMethods:
         self._stub_parse_for_schedule(plugin)  # message "ping", 60 seconds
         mocker.patch("llm.plugin.schedule.addEvent")
 
-        result = plugin._schedule_reminder(
+        result = plugin.reminders.schedule(
             mock_irc,
             msg=self._amend_msg(mocker),
             caller=Caller.from_row("alice", "alice", "#chan"),
@@ -436,7 +430,7 @@ class TestReminderHelperMethods:
         mocker.patch("llm.plugin.schedule.addEvent")
         mocker.patch.object(plugin, "_react")
 
-        out = plugin._remind_set_for_assistant(
+        out = plugin.reminders.set_for_assistant(
             mock_irc,
             self._amend_msg(mocker),
             Caller.from_row("alice", "alice", "#chan"),
@@ -458,7 +452,7 @@ class TestReminderHelperMethods:
         self._stub_parse_for_schedule(plugin)
         mocker.patch("llm.plugin.schedule.addEvent")
         mocker.patch.object(plugin, "_react")
-        fns = plugin._pending_task_fns(
+        fns = plugin.reminders.tool_callbacks(
             caller=Caller.from_row("alice", "alice", "#chan"),
             irc=mock_irc,
             msg=self._amend_msg(mocker),
@@ -480,7 +474,7 @@ class TestReminderHelperMethods:
         msg = self._amend_msg(mocker)
         msg.server_tags = {"msgid": "abc"}
 
-        result = plugin._schedule_reminder(
+        result = plugin.reminders.schedule(
             mock_irc, msg=msg, caller=Caller.from_row("alice", "alice", "#chan"), text="in 60s ping"
         )
 
@@ -512,7 +506,7 @@ class TestReminderHelperMethods:
             ),
         )
 
-        result = plugin._schedule_reminder(
+        result = plugin.reminders.schedule(
             mock_irc,
             msg=self._amend_msg(mocker),
             caller=Caller.from_row("alice", "alice", "#chan"),
@@ -560,7 +554,7 @@ class TestReminderHelperMethods:
             ),
         )
 
-        result = plugin._schedule_reminder(
+        result = plugin.reminders.schedule(
             mock_irc,
             msg=self._amend_msg(mocker),
             caller=Caller.from_row("alice", "alice", "#chan"),
@@ -597,7 +591,7 @@ class TestReminderHelperMethods:
             ),
         )
 
-        result = plugin._schedule_reminder(
+        result = plugin.reminders.schedule(
             mock_irc,
             msg=self._amend_msg(mocker),
             caller=Caller.from_row("alice", "alice", "#chan"),
@@ -619,7 +613,7 @@ class TestReminderHelperMethods:
 
         plugin._MetaSynchronized_rlock = threading.RLock()
         self._stub_parse_for_schedule(plugin)
-        mocker.patch("llm.plugin.world").ircs = [mocker.MagicMock()]
+        mocker.patch("llm.agenda_runner.world").ircs = [mocker.MagicMock()]
         now = time.time()
         put_reminder(
             plugin,
@@ -634,11 +628,11 @@ class TestReminderHelperMethods:
                 recurrence_seconds=600,
             ),
         )
-        plugin._agenda_tick()
+        plugin.agenda_runner.tick()
         fired = plugin.db.sqlite_reminders.get_reminder("llm_remind_chain")
         assert fired is not None and fired.chain_position == 2
 
-        result = plugin._schedule_reminder(
+        result = plugin.reminders.schedule(
             mock_irc,
             msg=self._amend_msg(mocker),
             caller=Caller.from_row("alice", "alice", "#chan"),
@@ -687,7 +681,7 @@ class TestReminderHelperMethods:
 
         mocker.patch("llm.plugin.schedule.addEvent")
 
-        result = plugin._schedule_reminder(
+        result = plugin.reminders.schedule(
             mock_irc,
             msg,
             Caller.from_row("testnick", "acct-testnick", msg.args[0]),
@@ -1319,7 +1313,7 @@ class TestReminderDeliveryClosure:
         return plugin
 
     def test_cancel_takes_back_the_clock(self, plugin: MagicMock, mocker: MockerFixture) -> None:
-        mock_world = mocker.patch("llm.plugin.world")
+        mock_world = mocker.patch("llm.reminders.world")
         mock_irc = mocker.MagicMock()
         mock_world.ircs = [mock_irc]
         put_reminder(
@@ -1329,7 +1323,7 @@ class TestReminderDeliveryClosure:
             ),
         )
 
-        plugin._cancel_reminder("llm_remind_a")
+        plugin.reminders.cancel("llm_remind_a")
 
         plugin.llm_service.send_reaction.assert_called_once_with(
             mock_irc, "#chan", "m1", "⏰", remove=True
@@ -1338,7 +1332,7 @@ class TestReminderDeliveryClosure:
     def test_cancel_in_pm_unreacts_to_the_sender(
         self, plugin: MagicMock, mocker: MockerFixture
     ) -> None:
-        mock_world = mocker.patch("llm.plugin.world")
+        mock_world = mocker.patch("llm.reminders.world")
         mock_irc = mocker.MagicMock()
         mock_world.ircs = [mock_irc]
         put_reminder(
@@ -1348,25 +1342,25 @@ class TestReminderDeliveryClosure:
             ),
         )
 
-        plugin._cancel_reminder("llm_remind_a")
+        plugin.reminders.cancel("llm_remind_a")
 
         assert plugin.llm_service.send_reaction.call_args.args[1] == "Rubin"
 
     def test_cancel_without_msgid_sends_nothing(
         self, plugin: MagicMock, mocker: MockerFixture
     ) -> None:
-        mocker.patch("llm.plugin.world").ircs = [mocker.MagicMock()]
+        mocker.patch("llm.reminders.world").ircs = [mocker.MagicMock()]
         put_reminder(
             plugin, make_reminder_row(event_name="llm_remind_a", nick="Rubin", channel="#chan")
         )
 
-        plugin._cancel_reminder("llm_remind_a")
+        plugin.reminders.cancel("llm_remind_a")
 
         plugin.llm_service.send_reaction.assert_not_called()
 
     def test_delivery_cleans_up_on_success(self, plugin: MagicMock, mocker: MockerFixture) -> None:
         """GIVEN delivery closure WHEN queueMsg succeeds THEN cleans up reminder."""
-        mock_world = mocker.patch("llm.plugin.world")
+        mock_world = mocker.patch("llm.agenda_runner.world")
         mock_irc = mocker.MagicMock()
         mock_world.ircs = [mock_irc]
 
@@ -1392,7 +1386,7 @@ class TestReminderDeliveryClosure:
         self, plugin: MagicMock, mocker: MockerFixture
     ) -> None:
         """GIVEN reminder set via PM WHEN delivered THEN sends to user nick, not bot nick."""
-        mock_world = mocker.patch("llm.plugin.world")
+        mock_world = mocker.patch("llm.agenda_runner.world")
         mock_irc = mocker.MagicMock()
         mock_world.ircs = [mock_irc]
         plugin.llm_service.sanitize_output.side_effect = lambda x: x
@@ -1421,7 +1415,7 @@ class TestReminderDeliveryClosure:
         self, plugin: MagicMock, mocker: MockerFixture
     ) -> None:
         """GIVEN reminder set in channel WHEN delivered THEN sends to channel."""
-        mock_world = mocker.patch("llm.plugin.world")
+        mock_world = mocker.patch("llm.agenda_runner.world")
         mock_irc = mocker.MagicMock()
         mock_world.ircs = [mock_irc]
         plugin.llm_service.sanitize_output.side_effect = lambda x: x
@@ -1447,7 +1441,7 @@ class TestReminderDeliveryClosure:
         self, plugin: MagicMock, mocker: MockerFixture
     ) -> None:
         """GIVEN a fire WHEN queueMsg raises THEN the reminder is still settled."""
-        mock_world = mocker.patch("llm.plugin.world")
+        mock_world = mocker.patch("llm.agenda_runner.world")
         mock_irc = mocker.MagicMock()
         mock_irc.queueMsg.side_effect = RuntimeError("send failed")
         mock_world.ircs = [mock_irc]
@@ -1495,7 +1489,7 @@ class TestReminderActionDelivery:
         """GIVEN an action reminder set without an account WHEN it fires THEN
         the nick-keyed memories and @instruct are not loaded: the nick may be
         someone else's account."""
-        mock_world = mocker.patch("llm.plugin.world")
+        mock_world = mocker.patch("llm.agenda_runner.world")
         active_irc = mocker.MagicMock()
         active_irc.nick = "testbot"
         mock_world.ircs = [active_irc]
@@ -1532,7 +1526,7 @@ class TestReminderActionDelivery:
         self, plugin: MagicMock, mocker: MockerFixture
     ) -> None:
         """GIVEN action reminder WHEN delivered THEN assistant_completion receives full callback set."""
-        mock_world = mocker.patch("llm.plugin.world")
+        mock_world = mocker.patch("llm.agenda_runner.world")
         active_irc = mocker.MagicMock()
         active_irc.nick = "testbot"
         mock_world.ircs = [active_irc]
@@ -1619,7 +1613,7 @@ class TestReminderActionDelivery:
         self, plugin: MagicMock, mocker: MockerFixture
     ) -> None:
         """GIVEN action reminder WHEN fired THEN uses ask bucket with unregistered fallback tier."""
-        mock_world = mocker.patch("llm.plugin.world")
+        mock_world = mocker.patch("llm.agenda_runner.world")
         active_irc = mocker.MagicMock()
         active_irc.nick = "testbot"
         mock_world.ircs = [active_irc]
@@ -1665,7 +1659,7 @@ class TestReminderActionDelivery:
         self, plugin: MagicMock, mocker: MockerFixture
     ) -> None:
         """GIVEN over-limit action reminder WHEN delivered THEN falls back to echo text."""
-        mock_world = mocker.patch("llm.plugin.world")
+        mock_world = mocker.patch("llm.agenda_runner.world")
         active_irc = mocker.MagicMock()
         active_irc.nick = "testbot"
         mock_world.ircs = [active_irc]
@@ -1704,7 +1698,7 @@ class TestReminderActionDelivery:
         self, plugin: MagicMock, mocker: MockerFixture
     ) -> None:
         """GIVEN assistant error WHEN action reminder fires THEN sends generic retry fallback."""
-        mock_world = mocker.patch("llm.plugin.world")
+        mock_world = mocker.patch("llm.agenda_runner.world")
         active_irc = mocker.MagicMock()
         active_irc.nick = "testbot"
         mock_world.ircs = [active_irc]
@@ -1747,7 +1741,7 @@ class TestReminderActionDelivery:
         self, plugin: MagicMock, mocker: MockerFixture
     ) -> None:
         """GIVEN a msgid and message-tags WHEN an action reminder fires THEN it replies to the request instead of restating it."""
-        mock_world = mocker.patch("llm.plugin.world")
+        mock_world = mocker.patch("llm.agenda_runner.world")
         active_irc = mocker.MagicMock()
         active_irc.nick = "testbot"
         active_irc.state.capabilities_ack = {"message-tags"}
@@ -1778,7 +1772,7 @@ class TestReminderActionDelivery:
         self, plugin: MagicMock, mocker: MockerFixture
     ) -> None:
         """GIVEN no message-tags WHEN an action reminder fires THEN the labelled text is kept and no tag is sent."""
-        mock_world = mocker.patch("llm.plugin.world")
+        mock_world = mocker.patch("llm.agenda_runner.world")
         active_irc = mocker.MagicMock()
         active_irc.nick = "testbot"
         active_irc.state.capabilities_ack = set()
@@ -1810,7 +1804,7 @@ class TestReminderActionDelivery:
     ) -> None:
         """GIVEN a ~900-char action result WHEN the reminder fires THEN it goes
         out as a teaser + URL instead of one PRIVMSG the server cuts off."""
-        mock_world = mocker.patch("llm.plugin.world")
+        mock_world = mocker.patch("llm.agenda_runner.world")
         active_irc = mocker.MagicMock()
         active_irc.nick = "testbot"
         active_irc.state.capabilities_ack = set()
@@ -1849,7 +1843,7 @@ class TestReminderActionDelivery:
         let history/registry/IrcMsg/rate-limit failures silently lose the
         reminder. The handler must wrap the whole per-irc action body.
         """
-        mock_world = mocker.patch("llm.plugin.world")
+        mock_world = mocker.patch("llm.agenda_runner.world")
         active_irc = mocker.MagicMock()
         active_irc.nick = "testbot"
         mock_world.ircs = [active_irc]
@@ -1894,7 +1888,7 @@ class TestReminderActionDelivery:
 
     def test_echo_delivery_unchanged(self, plugin: MagicMock, mocker: MockerFixture) -> None:
         """GIVEN non-action reminder WHEN delivered THEN legacy echo path is unchanged."""
-        mock_world = mocker.patch("llm.plugin.world")
+        mock_world = mocker.patch("llm.agenda_runner.world")
         active_irc = mocker.MagicMock()
         active_irc.nick = "testbot"
         mock_world.ircs = [active_irc]
@@ -1930,7 +1924,7 @@ class TestReminderActionDelivery:
         self, plugin: MagicMock, mocker: MockerFixture
     ) -> None:
         """GIVEN successful action fire WHEN delivered THEN log_usage is called under account."""
-        mock_world = mocker.patch("llm.plugin.world")
+        mock_world = mocker.patch("llm.agenda_runner.world")
         active_irc = mocker.MagicMock()
         active_irc.nick = "testbot"
         mock_world.ircs = [active_irc]
@@ -1979,7 +1973,7 @@ class TestReminderActionDelivery:
         self, plugin: MagicMock, mocker: MockerFixture
     ) -> None:
         """GIVEN [silent] response WHEN delivered THEN no IRC msg sent but usage still logged."""
-        mock_world = mocker.patch("llm.plugin.world")
+        mock_world = mocker.patch("llm.agenda_runner.world")
         active_irc = mocker.MagicMock()
         active_irc.nick = "testbot"
         mock_world.ircs = [active_irc]
@@ -2070,7 +2064,7 @@ class TestRoutingGateAndMechanicalReschedule:
         return plugin
 
     def _wire_active_irc(self, plugin: MagicMock, mocker: MockerFixture) -> MagicMock:
-        mock_world = mocker.patch("llm.plugin.world")
+        mock_world = mocker.patch("llm.agenda_runner.world")
         active_irc = mocker.MagicMock()
         active_irc.nick = "testbot"
         mock_world.ircs = [active_irc]
@@ -2137,7 +2131,7 @@ class TestRoutingGateAndMechanicalReschedule:
 
         def _list_then_respond(*_a, **_kw) -> AssistantResult:
             owner = Identity(raw_nick="alice", account="acct")
-            seen.append({name for name, _row in plugin._get_user_reminders(owner)})
+            seen.append({row.event_name for row in plugin.reminders.owned_by(owner)})
             return AssistantResult(content="ok", spend=Spend.ZERO)
 
         plugin.llm_service.assistant_completion.side_effect = _list_then_respond
@@ -2154,7 +2148,7 @@ class TestRoutingGateAndMechanicalReschedule:
         self._wire_active_irc(plugin, mocker)
 
         def _clear_then_respond(*_a, **_kw) -> AssistantResult:
-            plugin._remind_clear_for_assistant(Identity(raw_nick="alice", account="acct"))
+            plugin.reminders.clear_for_assistant(Identity(raw_nick="alice", account="acct"))
             return AssistantResult(content="ok", spend=Spend.ZERO)
 
         plugin.llm_service.assistant_completion.side_effect = _clear_then_respond
@@ -2213,7 +2207,8 @@ class TestRoutingGateAndMechanicalReschedule:
     ) -> None:
         """The row keeps the setter's msgid across fires, so a later fire
         still threads under the request and a cancel still takes back the ⏰."""
-        self._wire_active_irc(plugin, mocker)
+        active_irc = self._wire_active_irc(plugin, mocker)
+        mocker.patch("llm.reminders.world").ircs = [active_irc]
         plugin.llm_service.assistant_completion.return_value = AssistantResult(
             content="ok", spend=Spend.ZERO
         )
@@ -2225,7 +2220,7 @@ class TestRoutingGateAndMechanicalReschedule:
             recurrence_seconds=600,
             reply_msgid="m1",
         )
-        plugin._cancel_reminder("llm_remind_thread")
+        plugin.reminders.cancel("llm_remind_thread")
 
         args = plugin.llm_service.send_reaction.call_args.args
         assert args[2:] == ("m1", "⏰")
@@ -2297,15 +2292,15 @@ class TestReminderAcks:
         self._two_reminders(plugin)
         me = Identity(raw_nick="testnick", account=None)
 
-        assert plugin._find_user_reminder(me, "2") == "llm_remind_b_2"
-        assert plugin._find_user_reminder(me, "999") is None
+        assert plugin.reminders.find(me, "2") == "llm_remind_b_2"
+        assert plugin.reminders.find(me, "999") is None
 
     def test_delete_by_id_leaves_the_others(self, env) -> None:
         plugin, irc, msg = env
         self._two_reminders(plugin)
         me = Identity(raw_nick="testnick", account=None)
 
-        out = plugin._remind_delete_for_assistant(me, "2", irc=irc, msg=msg)
+        out = plugin.reminders.delete_for_assistant(me, "2", irc=irc, msg=msg)
 
         assert out.ok is True
         assert reminder_names(plugin) == {"llm_remind_a_1"}
@@ -2316,7 +2311,7 @@ class TestReminderAcks:
         self._two_reminders(plugin)
         me = Identity(raw_nick="testnick", account=None)
 
-        out = plugin._remind_delete_for_assistant(me, "999", irc=irc, msg=msg)
+        out = plugin.reminders.delete_for_assistant(me, "999", irc=irc, msg=msg)
 
         assert out.ok is False
         assert reminder_names(plugin) == {"llm_remind_a_1", "llm_remind_b_2"}
@@ -2327,8 +2322,8 @@ class TestReminderAcks:
         self._two_reminders(plugin)
         me = Identity(raw_nick="testnick", account=None)
 
-        plugin._remind_clear_for_assistant(me, irc=irc, msg=msg)
-        plugin._remind_clear_for_assistant(me, irc=irc, msg=msg)
+        plugin.reminders.clear_for_assistant(me, irc=irc, msg=msg)
+        plugin.reminders.clear_for_assistant(me, irc=irc, msg=msg)
 
         assert reminder_names(plugin) == set()
         assert self._reactions(plugin) == ["👍", "👌"]
@@ -2336,14 +2331,13 @@ class TestReminderAcks:
     def test_failed_set_reports_nothing_pending(self, env, mocker: MockerFixture) -> None:
         """A refused set must not tell the model something is now pending;
         that feeds fabricated "[reminder set: ...]" acks."""
-        from llm.plugin import LLM
 
         plugin, irc, msg = env
         plugin.llm_service.parse_reminder.return_value = ReminderParseResult(
             action="schedule", seconds=60, message="ping", confirmation="OK."
         )
         mocker.patch("llm.plugin.schedule.addEvent")
-        for i in range(LLM._REMINDER_MAX_PENDING_PER_USER):
+        for i in range(MAX_PENDING_PER_USER):
             put_reminder(
                 plugin,
                 make_reminder_row(
@@ -2351,7 +2345,7 @@ class TestReminderAcks:
                 ),
             )
 
-        out = plugin._remind_set_for_assistant(
+        out = plugin.reminders.set_for_assistant(
             irc, msg, Caller.from_row("testnick", None, "#test"), "in 1m ping"
         )
 
@@ -2372,7 +2366,7 @@ class TestFinishAgendaWhileClosing:
         plugin._llm_executor = mocker.MagicMock()
         plugin._llm_executor.closing = True
 
-        plugin._finish_agenda(agenda.Kind.REMINDER, "llm_remind_tea_1", time.time())
+        plugin.agenda_runner.finish(agenda.Kind.REMINDER, "llm_remind_tea_1", time.time())
 
         assert reminder_names(plugin) == {"llm_remind_tea_1"}
 

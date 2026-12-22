@@ -6479,7 +6479,7 @@ Examples (echo → action_prompt: ""):
 
         # The row is the schedule; this only brings the wakeup forward if the
         # new task is the next thing due.
-        self.plugin._arm_agenda()
+        self.plugin.agenda_runner.arm()
 
         return ScheduleLlmTaskResult(
             status="ok",
@@ -6537,7 +6537,7 @@ Examples (echo → action_prompt: ""):
         irc = world.getIrc(row.network) or (world.ircs[0] if world.ircs else None)
         if irc is None:
             self.log.warning("scheduled_llm_task fire: %s no irc; skipping this fire", event_name)
-            plugin._finish_agenda(agenda.Kind.TASK, event_name, fired_at)
+            plugin.agenda_runner.finish(agenda.Kind.TASK, event_name, fired_at)
             return
 
         msg = row.rehydrate_msg()
@@ -6549,7 +6549,7 @@ Examples (echo → action_prompt: ""):
             except Exception:
                 self.log.exception("scheduled_llm_task fire failed: %s", event_name)
             finally:
-                plugin._finish_agenda(agenda.Kind.TASK, event_name, fired_at)
+                plugin.agenda_runner.finish(agenda.Kind.TASK, event_name, fired_at)
 
         plugin._llm_executor.submit(f"scheduled_task:{event_name}", _worker)
 

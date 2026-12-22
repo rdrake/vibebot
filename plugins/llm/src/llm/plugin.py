@@ -15,7 +15,7 @@ import time
 import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
-from datetime import UTC, datetime, timedelta, timezone, tzinfo
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
 from urllib.parse import urlparse
@@ -37,14 +37,17 @@ from supybot.i18n import PluginInternationalization
 from . import (
     addressing,
     agenda,
+    agenda_runner,
     apikeys,
     aurora,
+    client_clock,
     delivery,
     irc_lookup,
     ircquery,
     limnoria_bridge,
     meme,
     meme_maker,
+    reminders,
     status_monitor,
     weather,
     weather_tools,
@@ -58,8 +61,6 @@ from .identity import UNAUTHENTICATED_KEY_PREFIX, Caller, Identity
 from .irc_lookup import network_of
 from .persistence import (
     LLMDatabase,
-    ReminderRow,
-    ScheduledLlmTaskRow,
     UsageRank,
     UsageSummary,
 )
@@ -82,12 +83,8 @@ from .service import (
 )
 from .tracing import TraceFilter, generate_request_id, request_id
 from .usertz import (
-    SOURCE_CTCP,
     SOURCE_SET,
-    UTC_DEFAULT,
     UserTz,
-    needs_zone,
-    offset_from_ctcp_time,
     parse_zone,
 )
 from .verse.aging import AgingOutcome
@@ -323,20 +320,6 @@ _VERSE_CHAT_FLAVOUR_NUDGE = (
     "Answer in this world's voice — vivid and a little larger-than-life — not a "
     "flat recital of these facts."
 )
-
-
-class ReminderScheduleResult(NamedTuple):
-    """Result of scheduling a reminder."""
-
-    ok: bool
-    message: str
-    # What is now pending, in fixed wording: "<message> in <n>s". The
-    # confirmation above is model-authored and often names neither, which
-    # leaves a later "make it 30s" with no antecedent.
-    summary: str = ""
-    # The parser asked the user something instead of scheduling; ``message``
-    # is the question. Nothing was set, so no ⏰ — and no ❌ either.
-    question: bool = False
 
 
 class PreflightResult(NamedTuple):
@@ -989,20 +972,14 @@ class LLM(callbacks.Plugin):
         self._roleplay_sticky: dict[tuple[str, str], float] = {}
         self._roleplay_sticky_lock = threading.Lock()
 
-        # Reminders and scheduled LLM tasks: the rows are the schedule, and
-        # one wakeup timer fires whatever is due (see agenda.py).
-        self.agenda = agenda.Agenda(self.db, owner_tz=self._owner_tz)
-        self._agenda_wakeup_at: float | None = None
-        self._agenda_wakeup_lock = threading.Lock()
-
-        # CTCP TIME fallback for users with no @tz; answers (and silences)
-        # persist in user_clock_offsets. Waiters hold the in-flight probe,
-        # keyed by lowercased nick, that the NOTICE fills in.
-        self._ctcp_tz_lock = threading.Lock()
-        self._ctcp_tz_waiters: dict[str, tuple[threading.Event, list[str]]] = {}
-
         # Every send from a worker thread goes through this.
         self.delivery = delivery.Delivery(self)
+        # Reminders and scheduled LLM tasks: the rows are the schedule, and
+        # one wakeup timer fires whatever is due (see agenda.py).
+        self.clock = client_clock.ClientClock(self)
+        self.agenda = agenda.Agenda(self.db, owner_tz=self.clock.owner_zone)
+        self.agenda_runner = agenda_runner.AgendaRunner(self)
+        self.reminders = reminders.Reminders(self)
         # Pending LIST / NAMES queries: fed by do322/do353 et al. on the
         # driver thread, awaited by @channels/@names and the irc_lookup tool.
         self._lookup = irc_lookup.IrcLookup(self.delivery, self.log)
@@ -1022,7 +999,7 @@ class LLM(callbacks.Plugin):
 
         # Arm the agenda wakeup from the persisted rows. Overdue reminders
         # and tasks come due on its first tick, never inside __init__.
-        self._arm_agenda()
+        self.agenda_runner.arm()
 
         # Startup notification tracking
         self._pending_channels: set[str] = set()
@@ -1101,7 +1078,7 @@ class LLM(callbacks.Plugin):
             "llm_status_poll",
             "llm_spaceweather_poll",
             "llm_startup_check",
-            self._AGENDA_WAKEUP_EVENT,
+            agenda_runner.WAKEUP_EVENT,
         ):
             drop_event(name)
         # Daily compaction timer teardown (PR 3 / E3).
@@ -1230,7 +1207,7 @@ class LLM(callbacks.Plugin):
         self._remember_own_msgid(irc, msg)
         self._remember_last_msgid(irc, msg)
         if msg.command == "NOTICE":
-            self._capture_ctcp_time(irc, msg)
+            self.clock.capture_reply(irc, msg)
             self._capture_ctcp_reply(irc, msg)
         if msg.command != "PRIVMSG" or len(msg.args) < 2:
             return msg
@@ -1941,140 +1918,6 @@ class LLM(callbacks.Plugin):
         """
         return ContextConfig(timeout_minutes=self.registryValue("contextTimeoutMinutes", channel))
 
-    def _send_reminder_text(
-        self,
-        irc: callbacks.Irc,
-        target: str,
-        nick: str,
-        text: str,
-        *,
-        label: str = "",
-        reply_msgid: str = "",
-    ) -> None:
-        """Match the inner _send closure semantics for reminder output.
-
-        Reminders bypass Delivery.long_reply, so collapse multi-line content
-        here (raw \\n in a PRIVMSG body causes Excess Flood disconnects
-        on AfterNET) and pastebin anything longer than one wire line.
-
-        ``reply_msgid`` threads the fire under the message that set the
-        reminder via ``+draft/reply``, matching draw delivery. When that tag
-        actually goes on the wire the ``Reminder (label):`` wrapper is
-        dropped — the client already shows the request, so restating it is
-        noise. When the server never negotiated ``message-tags`` the wrapper
-        stays, because an unattached line has to say what it is answering.
-        """
-        reply_to = reply_msgid if reply_msgid and irc_has_caps(irc, "message-tags") else None
-        if not reply_to:
-            text = f"Reminder ({label}): {text}" if label else f"Reminder: {text}"
-        safe_text = self.llm_service.sanitize_output(text)
-        line = self.delivery.unattended_line(nick, safe_text, target)
-        self.delivery.queue(irc, delivery.privmsg(target, line, reply_to))
-
-    _AGENDA_WAKEUP_EVENT = "llm_agenda_wakeup"
-
-    def _arm_agenda(self) -> None:
-        """Point the one agenda wakeup at the next reminder or task due.
-
-        Called after anything that adds, fires, or settles an entry. Only
-        ever moves the wakeup earlier: a wakeup that turns out early (its
-        entry was cancelled) finds nothing due and re-arms. Serialised,
-        because request threads and fire workers both arm it, and an
-        interleaved remove/add can lose the earlier wakeup or trip
-        Limnoria's duplicate-name assert.
-        """
-        try:
-            with self._agenda_wakeup_lock:
-                self._arm_agenda_locked()
-        except Exception:
-            # The rows are untouched, so the next arm (any new entry, any
-            # settled fire, a restart) still finds them.
-            self.log.exception("agenda_arm_failed")
-
-    def _arm_agenda_locked(self) -> None:
-        at = self.agenda.next_due_at()
-        if at is None:
-            return
-        now = time.time()
-        # Limnoria drops events in the past; an overdue entry fires next tick.
-        effective = max(at, now + 1)
-        current = self._agenda_wakeup_at
-        if current is not None and now < current <= effective:
-            return
-        drop_event(self._AGENDA_WAKEUP_EVENT)
-        schedule.addEvent(self._agenda_tick, effective, name=self._AGENDA_WAKEUP_EVENT)
-        self._agenda_wakeup_at = effective
-
-    def _agenda_tick(self) -> None:
-        """The agenda wakeup: fire everything due, then re-arm.
-
-        Runs on the scheduler thread. Each fire hands slow work to a worker;
-        whoever finishes a fire calls :meth:`_finish_agenda`.
-        """
-        with self._agenda_wakeup_lock:
-            self._agenda_wakeup_at = None
-        if self._llm_executor.closing:
-            return
-        try:
-            claim = self.agenda.claim_due()
-        except Exception:
-            self.log.exception("agenda_claim_failed")
-            claim = agenda.Claim(due=[], expired=[])
-        for gone in claim.expired:
-            self.log.info(
-                "agenda_expired kind=%s event=%s fire_at=%.3f",
-                gone.kind,
-                gone.row.event_name,
-                gone.row.fire_at,
-            )
-        for due in claim.due:
-            fired_at = time.time()
-            try:
-                if isinstance(due.row, ReminderRow):
-                    self._fire_reminder(due.row, fired_at)
-                else:
-                    self.llm_service.fire_scheduled_llm_task(due.row, fired_at)
-            except Exception:
-                self.log.exception(
-                    "agenda_fire_failed kind=%s event=%s", due.kind, due.row.event_name
-                )
-                self._finish_agenda(due.kind, due.row.event_name, fired_at)
-        self._arm_agenda()
-
-    def _finish_agenda(self, kind: agenda.Kind, event_name: str, fired_at: float) -> None:
-        """Settle a fired entry (reschedule it in place, or remove it) and re-arm.
-
-        Every fire path ends here. A second call for the same fire is a no-op
-        in the agenda, so it cannot advance a chain twice. Skipped while
-        shutting down, so a dying plugin does not write to the database; the
-        row is still there and fires again on the next start.
-        """
-        if self._llm_executor.closing:
-            return
-        try:
-            done = self.agenda.finish(kind, event_name, fired_at=fired_at)
-        except Exception:
-            self.log.exception("agenda_finish_failed kind=%s event=%s", kind, event_name)
-            self._arm_agenda()
-            return
-        if done.outcome is agenda.Outcome.RESCHEDULED:
-            self.log.info(
-                "agenda_reschedule kind=%s event=%s position=%s/%s next_fire_at=%.3f",
-                kind,
-                event_name,
-                done.chain_position,
-                done.cap,
-                done.next_fire_at,
-            )
-        elif done.outcome is not agenda.Outcome.DONE:
-            self.log.info(
-                "agenda_reschedule_skipped kind=%s event=%s reason=%s",
-                kind,
-                event_name,
-                done.outcome,
-            )
-        self._arm_agenda()
-
     def _unattended_ask_rate_limited(self, *, account: str | None, nick: str, now: float) -> bool:
         """Silent ask rate-limit PEEK for fires that bypass command preflight.
 
@@ -2112,7 +1955,7 @@ class LLM(callbacks.Plugin):
     ) -> AssistantResult:
         """Fire an LLM action outside the normal command preflight.
 
-        Shared plumbing for reminder action fires (``_fire_reminder_action``)
+        Shared plumbing for reminder action fires (``AgendaRunner``)
         and scheduled LLM tasks (``service._dispatch_scheduled_task``): both
         dispatch ``assistant_completion`` from a worker thread with no live
         command context, so the synthetic request context, the
@@ -2158,7 +2001,7 @@ class LLM(callbacks.Plugin):
             ),
             cleanup_fn=lambda n: self._run_memory_cleanup(n, channel),
             exclude_tools=exclude_tools,
-            **self._pending_task_fns(
+            **self.reminders.tool_callbacks(
                 caller=caller,
                 irc=irc,
                 msg=msg,
@@ -2205,187 +2048,6 @@ class LLM(callbacks.Plugin):
             )
         except Exception:
             self.log.exception("%s usage log failed: %s", command, log_context)
-
-    def _fire_reminder_action(
-        self,
-        row: ReminderRow,
-        *,
-        active_irc: callbacks.Irc,
-        target: str,
-        bot_nick: str,
-        fired_at: float,
-    ) -> None:
-        """Worker-thread reminder action body.
-
-        Resolves history, performs the LLM call, dispatches the response,
-        logs usage, and settles the fire with the agenda (which reschedules a
-        recurring row in place). Settling always runs in the worker's finally
-        regardless of inner-try outcome — a single failed fire does not kill
-        a recurring watch chain.
-        """
-        nick = row.nick
-        account = row.account
-        channel = row.channel
-        message = row.message
-        event_name = row.event_name
-        action_prompt = row.action_prompt
-        reply_msgid = row.reply_msgid
-        try:
-            msg_target = Caller.from_row(nick, account, channel).reply_target
-            msg_kwargs: dict[str, object] = {
-                "prefix": f"{nick}!~remind@scheduled",
-                "command": "PRIVMSG",
-                "args": (msg_target, ""),
-            }
-            if account:
-                msg_kwargs["server_tags"] = {"account": account}
-            synthetic_msg = ircmsgs.IrcMsg(**msg_kwargs)
-            # A fired reminder is a fired schedule: same depth cap as a task
-            # fire, so its turn cannot call schedule_llm_task.
-            synthetic_msg.tag("llm_schedule_depth", 1)
-
-            # The user's @instruct rides as user-role data (see assistant_completion
-            # user_instruction), not prepended to the system overlay.
-            result = self._run_unattended_assistant(
-                irc=active_irc,
-                msg=synthetic_msg,
-                # Without the frame, "check if you reminded me" reads as a
-                # request to audit the pending list (ibutsu, 2026-09-25).
-                prompt=(
-                    f"({nick}'s reminder, set earlier, is firing now: this "
-                    "reply IS the reminder being delivered, so it is no "
-                    f"longer pending.)\n\n{action_prompt}"
-                ),
-                caller=Caller.from_row(nick, account, channel),
-                bot_nick=bot_nick,
-                entry_route=PROFILE_REMIND_ACTION,
-                exclude_tools=frozenset({"set_reminder"}),
-            )
-            response = result.content.strip() if result.content else ""
-            is_silent = response == "[silent]"
-            # Booked before delivery, so a send that raises cannot lose the
-            # spend. Attributes the action fire's LLM cost to the chain owner.
-            self._log_unattended_usage(
-                nick=nick,
-                account=account,
-                channel=channel,
-                command="remind_action",
-                prompt=action_prompt,
-                result=result,
-                silent=is_silent,
-                log_context=f"event={event_name}",
-            )
-            if is_silent:
-                pass  # No user-visible output this fire.
-            elif not response:
-                self._send_reminder_text(
-                    active_irc,
-                    target,
-                    nick,
-                    f"{message} (action returned empty response)",
-                    reply_msgid=reply_msgid,
-                )
-            else:
-                self._send_reminder_text(
-                    active_irc,
-                    target,
-                    nick,
-                    response,
-                    label=message,
-                    reply_msgid=reply_msgid,
-                )
-        except Exception:
-            self.log.exception(
-                "reminder_action_delivery_failed nick=%s channel=%s event=%s",
-                nick,
-                channel,
-                event_name,
-            )
-            try:
-                self._send_reminder_text(
-                    active_irc,
-                    target,
-                    nick,
-                    f"Action '{message}' failed. (Set this reminder again to retry.)",
-                    reply_msgid=reply_msgid,
-                )
-            except Exception:
-                self.log.exception(
-                    "reminder_action_fallback_failed nick=%s channel=%s event=%s",
-                    nick,
-                    channel,
-                    event_name,
-                )
-        finally:
-            # Runs even if the inner try raised — recurring chains survive a
-            # single failed fire.
-            self._finish_agenda(agenda.Kind.REMINDER, event_name, fired_at)
-
-    def _fire_reminder(self, row: ReminderRow, fired_at: float) -> None:
-        """Fire a due reminder: runs on the scheduler thread, from the agenda wakeup.
-
-        Resolves the active IRC connection, runs the rate-limit precheck,
-        then either submits the heavy LLM-call body to the executor (for
-        action-prompt reminders) or sends the plain-echo reminder directly.
-        The fire is settled with the agenda here for every branch that does
-        not reach a worker; the worker settles its own.
-        """
-        nick = row.nick
-        account = row.account
-        message = row.message
-        event_name = row.event_name
-        reply_msgid = row.reply_msgid
-        # A PM reminder stores a nick as its channel (the bot's own, in rows
-        # set before the reply target was stored); deliver to the user.
-        target = Caller.from_row(nick, account, row.channel).reply_target
-        submitted = False
-        try:
-            active_irc = next(iter(world.ircs), None)
-            if active_irc is None:
-                return
-
-            # Plain echo delivery.
-            if not row.action_prompt:
-                self._send_reminder_text(active_irc, target, nick, message, reply_msgid=reply_msgid)
-                return
-
-            bot_nick = getattr(active_irc, "nick", None)
-            if not bot_nick:
-                self.log.warning(
-                    "reminder_action_missing_bot_nick nick=%s channel=%s event=%s",
-                    nick,
-                    row.channel,
-                    event_name,
-                )
-                self._send_reminder_text(active_irc, target, nick, message, reply_msgid=reply_msgid)
-                return
-
-            if self._unattended_ask_rate_limited(account=account, nick=nick, now=fired_at):
-                self._send_reminder_text(
-                    active_irc,
-                    target,
-                    nick,
-                    f"{message} (action skipped — ask rate limit reached)",
-                    reply_msgid=reply_msgid,
-                )
-                return
-
-            if self._llm_executor.closing:
-                return
-
-            self._llm_executor.submit(
-                f"reminder:{event_name}",
-                self._fire_reminder_action,
-                row,
-                active_irc=active_irc,
-                target=target,
-                bot_nick=bot_nick,
-                fired_at=fired_at,
-            )
-            submitted = True
-        finally:
-            if not submitted:
-                self._finish_agenda(agenda.Kind.REMINDER, event_name, fired_at)
 
     @contextlib.contextmanager
     def _allow_concurrent(self):
@@ -5385,7 +5047,7 @@ class LLM(callbacks.Plugin):
                     extra_handlers=combined_handlers,
                     manage_typing=False,
                     exclude_tools=self._pending_task_excludes(channel),
-                    **self._pending_task_fns(caller=caller, irc=irc, msg=msg),
+                    **self.reminders.tool_callbacks(caller=caller, irc=irc, msg=msg),
                 )
 
                 response = result.content
@@ -5498,7 +5160,7 @@ class LLM(callbacks.Plugin):
                         system_prompt=draw_system_prompt,
                         draw_fn=lambda p, **kw: self._draw_for_assistant(irc, msg, p, **kw),
                         manage_typing=False,
-                        **self._pending_task_fns(caller=caller, irc=irc, msg=msg),
+                        **self.reminders.tool_callbacks(caller=caller, irc=irc, msg=msg),
                     )
 
                     self._reply_and_book(
@@ -6282,8 +5944,6 @@ class LLM(callbacks.Plugin):
         """Show usage stats for a specific channel."""
         irc.reply(self._channel_usage_text(channel, self._month_start_ts()), prefixNick=False)
 
-    # Reminder helper methods (testable without Limnoria wrap decorator)
-
     def _pending_task_excludes(self, channel: str | None) -> frozenset[str]:
         """Tool names to drop from a user-facing request for ``channel``.
 
@@ -6297,326 +5957,6 @@ class LLM(callbacks.Plugin):
         if self.registryValue("pendingTasksEnabled", channel):
             return frozenset()
         return PENDING_TASK_TOOLS
-
-    def _pending_task_fns(
-        self,
-        *,
-        caller: Caller,
-        irc: callbacks.Irc,
-        msg: IrcMsg,
-        pass_irc_msg_to_callbacks: bool = True,
-    ) -> dict[str, Callable[..., object]]:
-        """Build the unified pending-task tool dict for assistant calls.
-
-        Returns callables for the consolidated ``list_pending_tasks`` /
-        ``cancel_pending_task`` / ``cancel_all_pending_tasks`` /
-        ``set_reminder`` / ``schedule_llm_task`` tool surface. The list and
-        cancel paths span both reminders (``set_reminder``) and scheduled
-        LLM tasks (``schedule_llm_task``) so the model can never look at
-        only one kind when the user asks "what do I have scheduled?" or
-        "cancel my X".
-
-        ``pass_irc_msg_to_callbacks`` is False on the action-fire path: its
-        ``synthetic_msg`` has no msgid, so passing ``irc``/``msg`` through
-        would just invoke ``_react`` only to have its msgid check fail.
-        """
-        identity = caller.identity
-        react_irc = irc if pass_irc_msg_to_callbacks else None
-        react_msg = msg if pass_irc_msg_to_callbacks else None
-
-        def set_reminder_fn(text: str) -> ToolCallbackResult:
-            return self._remind_set_for_assistant(irc, msg, caller, text)
-
-        def schedule_fn(
-            *,
-            when_natural: str,
-            prompt: str,
-            reply_target: str | None = None,
-        ) -> dict[str, object]:
-            # The action-fire path is not the user asking, so it does not probe;
-            # neither does a relative time, which lands the same in any zone.
-            probe = needs_zone(f"{when_natural} {prompt}")
-            user_tz = self._resolve_user_tz(identity, irc=react_irc if probe else None)
-            result = self.llm_service.schedule_llm_task(
-                irc=irc,
-                msg=msg,
-                creator_nick=identity.raw_nick,
-                account=identity.account,
-                channel=caller.reply_target,
-                when_natural=when_natural,
-                prompt=prompt,
-                reply_target=reply_target,
-                user_tz=user_tz,
-            )
-            return {
-                "status": result.status,
-                "event_name": result.event_name,
-                "fire_at": result.fire_at,
-                "message": result.message,
-                "note": result.note,
-            }
-
-        def list_pending_tasks_fn() -> list[dict[str, object]]:
-            tasks: list[dict[str, object]] = []
-            for name, data in self._get_user_reminders(identity):
-                # event-name format: "llm_remind_<id>", stable across a
-                # recurring chain's fires; the LLM only needs the trailing id.
-                rid = name.split("_")[-1]
-                tasks.append(
-                    {
-                        "kind": "reminder",
-                        "id": rid,
-                        "when": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(data.fire_at)),
-                        "channel": data.channel,
-                        "description": data.message,
-                    }
-                )
-            for row in self.llm_service.list_scheduled_llm_tasks(
-                creator_nick=identity.raw_nick, account=identity.account
-            ):
-                tasks.append(
-                    {
-                        "kind": "scheduled_task",
-                        "id": row.event_name,
-                        "when": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(row.fire_at)),
-                        "channel": row.channel,
-                        "description": row.prompt[:80],
-                        "recurrence": (
-                            f"every {row.recurrence_seconds}s"
-                            if row.recurrence_seconds is not None
-                            else row.recurrence_rrule
-                        ),
-                    }
-                )
-            return tasks
-
-        def cancel_pending_task_fn(task_id: str) -> dict[str, object]:
-            if task_id.startswith("llm_task_"):
-                result = self.llm_service.cancel_scheduled_llm_task(
-                    event_name=task_id,
-                    creator_nick=identity.raw_nick,
-                    account=identity.account,
-                )
-                return {
-                    "status": result.status,
-                    "kind": "scheduled_task",
-                    "id": result.event_name,
-                    "message": result.message,
-                }
-            result = self._remind_delete_for_assistant(
-                identity, task_id, irc=react_irc, msg=react_msg
-            )
-            return {
-                "status": "ok" if result.ok else "error",
-                "kind": "reminder",
-                "id": task_id,
-                "message": result.message,
-            }
-
-        def cancel_all_pending_tasks_fn() -> dict[str, object]:
-            reminder_msg = self._remind_clear_for_assistant(identity, irc=react_irc, msg=react_msg)
-            scheduled_rows = self.llm_service.list_scheduled_llm_tasks(
-                creator_nick=identity.raw_nick, account=identity.account
-            )
-            scheduled_cancelled = 0
-            for row in scheduled_rows:
-                result = self.llm_service.cancel_scheduled_llm_task(
-                    event_name=row.event_name,
-                    creator_nick=identity.raw_nick,
-                    account=identity.account,
-                )
-                if result.status == "ok":
-                    scheduled_cancelled += 1
-            return {
-                "reminders_message": reminder_msg,
-                "scheduled_tasks_cancelled": scheduled_cancelled,
-            }
-
-        return {
-            "set_reminder_fn": set_reminder_fn,
-            "schedule_llm_task_fn": schedule_fn,
-            "list_pending_tasks_fn": list_pending_tasks_fn,
-            "cancel_pending_task_fn": cancel_pending_task_fn,
-            "cancel_all_pending_tasks_fn": cancel_all_pending_tasks_fn,
-        }
-
-    def _get_user_reminders(self, caller: Identity) -> list[tuple[str, ReminderRow]]:
-        """Get reminders belonging to a specific user.
-
-        Match policy (:meth:`Identity.owns`): a reminder stored with an
-        account belongs only to a caller authenticated as that account, so
-        its owner keeps it across a nick change and a nick squatter never
-        sees it; a reminder stored without one matches by nick.
-
-        Args:
-            caller: The requesting user's :class:`Identity`.
-
-        Returns:
-            List of ``(event_name, ReminderRow)`` pairs owned by ``caller``.
-        """
-        return [
-            (row.event_name, row)
-            for row in self.agenda.pending_reminders()
-            if caller.owns(Identity(raw_nick=row.nick, account=row.account))
-        ]
-
-    def _format_reminders(
-        self,
-        reminders: list[tuple[str, ReminderRow]],
-    ) -> str:
-        """Format reminders list for display.
-
-        Args:
-            reminders: List of ``(event_name, ReminderRow)`` pairs.
-
-        Returns:
-            Formatted string for IRC display
-        """
-        parts = []
-        for name, data in reminders:
-            message = data.message
-            action_prompt = data.action_prompt
-            # Truncate long messages
-            preview = message[:40] + "..." if len(message) > 40 else message
-            # Extract ID from event name
-            reminder_id = name.split("_")[-1]
-            marker = " [auto]" if action_prompt else ""
-            parts.append(f"#{reminder_id}: {preview}{marker}")
-        return " | ".join(parts)
-
-    def _find_user_reminder(self, caller: Identity, reminder_id: str) -> str | None:
-        """Find a reminder event name by ID, scoped to the caller's identity.
-
-        Args:
-            caller: The requesting user's :class:`Identity`.
-            reminder_id: Reminder ID (last part of event name).
-
-        Returns:
-            Event name if found and owned by the caller, ``None`` otherwise.
-        """
-        for name, _row in self._get_user_reminders(caller):
-            if name.endswith(f"_{reminder_id}"):
-                return name
-        return None
-
-    def _user_scheduled_tasks(self, caller: Identity) -> list[ScheduledLlmTaskRow]:
-        """Scheduled LLM tasks owned by ``caller``.
-
-        Ownership here is account-only, stricter than
-        :meth:`_get_user_reminders`, which still matches nick-only reminders
-        by nick: scheduling refuses without an
-        authenticated account, so an accountless caller owns no tasks and
-        gets an empty list. :meth:`_cancel_user_scheduled_task` applies the
-        same rule, so the two halves of ``@remind`` agree on who owns what.
-        """
-        return self.llm_service.list_scheduled_llm_tasks(
-            creator_nick=caller.raw_nick, account=caller.account
-        )
-
-    @staticmethod
-    def _task_id(event_name: str) -> str:
-        """The short id shown to users, from a ``llm_task_<id>`` event name."""
-        return event_name.removeprefix("llm_task_")
-
-    @classmethod
-    def _format_scheduled_tasks(cls, rows: list[ScheduledLlmTaskRow]) -> str:
-        """Format scheduled tasks for display, matching the reminder layout."""
-        parts = []
-        for row in rows:
-            preview = row.prompt[:40] + "..." if len(row.prompt) > 40 else row.prompt
-            parts.append(f"#{cls._task_id(row.event_name)}: {preview} [task]")
-        return " | ".join(parts)
-
-    def _cancel_user_scheduled_task(self, caller: Identity, task_id: str) -> bool:
-        """Cancel one of ``caller``'s scheduled tasks. True when it went.
-
-        Accepts either the short id shown by ``@remind list`` or the full
-        ``llm_task_<id>`` event name. Ownership is re-checked by the service,
-        so an id guessed off another user's task is refused there rather than
-        here.
-        """
-        event_name = task_id if task_id.startswith("llm_task_") else f"llm_task_{task_id}"
-        result = self.llm_service.cancel_scheduled_llm_task(
-            event_name=event_name,
-            creator_nick=caller.raw_nick,
-            account=caller.account,
-        )
-        return result.status == "ok"
-
-    @staticmethod
-    def _describe_pending(reminders: int, tasks: int) -> str:
-        """ "1 reminder and 2 scheduled tasks" — omitting whichever count is 0."""
-        bits = []
-        if reminders:
-            bits.append(f"{reminders} reminder{'' if reminders == 1 else 's'}")
-        if tasks:
-            bits.append(f"{tasks} scheduled task{'' if tasks == 1 else 's'}")
-        return " and ".join(bits)
-
-    def _remind_list(self, irc: callbacks.Irc, caller: Identity) -> None:
-        """List the calling user's pending reminders and scheduled tasks."""
-        user_reminders = self._get_user_reminders(caller)
-        tasks = self._user_scheduled_tasks(caller)
-        if not user_reminders and not tasks:
-            irc.reply(_("You have no pending reminders or scheduled tasks."))
-            return
-        parts = []
-        if user_reminders:
-            parts.append(self._format_reminders(user_reminders))
-        if tasks:
-            parts.append(self._format_scheduled_tasks(tasks))
-        irc.reply(" | ".join(parts))
-
-    def _get_reminders_for_target(self, target: str) -> list[tuple[str, ReminderRow]]:
-        """Return reminders whose stored nick or account matches ``target``.
-
-        Owner-only callers identify another user by either the nick that
-        scheduled the reminder or the NickServ account it was stored
-        under, case-insensitively.
-        """
-        target_lower = ircutils.toLower(target)
-        return [
-            (row.event_name, row)
-            for row in self.agenda.pending_reminders()
-            if ircutils.toLower(row.nick) == target_lower
-            or (row.account and ircutils.toLower(row.account) == target_lower)
-        ]
-
-    def _find_reminder_for_target(self, target: str, reminder_id: str) -> str | None:
-        """Find a single reminder owned by ``target`` by reminder ID."""
-        for name, _row in self._get_reminders_for_target(target):
-            if name.endswith(f"_{reminder_id}"):
-                return name
-        return None
-
-    _REMINDER_MAX_PENDING_PER_USER = 25  # cap one-shot accumulation per user
-    # A restatement of a reminder set this recently reads as a correction to it
-    # ("no, wait, make it 2 minutes") rather than a second reminder. Keyed on
-    # when the row was created, not on when it fires, so an amendment that
-    # moves the time a long way is still recognised. Wide enough to span a
-    # request and the follow-up that revises it, narrow enough that "take a
-    # break in 1h" and, an hour later, "take a break in 3h" both stand.
-    _REMINDER_AMEND_WINDOW_SECONDS = 120
-
-    def _find_amendable_reminder(
-        self, caller: Identity, *, message: str, now: float
-    ) -> ReminderRow | None:
-        """Return a just-created pending reminder of ``caller``'s restating ``message``.
-
-        Only pending rows are compared. A fired one-shot has already been
-        deleted, so asking for the same thing again afterwards still
-        schedules a new one. A recurring reminder keeps the ``created_at`` of
-        the request that set it across fires, so restating it later is a new
-        reminder, not an amendment that ends the chain.
-        """
-        wanted = message.strip().casefold()
-        for _name, row in self._get_user_reminders(caller):
-            if (
-                row.message.strip().casefold() == wanted
-                and now - row.created_at <= self._REMINDER_AMEND_WINDOW_SECONDS
-            ):
-                return row
-        return None
 
     def _react(self, irc: callbacks.Irc, msg: IrcMsg, emoji: str) -> bool:
         """Send a +draft/react reaction to ``msg``. Returns True if queued.
@@ -6659,328 +5999,6 @@ class LLM(callbacks.Plugin):
         if not self._react(irc, msg, emoji):
             irc.reply(fallback_text, prefixNick=prefixNick)
 
-    def _cancel_reminder(self, event_name: str) -> None:
-        """Cancel a reminder by deleting its row.
-
-        The row is the only cancel truth: a fire already running finds it
-        gone when it finishes and does not reschedule. Also takes back the ⏰
-        put on the message that set it, so a cancelled reminder does not
-        still look pending in the channel.
-        """
-        row = self.db.get_reminder(event_name)
-        self.db.delete_reminder(event_name)
-        irc = next(iter(world.ircs), None)
-        if row is None or not row.reply_msgid or irc is None:
-            return
-        # A PM reminder stores a nick as its channel; the reaction went to
-        # the sender, as in _react.
-        target = Caller.from_row(row.nick, row.account, row.channel).reply_target
-        self.llm_service.send_reaction(irc, target, row.reply_msgid, "⏰", remove=True)
-
-    _CTCP_TIME_TIMEOUT_SECONDS = 3.0
-    # A client clock goes stale when DST flips or its owner travels, so the
-    # probe path re-asks after a week. Paths that cannot probe keep using the
-    # old answer: last week's offset is closer than UTC.
-    _CTCP_TIME_REFRESH_SECONDS = 7 * 86400
-
-    def _resolve_user_tz(self, caller: Identity, *, irc: callbacks.Irc | None = None) -> UserTz:
-        """The caller's zone: @tz, else their client clock, else UTC.
-
-        ``irc`` enables the CTCP TIME probe. Leave it out on paths that must
-        not block or talk to the user (a recurring reminder rescheduling
-        itself); they still get the stored answer, however old.
-
-        An accountless caller gets UTC: both stores key on account-or-nick,
-        so their nick could be someone else's account.
-        """
-        if not caller.account:
-            return UTC_DEFAULT
-        zone = parse_zone(self.db.get_user_timezone(caller.key) or "")
-        if zone is not None:
-            return UserTz(tz=zone, source=SOURCE_SET)
-
-        stored = self.db.get_clock_offset(caller.key)
-        fresh = stored is not None and stored[1] + self._CTCP_TIME_REFRESH_SECONDS > time.time()
-        if irc is not None and not fresh:
-            offset = self._probe_ctcp_tz(irc, caller.raw_nick)
-            seconds = None if offset is None else int(offset.utcoffset(None).total_seconds())
-            self.db.save_clock_offset(caller.key, seconds)
-        elif stored is not None and stored[0] is not None:
-            offset = timezone(timedelta(seconds=stored[0]))
-        else:
-            offset = None
-        if offset is not None:
-            return UserTz(tz=offset, source=SOURCE_CTCP)
-        return UTC_DEFAULT
-
-    def _owner_tz(self, nick: str, account: str | None) -> tzinfo:
-        """Zone for a stored reminder or task's owner, without probing."""
-        return self._resolve_user_tz(Identity(raw_nick=nick, account=account)).tz
-
-    def _probe_ctcp_tz(self, irc: callbacks.Irc, nick: str) -> timezone | None:
-        """Ask ``nick``'s client for its clock and wait briefly for the answer.
-
-        Many clients never answer (most mobile ones), and a bouncer answers
-        with its own clock. The caller stores a silence like an answer, so
-        the wait is paid at most once a week per user.
-        """
-        key = ircutils.toLower(nick)
-        with self._ctcp_tz_lock:
-            waiter = self._ctcp_tz_waiters.get(key)
-            owner = waiter is None
-            if owner:
-                waiter = (threading.Event(), [])
-                self._ctcp_tz_waiters[key] = waiter
-        event, replies = waiter
-        if owner:
-            self.delivery.queue(irc, ircmsgs.privmsg(nick, "\x01TIME\x01"))
-        event.wait(self._CTCP_TIME_TIMEOUT_SECONDS)
-
-        offset = offset_from_ctcp_time(replies[0], datetime.now(UTC)) if replies else None
-        if owner:
-            with self._ctcp_tz_lock:
-                self._ctcp_tz_waiters.pop(key, None)
-        log.info(
-            "ctcp_time nick=%s answered=%s offset=%s",
-            nick,
-            bool(replies),
-            offset,
-        )
-        return offset
-
-    def _capture_ctcp_time(self, irc: callbacks.Irc, msg: IrcMsg) -> None:
-        """Hand a CTCP TIME reply to the probe waiting on its sender.
-
-        Unsolicited replies are ignored, so nobody can set another user's
-        offset by sending the bot a crafted NOTICE.
-        """
-        if len(msg.args) < 2 or not ircutils.strEqual(msg.args[0], irc.nick):
-            return
-        text = msg.args[1]
-        if not text.startswith("\x01TIME "):
-            return
-        with self._ctcp_tz_lock:
-            waiter = self._ctcp_tz_waiters.get(ircutils.toLower(msg.nick or ""))
-            if waiter is None or waiter[1]:
-                return
-            waiter[1].append(text[len("\x01TIME ") :].rstrip("\x01"))
-        waiter[0].set()
-
-    def _schedule_reminder(
-        self,
-        irc: callbacks.Irc,
-        msg: IrcMsg,
-        caller: Caller,
-        text: str,
-    ) -> ReminderScheduleResult:
-        """Parse, validate, and schedule a reminder.
-
-        The caller's raw nick is stored as the reminder's owning nick (used
-        for the synthetic message prefix at fire time and as the fallback
-        match when the caller has no account). The account is captured
-        separately and is the preferred match key on lookup. The reply
-        target is stored as the reminder's channel.
-
-        A recurring reminder's later fires are the agenda's business (it
-        moves this row in place and enforces the chain cap); this only ever
-        starts a chain, at position 1.
-        """
-        identity = caller.identity
-        channel = caller.reply_target
-        # Resolved before taking an executor permit: the CTCP probe can wait
-        # seconds on the user's client. A request with no wall clock in it
-        # does not probe: "in 20 minutes" needs no zone.
-        probe = needs_zone(text)
-        user_tz = self._resolve_user_tz(identity, irc=irc if probe else None)
-
-        with (
-            self._trace_request("remind", identity.key, channel),
-            self._allow_concurrent(),
-            self._llm_executor.permit(),
-        ):
-            result = self.llm_service.parse_reminder(text, channel, user_tz=user_tz)
-
-        if result.action == "clarify":
-            # Not ok: a question read as success got a ⏰ and, in chat, had its
-            # text dropped as a redundant ack, so the user never saw it.
-            return ReminderScheduleResult(ok=False, message=result.confirmation, question=True)
-
-        if result.seconds is None:
-            return ReminderScheduleResult(
-                ok=False, message="Could not determine when to set the reminder."
-            )
-
-        if result.seconds < 10:
-            return ReminderScheduleResult(
-                ok=False, message="Reminder must be at least 10 seconds from now."
-            )
-
-        now = time.time()
-        if now + result.seconds >= agenda.reminder_horizon(now, user_tz.tz):
-            return ReminderScheduleResult(
-                ok=False, message="Reminder can't be more than a year out."
-            )
-
-        pending = len(self._get_user_reminders(identity))
-        if pending >= self._REMINDER_MAX_PENDING_PER_USER:
-            return ReminderScheduleResult(
-                ok=False,
-                message=(
-                    f"You already have {pending} pending reminders "
-                    f"(cap {self._REMINDER_MAX_PENDING_PER_USER}). "
-                    "Cancel some first."
-                ),
-            )
-
-        reminder_message = result.message or text
-        # msgid of the message that asked for the reminder, so the fire can be
-        # threaded under it. Absent on servers without message-tags.
-        reply_msgid = (getattr(msg, "server_tags", None) or {}).get("msgid") or ""
-        # A second set_reminder for a request just handled is a restatement,
-        # never a second reminder. It arrives two ways: the user revising
-        # themselves ("no, wait, make it 2 minutes"), and the model re-issuing
-        # the call because its own ack has not reached stored context yet — a
-        # follow-up sent seconds later races the previous turn's write, so both
-        # turns see identical history (observed 2026-09-03: one "in 60s"
-        # request plus a follow-up produced two rows and two fires). Neither is
-        # fixable at the history layer, so both collapse here: drop the earlier
-        # row and let the new one take its place. A follow-up that carried no
-        # new time re-parses to the same delay, so this degrades to "keep one
-        # reminder" on its own.
-        existing = self._find_amendable_reminder(identity, message=reminder_message, now=now)
-        if existing is not None:
-            self.log.info(
-                "reminder_amended event=%s nick=%s old_fire_in=%is new_fire_in=%is",
-                existing.event_name,
-                identity.key,
-                max(0, int(existing.fire_at - now)),
-                int(result.seconds),
-            )
-            self._cancel_reminder(existing.event_name)
-
-        event_name = f"llm_remind_{uuid.uuid4().hex[:12]}"
-        try:
-            self.db.save_reminder(
-                event_name,
-                identity.raw_nick,
-                channel,
-                reminder_message,
-                now + result.seconds,
-                action_prompt=result.action_prompt,
-                account=identity.account,
-                recurrence_seconds=result.recurrence_seconds,
-                recurrence_rrule=result.recurrence_rrule,
-                watch_mode=result.watch_mode,
-                reply_msgid=reply_msgid,
-            )
-        except Exception as e:
-            self.log.error("Failed to schedule reminder: %s", e)
-            return ReminderScheduleResult(ok=False, message="Failed to set reminder.")
-        self._arm_agenda()
-
-        reply = self.llm_service.sanitize_output(result.confirmation)
-        if result.note:
-            reply = f"{reply} ({self.llm_service.sanitize_output(result.note)})"
-        return ReminderScheduleResult(
-            ok=True,
-            message=reply,
-            summary=f"{reminder_message} in {int(result.seconds)}s",
-        )
-
-    def _remind_set(self, irc: callbacks.Irc, msg: IrcMsg, caller: Caller, text: str) -> None:
-        """Parse and schedule a natural language reminder via IRC."""
-        result = self._schedule_reminder(irc, msg, caller, text)
-        if result.ok:
-            self._ack(irc, msg, "⏰", result.message, prefixNick=True)
-            return
-        if result.question:
-            self.delivery.reply(irc, result.message, prefixNick=True)
-            return
-        log.info(
-            "remind_set blocked nick=%s reason=%s",
-            caller.identity.key,
-            result.message,
-        )
-        self._react(irc, msg, "❌")
-        self.delivery.error(irc, _(result.message))
-
-    def _remind_set_for_assistant(
-        self,
-        irc: callbacks.Irc,
-        msg: IrcMsg,
-        caller: Caller,
-        text: str,
-    ) -> ToolCallbackResult:
-        """Parse and schedule a reminder, returning a ToolCallbackResult for meta.
-
-        Reacts ⏰ to ``msg`` on success and ❌ on cap/parse failure so the
-        user gets a visual acknowledgment regardless of whether the model
-        speaks. The chat reply path suppresses an empty post-tool reply
-        via the structured ``last_successful_tool`` signal.
-        """
-        from .assistant import ToolCallbackResult as _ToolCallbackResult
-
-        result = self._schedule_reminder(irc, msg, caller, text)
-        if result.question:
-            return _ToolCallbackResult(False, f"Not scheduled. Ask the user: {result.message}")
-        self._react(irc, msg, "⏰" if result.ok else "❌")
-        message = result.message
-        if result.ok and result.summary:
-            message = f"{message} (now pending: {result.summary})"
-        return _ToolCallbackResult(result.ok, message)
-
-    def _remind_delete_for_assistant(
-        self,
-        caller: Identity,
-        reminder_id: str,
-        *,
-        irc: callbacks.Irc | None = None,
-        msg: IrcMsg | None = None,
-    ) -> ToolCallbackResult:
-        """Delete a reminder by ID, scoped to the caller's identity.
-
-        When ``irc``/``msg`` are provided, reacts 👍 on success and ❌
-        when no matching reminder exists (so the chat path can suppress
-        the empty post-tool reply without leaving the user wondering).
-        """
-        from .assistant import ToolCallbackResult as _ToolCallbackResult
-
-        target = self._find_user_reminder(caller, reminder_id)
-        if target is None:
-            if irc is not None and msg is not None:
-                self._react(irc, msg, "❌")
-            return _ToolCallbackResult(False, f"Reminder {reminder_id} not found.")
-
-        self._cancel_reminder(target)
-        if irc is not None and msg is not None:
-            self._react(irc, msg, "👍")
-        return _ToolCallbackResult(True, f"Deleted reminder {reminder_id}.")
-
-    def _remind_clear_for_assistant(
-        self,
-        caller: Identity,
-        *,
-        irc: callbacks.Irc | None = None,
-        msg: IrcMsg | None = None,
-    ) -> str:
-        """Cancel all pending reminders for the caller in one shot.
-
-        Snapshots the user's reminders then removes each — single atomic
-        operation from the LLM's perspective so a recurring reminder can't
-        slip in a fire between the model's tool calls.
-        """
-        user_reminders = self._get_user_reminders(caller)
-        for name, _data in user_reminders:
-            self._cancel_reminder(name)
-        count = len(user_reminders)
-        if irc is not None and msg is not None:
-            self._react(irc, msg, "👍" if count else "👌")
-        if count == 0:
-            return "No pending reminders to cancel."
-        if count == 1:
-            return "Cancelled 1 reminder."
-        return f"Cancelled {count} reminders."
-
     def remind(
         self,
         irc: callbacks.Irc,
@@ -7011,147 +6029,7 @@ class LLM(callbacks.Plugin):
         """
         if self._is_old_message(msg):
             return
-        caller = self._resolve_caller(irc, msg)
-        identity = caller.identity
-
-        if not text:
-            self._remind_list(irc, identity)
-            return
-
-        parts = text.split(None, 1)
-        subcommand = parts[0].lower()
-
-        if subcommand == "admin":
-            if not ircdb.checkCapability(msg.prefix, "owner"):
-                irc.error(_("Only bot owners can manage other users' reminders."))
-                return
-            self._remind_admin(irc, msg, parts[1] if len(parts) >= 2 else "")
-            return
-
-        if subcommand == "list":
-            self._remind_list(irc, identity)
-
-        elif subcommand in ("delete", "del") and len(parts) >= 2:
-            raw_ids = text.split()[1:]
-            reminders_deleted = 0
-            tasks_deleted = 0
-            for rid in raw_ids:
-                target = self._find_user_reminder(identity, rid)
-                if target:
-                    self._cancel_reminder(target)
-                    reminders_deleted += 1
-                elif self._cancel_user_scheduled_task(identity, rid):
-                    tasks_deleted += 1
-            if reminders_deleted == 0 and tasks_deleted == 0:
-                self._react(irc, msg, "❌")
-                irc.error(_("No matching reminders or scheduled tasks found."))
-            else:
-                what = self._describe_pending(reminders_deleted, tasks_deleted)
-                self._ack(irc, msg, "👍", f"Cancelled {what}.")
-
-        elif subcommand == "clear":
-            user_reminders = self._get_user_reminders(identity)
-            tasks = self._user_scheduled_tasks(identity)
-            if not user_reminders and not tasks:
-                self._ack(irc, msg, "👌", _("No reminders or scheduled tasks to clear."))
-                return
-            for name, _data in user_reminders:
-                self._cancel_reminder(name)
-            tasks_cleared = sum(
-                1 for row in tasks if self._cancel_user_scheduled_task(identity, row.event_name)
-            )
-            what = self._describe_pending(len(user_reminders), tasks_cleared)
-            if not what:
-                # Everything listed fired or was cancelled underneath us.
-                self._ack(irc, msg, "👌", _("Nothing left to clear."))
-                return
-            self._ack(irc, msg, "👍", f"Cleared {what}.")
-
-        else:
-            self._remind_set(irc, msg, caller, text)
-
-    def _cancel_scheduled_llm_task_admin(self, event_name: str) -> None:
-        """Owner-only cancel: skip the ownership check and delete the row."""
-        self.db.delete_scheduled_llm_task(event_name)
-
-    def _remind_admin(self, irc: callbacks.Irc, msg: IrcMsg, rest: str) -> None:
-        """Owner-only dispatcher for cross-user reminder management.
-
-        Subcommands: ``list <target>``, ``del <target> <id> [<id>...]``,
-        ``clear <target>``.  ``target`` matches stored nick or account
-        case-insensitively.  ``clear`` cancels both ``reminders`` and
-        ``scheduled_llm_tasks`` rows because users speak of both as
-        "reminders" and the difference is invisible to them.
-        """
-        tokens = rest.split()
-        if len(tokens) < 2:
-            irc.error(_("Usage: remind admin <list|del|clear> <nick> [<id>...]"))
-            return
-
-        action = tokens[0].lower()
-        target = tokens[1]
-
-        if action == "list":
-            reminder_rows = self._get_reminders_for_target(target)
-            task_rows = self.db.load_scheduled_llm_tasks_for_target(target)
-            if not reminder_rows and not task_rows:
-                irc.reply(f"No pending reminders or scheduled tasks for {target}.")
-                return
-            parts = []
-            if reminder_rows:
-                parts.append(self._format_reminders(reminder_rows))
-            for row in task_rows:
-                preview = (row.prompt[:40] + "...") if len(row.prompt) > 40 else row.prompt
-                parts.append(f"task:{row.event_name}: {preview}")
-            irc.reply(f"{target}: " + " | ".join(parts))
-
-        elif action in ("delete", "del"):
-            if len(tokens) < 3:
-                irc.error(_("Usage: remind admin del <nick> <id> [<id>...]"))
-                return
-            deleted = 0
-            for rid in tokens[2:]:
-                reminder_event = self._find_reminder_for_target(target, rid)
-                if reminder_event:
-                    self._cancel_reminder(reminder_event)
-                    deleted += 1
-                    continue
-                # Accept the short id `@remind list` shows as well as the full
-                # event name printed by `admin list`.
-                event_name = rid if rid.startswith("llm_task_") else f"llm_task_{rid}"
-                task_row = self.db.get_scheduled_llm_task(event_name)
-                if task_row is not None and (
-                    ircutils.toLower(task_row.creator_nick) == ircutils.toLower(target)
-                    or (
-                        task_row.account
-                        and ircutils.toLower(task_row.account) == ircutils.toLower(target)
-                    )
-                ):
-                    self._cancel_scheduled_llm_task_admin(event_name)
-                    deleted += 1
-            if deleted == 0:
-                self._react(irc, msg, "❌")
-                irc.error(_("No matching reminders or tasks found."))
-            else:
-                label = "entry" if deleted == 1 else "entries"
-                self._ack(irc, msg, "👍", f"Cancelled {deleted} {label} for {target}.")
-
-        elif action == "clear":
-            reminder_rows = self._get_reminders_for_target(target)
-            task_rows = self.db.load_scheduled_llm_tasks_for_target(target)
-            total = len(reminder_rows) + len(task_rows)
-            if total == 0:
-                self._ack(irc, msg, "👌", f"Nothing to clear for {target}.")
-                return
-            for name, _data in reminder_rows:
-                self._cancel_reminder(name)
-            for row in task_rows:
-                self._cancel_scheduled_llm_task_admin(row.event_name)
-            label = "entry" if total == 1 else "entries"
-            self._ack(irc, msg, "👍", f"Cleared {total} {label} for {target}.")
-
-        else:
-            irc.error(_("Usage: remind admin <list|del|clear> <nick> [<id>...]"))
+        self.reminders.command(irc, msg, self._resolve_caller(irc, msg), text)
 
     # Gated like its siblings (@ask, @forget). @remind reaches persisted,
     # account-owned rows — reminders and, since the list/cancel merge, scheduled
