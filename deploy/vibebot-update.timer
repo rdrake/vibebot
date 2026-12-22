@@ -1,5 +1,5 @@
 [Unit]
-Description=Check for vibebot updates every 15 minutes
+Description=Check for a new VibeBot image every 15 minutes
 
 [Timer]
 OnCalendar=*:0/15

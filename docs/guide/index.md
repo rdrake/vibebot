@@ -63,7 +63,7 @@ hide:
 
 <nav class="vb-join" aria-label="Where to start">
 <a href="user/getting-started/"><code>/join #users</code><strong>User guide</strong><span>Talking to the bot, its commands, and what it remembers about you.</span></a>
-<a href="operator/installation/"><code>/join #operators</code><strong>Operator guide</strong><span>Docker or systemd, models per channel, costs and rate limits.</span></a>
+<a href="operator/installation/"><code>/join #operators</code><strong>Operator guide</strong><span>Docker Compose setup, models per channel, costs and rate limits.</span></a>
 <a href="reference/commands/"><code>/join #reference</code><strong>Command reference</strong><span>Every command, its syntax, and the capability it needs.</span></a>
 </nav>
 

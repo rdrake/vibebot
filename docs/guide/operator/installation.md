@@ -6,83 +6,84 @@ To ask a chat assistant about setup, give it [llms-full.txt](https://rdrake.gith
 
 You need one of:
 
-- **Docker** (recommended): a systemd deployment needs the binary at `/usr/bin/docker`, which the unit calls directly.
+- **Docker with the Compose plugin** (recommended), on a host that runs systemd.
 - **Python 3.14 or newer** with [uv](https://docs.astral.sh/uv/): for manual and development installs.
 
 VibeBot is a [Limnoria](https://docs.limnoria.net/) plugin. If you have never used Limnoria before, follow the [Limnoria getting started guide](https://docs.limnoria.net/use/getting_started.html) to create your initial `bot.conf`. You need a working `bot.conf` before proceeding.
 
 ## Docker deployment (recommended)
 
-Pull the latest image:
+The bot runs as one container from `/srv/vibebot`, and a systemd timer keeps it on the newest image. The three files it needs are in the repository's [`deploy/`](https://github.com/rdrake/vibebot/tree/main/deploy) directory:
 
-```bash
-docker pull ghcr.io/rdrake/vibebot:latest
-```
-
-Run the container, mounting your configuration and data directories:
-
-```bash
-docker run --rm --name vibebot \
-    --user $(id -u):$(id -g) \
-    --env-file /path/to/config/env \
-    -v /path/to/config:/config \
-    -v /var/www/llm:/var/www/llm \
-    -w /config \
-    ghcr.io/rdrake/vibebot:latest
-```
-
-The `/config` volume holds your `bot.conf` and its `conf/`, `data/`, and `logs/` directories. In a hand-typed `docker run` the `/var/www/llm` mount is optional: add it only when you point `httpRoot` there for an external web server to serve. The shipped systemd unit always mounts it (see below). `httpRoot` is empty by default, which keeps pictures and pages inside `/config` under `data/web/llm/` — see [Configuration → Web and HTTP output](configuration.md#web-and-http-output).
-
-`--env-file` is not optional. Provider API keys are read from the environment at call time and have no `bot.conf` equivalent, so without it the bot connects to IRC and every LLM command answers `no API key configured for provider`. Start from `.env.example` in the repository — it lists the two provider keys (`ANTHROPIC_API_KEY` and `XAI_API_KEY`) and the format rules Docker's `--env-file` parser enforces. See [Configuration → API keys](configuration.md#api-keys).
-
-## systemd service
-
-The repository includes a systemd user service for production deployments. The target lives in the repository's `Makefile`, so clone first even if you are deploying the published image:
-
-```bash
-git clone https://github.com/rdrake/vibebot.git
-cd vibebot
-make install-service
-```
-
-This copies the unit file, creates `~/.config/vibebot/` and seeds its `env` file. The bot creates `conf/`, `data/`, `logs/` and `backup/` inside it on first start:
-
-| Path | Purpose |
-|------|---------|
-| `~/.config/systemd/user/vibebot.service` | systemd unit |
-| `~/.config/vibebot/` | `bot.conf`, the `env` file, and the bot's `conf/`, `data/`, `logs/` and `backup/` directories |
-
-The unit runs the Docker image with `~/.config/vibebot` mounted at `/config`, passes the same directory's `env` file to `docker run --env-file`, and pulls the latest image on every start. It also always mounts `/var/www/llm`, even when `httpRoot` does not use it; if that directory does not exist on the host, Docker creates it, empty and owned by root. To drop the mount, override `ExecStart` in a drop-in or edit the copied unit.
-
-After installing, complete the setup:
+| File | Goes to | Purpose |
+|------|---------|---------|
+| `compose.yaml` | `/srv/vibebot/` | The container: image, account, volumes, log limits |
+| `vibebot-update.service` | `/etc/systemd/system/` | Pulls the image and recreates the container if anything changed |
+| `vibebot-update.timer` | `/etc/systemd/system/` | Runs that service every 15 minutes |
 
 <div class="vb-steps" markdown>
 
-1. **Copy your `bot.conf`** to `~/.config/vibebot/bot.conf`.
-
-2. **Fill in `~/.config/vibebot/env`.** `make install-service` seeds it from `.env.example`, so it arrives full of placeholders: enter the providers you use and delete the lines for the rest, since a leftover `your-xai-key-here` counts as a real key. Keep to the format rules noted in that file: `NAME=value`, no quotes, no trailing comments, no spaces around `=`, LF line endings. Docker's `--env-file` parser rejects a malformed line by exiting the container on start, and `Restart=always` turns that into a silent crashloop. The file holds secrets, so `chmod 600` it.
-
-3. **Enable and start the service**, and turn on lingering so it keeps running after you log out:
+1. **Create an account and the directory.** The bot runs as this account, which owns `config/` and nothing else:
 
     ```bash
-    systemctl --user enable vibebot
-    systemctl --user start vibebot
-    loginctl enable-linger $USER
+    sudo useradd --system --create-home vibebot
+    sudo install -d /srv/vibebot
+    sudo install -d -o vibebot -g vibebot -m 775 /srv/vibebot/config
     ```
 
-4. **Install the update timer**; see [Auto-updates](#auto-updates).
+2. **Install the Compose file** with that account's numbers in it:
+
+    ```bash
+    git clone https://github.com/rdrake/vibebot.git
+    cd vibebot
+    sed "s/UID:GID/$(id -u vibebot):$(id -g vibebot)/" deploy/compose.yaml \
+      | sudo tee /srv/vibebot/compose.yaml
+    ```
+
+    It mounts `/var/www/llm` for hosts where another web server serves the bot's pictures and pages. If you use that, create the directory and give it to the `vibebot` account; otherwise delete the line. `httpRoot` is empty by default, which keeps pictures and pages in `config/data/web/llm/`. See [Configuration → Web and HTTP output](configuration.md#web-and-http-output).
+
+3. **Add your `bot.conf` and API keys:**
+
+    ```bash
+    sudo install -o vibebot -g vibebot -m 644 bot.conf /srv/vibebot/config/bot.conf
+    sudo install -o vibebot -g vibebot -m 600 .env.example /srv/vibebot/config/env
+    sudoedit /srv/vibebot/config/env
+    ```
+
+    Enter the providers you use and delete the lines for the rest, since a leftover `your-xai-key-here` counts as a real key. Follow the format rules in the file: Compose won't start the container when a line is malformed. Provider keys have no `bot.conf` equivalent, so without this file no LLM command works. See [Configuration → API keys](configuration.md#api-keys).
+
+4. **Start it:**
+
+    ```bash
+    cd /srv/vibebot
+    sudo docker compose up -d
+    ```
+
+    The bot creates `conf/`, `data/`, `logs/` and `backup/` inside `config/` on first start.
+
+5. **Turn on updates**, from your clone:
+
+    ```bash
+    sudo cp deploy/vibebot-update.service deploy/vibebot-update.timer /etc/systemd/system/
+    sudo systemctl daemon-reload
+    sudo systemctl enable --now vibebot-update.timer
+    ```
+
+    Leave this until the bot works. The timer starts the container if it is stopped. [Operations](operations.md) covers updates in full.
 
 </div>
+
+The server needs the clone only for these steps.
 
 ### First start
 
 Read the log as the bot comes up, and check each of these:
 
 ```bash
-journalctl --user -u vibebot -f
+sudo docker logs -f vibebot
 ```
 
-- The unit's `docker pull` finishes and Limnoria logs `Connecting to <server>:<port>.`
+- Limnoria logs `Connecting to <server>:<port>.`
 - The LLM plugin logs one line naming the key variables it found, never their values:
 
     ```
@@ -95,18 +96,6 @@ journalctl --user -u vibebot -f
 - `@draw a lighthouse` returns a link. Images run on xAI, so this exercises `XAI_API_KEY`. `@draw` needs a logged-in network account, and changing settings later needs the owner login described in [Who can change what](limnoria.md#who-can-change-what).
 
 If any of these fails, see [Troubleshooting](troubleshooting.md).
-
-### Auto-updates
-
-Install the update timer to pull new Docker images automatically (checks every 15 minutes):
-
-```bash
-make install-timer
-```
-
-The timer only restarts a bot that is already running, so installing it before `bot.conf` and `env` are filled in is safe: nothing starts until you start the service yourself. `make install-deploy` installs the service and the timer together.
-
-See [Operations](operations.md) for how the two update paths work together.
 
 ## Manual and development setup
 
@@ -146,16 +135,10 @@ Useful development targets:
 
 ## Verifying the installation
 
-For systemd deployments, check the service status and walk through [First start](#first-start):
+Check that the container is running, then walk through [First start](#first-start):
 
 ```bash
-systemctl --user status vibebot
-```
-
-For Docker, check the running container:
-
-```bash
-docker ps | grep vibebot
+sudo docker ps --filter name=vibebot
 ```
 
 Once the bot connects to IRC, verify the plugin loaded:

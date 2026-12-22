@@ -56,12 +56,12 @@ jobs:
           cache-to: type=gha,mode=max
           platforms: linux/amd64
 
-      # Auto-deploy: trigger the prod restart over SSH using a deploy key
+      # Auto-deploy: start the update service over SSH using a deploy key
       # locked in authorized_keys to a single forced command
-      # (``/usr/bin/systemctl --user restart vibebot``). The key cannot open a
-      # shell, forward ports, or run anything else on the box. Restart pulls
-      # the freshly pushed ``:latest`` image. Skipped silently when secrets
-      # are not configured (e.g. on forks).
+      # (``sudo -n /usr/bin/systemctl start vibebot-update.service``). The key
+      # cannot open a shell, forward ports, or run anything else on the box.
+      # The service pulls the freshly pushed ``:latest`` image. Skipped
+      # silently when secrets are not configured (e.g. on forks).
       - name: Deploy to prod
         if: >-
           env.DEPLOY_HOST != '' &&

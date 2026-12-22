@@ -1,6 +1,6 @@
 .PHONY: install run test test-all lint format format-check typecheck check check-fast preflight ci clean clean-logs clean-runtime deep-clean setup-http help \
-       docker-build docker-run install-service uninstall-service install-timer uninstall-timer install-hooks pre-commit \
-       install-deploy worktree-create worktree-remove wait-ci push-and-wait deploy rebase-pr docs docs-serve changelog
+       docker-build docker-run install-hooks pre-commit \
+       worktree-create worktree-remove wait-ci push-and-wait deploy rebase-pr docs docs-serve changelog
 
 install:
 	uv sync
@@ -83,16 +83,19 @@ wait-ci:
 		sleep 10; \
 	done
 
-# Push, wait for CI + Docker, then restart the production bot. The
-# systemd unit's ExecStartPre runs `docker pull` so a restart picks
-# up the freshly published image. VIBEBOT_HOST overrides the SSH
-# target (default: vibebot@rdrake.org).
+# Push, wait for CI + Docker, then have production run the published image.
+# CI's own deploy starts the same update service, so usually this only confirms
+# the bot is up. The remote account needs passwordless sudo for both commands;
+# see docs/guide/operator/operations.md. VIBEBOT_HOST overrides the SSH target.
 VIBEBOT_HOST ?= vibebot@rdrake.org
 
 deploy: push-and-wait
-	@echo "→ Restarting vibebot on $(VIBEBOT_HOST) …"
-	@ssh $(VIBEBOT_HOST) 'systemctl --user restart vibebot && sleep 5 && systemctl --user is-active vibebot'
-	@echo "vibebot restarted ✓"
+	@echo "→ Updating vibebot on $(VIBEBOT_HOST) …"
+	@ssh $(VIBEBOT_HOST) 'sudo -n /usr/bin/systemctl start vibebot-update.service'
+	@sleep 5
+	@ssh $(VIBEBOT_HOST) 'sudo -n /usr/bin/docker ps --filter name=vibebot --filter status=running --format "{{.Names}} {{.Status}}"' \
+		| grep '^vibebot ' || { echo "vibebot is not running ✗"; exit 1; }
+	@echo "vibebot is up ✓"
 
 # Push current branch and block until CI + Docker image build both succeed.
 # Docker is workflow_run-triggered after CI, so we wait for them in series.
@@ -179,7 +182,7 @@ help:
 	@echo "  worktree-remove - Remove worktree and branch (BRANCH=name required)"
 	@echo "  wait-ci         - Watch current GitHub Actions run until completion"
 	@echo "  push-and-wait   - Push current branch, then wait for CI + Docker image build"
-	@echo "  deploy          - push-and-wait, then restart the bot via SSH (VIBEBOT_HOST=...)"
+	@echo "  deploy          - push-and-wait, then update the bot over SSH (VIBEBOT_HOST=...)"
 	@echo "  rebase-pr       - Ask dependabot to rebase a PR (PR=number required)"
 	@echo "  clean           - Remove cache files (__pycache__, .pytest_cache, .ruff_cache)"
 	@echo "  clean-logs      - Remove local logs/ and messages.log artifacts"
@@ -191,11 +194,6 @@ help:
 	@echo "  docs-serve      - Serve docs locally with live reload"
 	@echo "  docker-build    - Build Docker image locally"
 	@echo "  docker-run      - Run Docker container locally"
-	@echo "  install-service - Install systemd user service"
-	@echo "  uninstall-service - Remove systemd user service"
-	@echo "  install-timer   - Install auto-update timer (checks GHCR every 15 min)"
-	@echo "  uninstall-timer - Remove auto-update timer"
-	@echo "  install-deploy  - Install service and timer together"
 
 # Documentation
 docs:
@@ -225,57 +223,3 @@ docker-run:
 		-v $(PWD)/data:/app/data \
 		-v $(PWD)/logs:/app/logs \
 		$(IMAGE_NAME):$(IMAGE_TAG)
-
-# systemd user service installation
-install-service:
-	@echo "Creating directories..."
-	mkdir -p ~/.config/systemd/user
-	mkdir -p ~/.config/vibebot
-	@echo "Installing systemd unit..."
-	cp vibebot.service ~/.config/systemd/user/
-	@if [ ! -f ~/.config/vibebot/env ]; then \
-		echo "Copying example config..."; \
-		cp .env.example ~/.config/vibebot/env; \
-	else \
-		echo "Keeping existing env file..."; \
-	fi
-	@if [ ! -f ~/.config/vibebot/bot.conf ]; then \
-		echo "NOTE: Copy your bot.conf to ~/.config/vibebot/bot.conf"; \
-	fi
-	@echo "Reloading systemd..."
-	systemctl --user daemon-reload
-	@echo ""
-	@echo "Installation complete. Next steps:"
-	@echo "  1. Copy bot.conf to ~/.config/vibebot/bot.conf"
-	@echo "  2. Edit ~/.config/vibebot/env with your API keys"
-	@echo "  3. systemctl --user enable vibebot"
-	@echo "  4. systemctl --user start vibebot"
-	@echo "  5. loginctl enable-linger $$USER  (keeps service running after logout)"
-
-uninstall-service:
-	-systemctl --user stop vibebot
-	-systemctl --user disable vibebot
-	rm -f ~/.config/systemd/user/vibebot.service
-	systemctl --user daemon-reload
-	@echo "Service removed. Config files in ~/.config/vibebot/ preserved."
-
-install-timer:
-	@echo "Installing update timer..."
-	mkdir -p ~/.config/systemd/user
-	cp vibebot-updater.service vibebot-updater.timer ~/.config/systemd/user/
-	systemctl --user daemon-reload
-	systemctl --user enable --now vibebot-updater.timer
-	@echo "Timer installed. Check status with: systemctl --user status vibebot-updater.timer"
-
-uninstall-timer:
-	-systemctl --user disable --now vibebot-updater.timer
-	rm -f ~/.config/systemd/user/vibebot-updater.service
-	rm -f ~/.config/systemd/user/vibebot-updater.timer
-	systemctl --user daemon-reload
-	@echo "Timer removed."
-
-install-deploy: install-service install-timer
-	@echo ""
-	@echo "Service and update timer installed. The bot is not started: fill in"
-	@echo "bot.conf and env (steps above), then start it. The timer only updates"
-	@echo "a running bot, so it never starts one on its own."
