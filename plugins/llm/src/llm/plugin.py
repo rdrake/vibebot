@@ -159,8 +159,7 @@ _CTRL_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _ACTION_RE = re.compile(r"^\x01ACTION\s+(.*)\x01$", re.DOTALL)
 
 # Characters that may sit between a bot-nick address and the rest of the
-# line. Same set NickInMiddle uses, so the two matchers agree on what a
-# word boundary is.
+# line.
 _ADDRESS_SEPARATORS = " \t,:;"
 _NICK_TOKEN_RE = re.compile(r"[^\s,;:]+")
 
@@ -2881,8 +2880,17 @@ class LLM(callbacks.Plugin):
         target = msg.args[0]
         is_pm = ircutils.nickEqual(target, irc.nick)
         addressed_text = text.strip() if is_pm else self._strip_nick_address(irc.nick, text)
-        if not addressed_text and action_body is not None and not is_pm:
-            addressed_text = self._strip_nick_mention(irc.nick, text)
+        if (
+            not addressed_text
+            and not is_pm
+            and (
+                action_body is not None
+                or self.registryValue("nickInMiddle", msg.channel, irc.network)
+            )
+        ):
+            addressed_text = self._strip_nick_mention(
+                self._addressing_nicks(irc, msg.channel), text
+            )
         # A bot replying to one of our lines is not talking to us: Ender
         # answers every link with a reply carrying its title.
         if (
@@ -4167,9 +4175,8 @@ class LLM(callbacks.Plugin):
 
         The nick must sit on a non-alnum boundary at both ends, so neither
         ``vibebotter`` (leading) nor ``reboot`` for nick ``bot`` (trailing) is
-        an address. A mention with running text on both sides — "I asked
-        vibebot about it" — is deliberately NOT an address: third-person talk
-        about the bot should not summon it.
+        an address. A mention with running text on both sides is
+        ``_strip_nick_mention``'s job, and a channel can switch that off.
         """
         stripped = text.strip()
         if not stripped:
@@ -4192,32 +4199,31 @@ class LLM(callbacks.Plugin):
         return rest.rstrip(_ADDRESS_SEPARATORS).strip() or None
 
     @staticmethod
-    def _strip_nick_mention(bot_nick: str, text: str) -> str | None:
+    def _strip_nick_mention(nicks: tuple[str, ...], text: str) -> str | None:
         """Return ``text`` with a mid-line bot-nick token cut out, or ``None``.
 
-        The ACTION-only counterpart to the NickInMiddle plugin. That plugin
-        skips CTCP on purpose: it addresses the bot by shifting the nick to the
-        front, which would turn "asks vibebot for a beer" into "vibebot asks
-        for a beer" and invert who is asking. Here the nick is cut in place,
-        leaving "asks for a beer".
-
-        Plain messages are left alone — NickInMiddle owns that rewrite and is
-        switchable per channel, and matching it here too would defeat the
-        switch.
+        ``can you, vibebot, help`` yields ``can you, help``: the separator
+        before the nick stays, the one after it goes. The nick must be a word
+        of its own between separators, with text on both sides; a trailing
+        ``?``, ``.`` or ``!`` is ignored. Cut in place rather than moved to
+        the front, so ``/me asks vibebot for a beer`` keeps its subject.
         """
         for match in _NICK_TOKEN_RE.finditer(text):
             start, end = match.span()
-            if start == 0 or end == len(text):
+            if not any(ircutils.nickEqual(match.group(0).rstrip("?.!"), n) for n in nicks):
                 continue
-            if text[start - 1] not in _ADDRESS_SEPARATORS or text[end] not in _ADDRESS_SEPARATORS:
-                continue
-            if not ircutils.nickEqual(match.group(0).rstrip("?.!"), bot_nick):
-                continue
-            before = text[:start].rstrip(_ADDRESS_SEPARATORS)
-            after = text[end:].lstrip(_ADDRESS_SEPARATORS)
-            if before and after:
+            before = text[:start].strip()
+            after = text[end:].lstrip(_ADDRESS_SEPARATORS).rstrip()
+            if before.strip(_ADDRESS_SEPARATORS) and after:
                 return f"{before} {after}"
         return None
+
+    def _addressing_nicks(self, irc: callbacks.Irc, channel: str | None) -> tuple[str, ...]:
+        """The bot's nick plus the aliases in supybot.reply.whenAddressedBy.nicks."""
+        aliases = conf.supybot.reply.whenAddressedBy.nicks.getSpecific(
+            network=irc.network, channel=channel
+        )()
+        return (irc.nick, *aliases)
 
     @staticmethod
     def _action_payload(msg: IrcMsg) -> str | None:

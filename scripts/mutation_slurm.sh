@@ -43,7 +43,7 @@ echo "$(date -Is) worktrees ready"
 
 if [[ ! -f $OUT/cov.json ]]; then
   (cd wt0 && .venv/bin/python -m pytest -q -p no:cacheprovider -m "not slow" \
-    --cov=llm --cov=nickinmiddle --cov-report=json:"$OUT/cov.json" --cov-fail-under=0 plugins >/dev/null)
+    --cov=llm --cov-report=json:"$OUT/cov.json" --cov-fail-under=0 plugins >/dev/null)
   echo "$(date -Is) coverage written"
 fi
 

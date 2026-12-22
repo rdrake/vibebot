@@ -16,7 +16,7 @@ if [[ $1 == --setup ]]; then
     (cd $D/wt$i && git checkout -q -f --detach ${2:-HEAD} && uv sync -q)
   done
   (cd $D/wt0 && uv run --no-sync pytest -q -p no:cacheprovider -m "not slow" \
-    --cov=llm --cov=nickinmiddle --cov-report=json:$D/cov.json --cov-fail-under=0 plugins)
+    --cov=llm --cov-report=json:$D/cov.json --cov-fail-under=0 plugins)
   exit 0
 fi
 cd $D

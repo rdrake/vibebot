@@ -283,3 +283,46 @@ class TestCommandPrefixesMigration:
         value.setValue(chosen)
         assert migrate() is False
         assert list(value()) == chosen
+
+
+class TestAdoptNickInMiddleSettings:
+    """An operator's NickInMiddle choices survive the plugin being folded in."""
+
+    OLD = "supybot.plugins.NickInMiddle"
+    NEW = "supybot.plugins.LLM.nickInMiddle"
+
+    @staticmethod
+    def _adopt(saved):
+        from llm.config import adopt_nickinmiddle_settings
+
+        return adopt_nickinmiddle_settings(saved)
+
+    def test_global_and_channel_values_carry_over(self):
+        saved = {
+            self.OLD: "True",
+            f"{self.OLD}.public": "True",
+            f"{self.OLD}.enabled": "True",
+            f"{self.OLD}.enabled.#noisy": "False",
+            f"{self.OLD}.enabled.\\:afternet.#quiet": "False",
+        }
+        assert self._adopt(saved) is True
+        assert {k: v for k, v in saved.items() if k.startswith(self.NEW)} == {
+            self.NEW: "True",
+            f"{self.NEW}.#noisy": "False",
+            f"{self.NEW}.\\:afternet.#quiet": "False",
+        }
+
+    def test_an_unloaded_plugin_stays_off(self):
+        saved = {self.OLD: "False", f"{self.OLD}.enabled": "True"}
+        assert self._adopt(saved) is False
+        assert saved[self.NEW] == "False"
+
+    def test_a_saved_new_setting_is_never_overwritten(self):
+        saved = {self.OLD: "False", self.NEW: "True"}
+        assert self._adopt(saved) is False
+        assert saved[self.NEW] == "True"
+
+    def test_a_fresh_install_is_untouched(self):
+        saved: dict[str, str] = {}
+        assert self._adopt(saved) is False
+        assert saved == {}

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import threading
+from collections.abc import MutableMapping
 
 import supybot.conf as conf
 import supybot.registry as registry
@@ -297,6 +298,45 @@ conf.registerChannelValue(
     registry.PositiveInteger(
         5,
         _("""Clear context after this many minutes of inactivity"""),
+    ),
+)
+
+
+def adopt_nickinmiddle_settings(saved: MutableMapping[str, str]) -> bool:
+    """Carry the retired NickInMiddle plugin's saved settings over to LLM.
+
+    ``saved`` is Limnoria's loaded bot.conf. Its ``enabled`` value and every
+    per-channel override become ``nickInMiddle``; a plugin that was switched
+    off means off everywhere. Does nothing once ``nickInMiddle`` has been
+    saved. Returns True when bot.conf still asks for the old plugin to be
+    loaded. Must run before ``nickInMiddle`` is registered, which is when
+    Limnoria reads the saved values.
+    """
+    old, new = "supybot.plugins.NickInMiddle", "supybot.plugins.LLM.nickInMiddle"
+    if new in saved or old not in saved:
+        return False
+    if saved[old].strip().lower() == "false":
+        saved[new] = "False"
+        return False
+    prefix = f"{old}.enabled".lower()
+    for key in list(saved):
+        if key.lower() == prefix or key.lower().startswith(f"{prefix}."):
+            saved[new + key[len(prefix) :]] = saved[key]
+    return True
+
+
+if adopt_nickinmiddle_settings(registry._cache):
+    # The plugin is gone, so stop Limnoria trying to load it at every start.
+    conf.registerPlugin("NickInMiddle", False)
+
+conf.registerChannelValue(
+    LLM,
+    "nickInMiddle",
+    registry.Boolean(
+        True,
+        _("""Whether the bot answers a channel line that names it in the
+        middle, as in 'can you, vibebot, tell me the weather'. A line that
+        starts or ends with its nick is always answered."""),
     ),
 )
 

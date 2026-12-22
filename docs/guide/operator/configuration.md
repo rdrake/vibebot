@@ -164,6 +164,7 @@ See [Memory promotion](memory-promotion.md) for how the two-stage pipeline works
 | Setting | Scope | Default | Description |
 |---------|-------|---------|-------------|
 | `contextTimeoutMinutes` | channel | `5` | Clear context after this much inactivity |
+| `nickInMiddle` | channel | `True` | Answer a line that names the bot mid-sentence, as in `can you, VibeBot, help?`. Also matches the aliases in `supybot.reply.whenAddressedBy.nicks`. Replaces the NickInMiddle plugin, whose saved settings carry over the first time the bot starts without it |
 | `privacyOptInOnly` | channel | `True` | Send only lines addressed to the bot to the provider. Set `False` to track every channel message as context and let `irc_lookup` read the channel's server history (`kind=history`, up to 100 lines) for "what did I miss". Those lines go to Anthropic or xAI, whichever serves the channel's models |
 
 Per-user history keeps the last 20 messages; the shared channel context keeps 10. The shared context is what lets the bot connect a question from one user with a follow-up from another.
