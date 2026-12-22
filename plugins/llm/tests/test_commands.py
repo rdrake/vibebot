@@ -11,6 +11,7 @@ regressions in the real command code are caught.
 
 from __future__ import annotations
 
+import collections
 import time
 from datetime import UTC, datetime
 from types import SimpleNamespace
@@ -40,6 +41,11 @@ if TYPE_CHECKING:
 # ---------------------------------------------------------------------------
 # ask
 # ---------------------------------------------------------------------------
+
+
+def use_up(plugin, command: str, who: str, *, at: float) -> None:
+    """Record one past use, whatever tier the user turns out to be in."""
+    plugin.rate_limits._uses.setdefault((command, who), collections.deque()).append(at)
 
 
 class TestCommandPathPermit:
@@ -2882,7 +2888,7 @@ class TestAccountBasedIdentity:
         )
         now = time.time()
         for _ in range(3):
-            plugin._record_rate_limit_hit("ask", Identity("testnick", "testnick").key, now - 1)
+            use_up(plugin, "ask", Identity("testnick", "testnick").key, at=now - 1)
         mocker.patch(
             "llm.plugin.ircdb.checkCapability",
             side_effect=lambda prefix, cap: cap.startswith("llm."),
@@ -2977,33 +2983,6 @@ class TestRemindEdgeCases:
         assert save_call[0][3] == "in 1m something"  # message arg = original text
 
 
-class TestResolveTier:
-    """Tests for _resolve_tier user classification."""
-
-    @pytest.mark.parametrize(
-        ("granted_caps", "account", "expected"),
-        [
-            # Capabilities are checked most-to-least privileged and short-circuit
-            # before the account lookup, so account is irrelevant for cap-based tiers.
-            ({"owner"}, None, "owner"),
-            ({"admin", "trusted"}, None, "admin"),  # admin implies trusted
-            ({"trusted"}, None, "trusted"),
-            (set(), "some_account", "registered"),  # identified, no caps
-            (set(), None, "unregistered"),  # unidentified, no caps
-        ],
-    )
-    def test_resolve_tier(self, plugin_env, mocker: MockerFixture, granted_caps, account, expected):
-        """GIVEN a user's capabilities/account WHEN _resolve_tier THEN the
-        most-privileged matching tier is returned."""
-        plugin, mock_irc, mock_msg = plugin_env
-        mock_irc.state.nickToAccount.return_value = account
-        mocker.patch(
-            "llm.plugin.ircdb.checkCapability",
-            side_effect=lambda prefix, cap: cap in granted_caps,
-        )
-        assert plugin._resolve_tier(mock_irc, mock_msg) == expected
-
-
 class TestRateLimitIntegration:
     """Test that commands respect per-command, per-tier rate limits."""
 
@@ -3022,8 +3001,8 @@ class TestRateLimitIntegration:
 
         # Fill the bucket
         now = time.time()
-        plugin._record_rate_limit_hit("draw", "test_account", now - 5)
-        plugin._record_rate_limit_hit("draw", "test_account", now - 2)
+        use_up(plugin, "draw", "test_account", at=now - 5)
+        use_up(plugin, "draw", "test_account", at=now - 2)
 
         plugin.draw(mock_irc, mock_msg, ["test prompt"])
 
@@ -3054,7 +3033,7 @@ class TestRateLimitIntegration:
         # Fill bucket way past limit
         now = time.time()
         for _ in range(10):
-            plugin._record_rate_limit_hit("draw", "owner_account", now - 1)
+            use_up(plugin, "draw", "owner_account", at=now - 1)
 
         # Mock: user is owner
         mocker.patch(
@@ -3091,7 +3070,7 @@ class TestRateLimitIntegration:
         # 5 hits — over registered limit (2), under trusted limit (10)
         now = time.time()
         for _ in range(5):
-            plugin._record_rate_limit_hit("draw", "trusted_account", now - 1)
+            use_up(plugin, "draw", "trusted_account", at=now - 1)
 
         mocker.patch(
             "llm.plugin.ircdb.checkCapability",
@@ -3119,7 +3098,7 @@ class TestRateLimitIntegration:
         # Unregistered users' bucket is their unauthenticated storage key
         nick = "!testnick"
         for _ in range(3):
-            plugin._record_rate_limit_hit("ask", nick, now - 1)
+            use_up(plugin, "ask", nick, at=now - 1)
 
         mocker.patch(
             "llm.plugin.ircdb.checkCapability",
@@ -3153,7 +3132,7 @@ class TestRateLimitIntegration:
         )
         now = time.time()
         for _ in range(100):
-            plugin._record_rate_limit_hit("ask", "trusted_account", now - 1)
+            use_up(plugin, "ask", "trusted_account", at=now - 1)
 
         mocker.patch(
             "llm.plugin.ircdb.checkCapability",
@@ -4388,26 +4367,3 @@ class TestStoryCommand:
         assert plugin._storybooks.reserve(None, "#test") is True
         cooldown(0)
         assert plugin._storybooks.reserve("acct", "#test") is True
-
-
-class TestRateLimitPeek:
-    """Scheduled fires peek the bucket instead of consuming interactive slots."""
-
-    def test_record_false_does_not_consume_bucket(self, plugin_env):
-        plugin, _irc, _msg = plugin_env
-
-        blocked = plugin._check_rate_limit(
-            None, "ask", "acct", "", "", "", tier="registered", silent=True, record=False
-        )
-
-        assert blocked is False
-        with plugin._rate_buckets_lock:
-            assert len(plugin._rate_buckets.get("ask:acct", ())) == 0
-
-    def test_record_true_still_consumes(self, plugin_env):
-        plugin, _irc, _msg = plugin_env
-
-        plugin._check_rate_limit(None, "ask", "acct", "", "", "", tier="registered", silent=True)
-
-        with plugin._rate_buckets_lock:
-            assert len(plugin._rate_buckets.get("ask:acct", ())) == 1

@@ -2,20 +2,18 @@
 
 from __future__ import annotations
 
-import collections
 import contextlib
 import json
 import logging
 import mimetypes
 import re
 import subprocess
-import threading
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 import supybot.callbacks as callbacks
 import supybot.conf as conf
@@ -54,10 +52,12 @@ from . import (
 )
 from .assistant import PENDING_TASK_TOOLS
 from .bot_avatar import BotAvatar
+from .bot_guard import BotGuard
 from .config import migrate_command_prefixes
 from .context import ContextConfig, ConversationContext, Role
 from .delivery import irc_has_caps
 from .executor import LLMExecutor
+from .file_host import FileHost
 from .identity import UNAUTHENTICATED_KEY_PREFIX, Caller, Identity, account_from_server_tags
 from .irc_lookup import network_of
 from .line_ids import LineIds
@@ -74,7 +74,9 @@ from .profile import (
     PROFILE_VERSE,
     PROFILES,
 )
+from .rate_limits import UNLIMITED_TIERS, RateLimits, tier_of
 from .reply_guards import REMINDER_MUTATION_CONTEXT_NOTES
+from .server_replies import ServerReplies
 from .service import LLMService
 from .sign_on_watch import SignOnWatches
 from .subject_research import research_subjects
@@ -160,18 +162,6 @@ _AMBIENT_ENTRY_ROUTES = frozenset({"addressed", "invalid_command"})
 # The stored react-only note ("[reacted 👍 to bob's message]"), as the model
 # reproduces it in plain text; see _dispatch_assistant_reply.
 _FAKE_REACT_NOTE_RE = re.compile(r"\s*\[(?:reacted|no recent message|deleted my)\b", re.IGNORECASE)
-
-# Re-ask the network about an unflagged nick at most this often. A WHO per
-# stranger is cheap, one per stranger per hour is nothing, and the answer is
-# stable — nobody stops being a bot mid-afternoon.
-_BOT_PROBE_INTERVAL = 3600.0
-
-# How many consecutive replies the bot gives one other bot before going quiet,
-# and the seconds of quiet after which that count resets. Two bots that answer
-# each other never tire; a bot that addresses the channel twice an hour is not
-# a loop. Any human speaking in the channel clears the count.
-_BOT_LOOP_REPLY_LIMIT = 3
-_BOT_LOOP_WINDOW = 300
 
 # INFO, not WARNING: the recovery paths (image rewrites, tool calls,
 # guard short-circuits) log at INFO, and at WARNING none of them
@@ -693,7 +683,7 @@ def _format_ago(seconds: float) -> str:
     return f"{seconds}s"
 
 
-class LLM(callbacks.Plugin):
+class LLM(ServerReplies, callbacks.Plugin):
     """AI-powered commands backed by Anthropic and xAI models.
 
     Provides ask, code, draw commands with multi-provider support.
@@ -752,20 +742,8 @@ class LLM(callbacks.Plugin):
         # Initialize conversation context (loads persisted conversations from DB)
         self._init_context()
 
-        # In-memory per-command rate-limit buckets: "{command}:{account}" -> deque of timestamps
-        self._rate_buckets: dict[str, collections.deque[float]] = {}
-        self._rate_buckets_lock = threading.Lock()
-
-        # Bot-loop guard. "{network}:{nick}" -> is the nick +B, and when did we
-        # last ask. The network knows who is a robot (AfterNET advertises
-        # BOT=B) but only says so in the WHOX status field, which arrives on
-        # request — prod skips the WHO on join, so we ask about a nick the
-        # first time it talks to us. Both in-memory: a reload re-asks.
-        self._bot_flags: dict[str, bool] = {}
-        self._bot_probed_at: dict[str, float] = {}
-        # (target, bot nick) -> (consecutive replies, last reply time).
-        self._bot_reply_counts: dict[tuple[str, str], tuple[int, float]] = {}
-        self._bot_loop_lock = threading.Lock()
+        self.rate_limits = RateLimits(self)
+        self.bot_guard = BotGuard(self)
         self.line_ids = LineIds(self)
         self.line_ids.load()
         # (network, channel) -> (model, time) of the last assistant reply, for
@@ -796,9 +774,7 @@ class LLM(callbacks.Plugin):
         self._lookup = irc_lookup.IrcLookup(self.delivery, self.log)
         self._sign_on_watches = SignOnWatches(self, self._lookup)
         self._bot_avatar = BotAvatar(self._lookup, self.log)
-        # One TOKEN GENERATE in flight: replies carry no id, and ircquery would
-        # hand one single-use token to every caller waiting on the same key.
-        self._filehost_token_lock = threading.Lock()
+        self.file_host = FileHost(self._lookup, self.log)
 
         stores = VerseStores(Path(conf.supybot.directories.data()) / "verse")
         self._verse = VerseEngine(self, stores)
@@ -918,12 +894,12 @@ class LLM(callbacks.Plugin):
            are unbalanced — prevents the tokenizer crash while keeping the
            text readable for the LLM.
         """
-        if self._capture_history(irc, msg):
+        if self._lookup.capture_history(irc, msg):
             return None
         self.line_ids.note(irc, msg)
         if msg.command == "NOTICE":
             self.clock.capture_reply(irc, msg)
-            self._capture_ctcp_reply(irc, msg)
+            self._lookup.capture_ctcp_reply(irc, msg)
         if msg.command != "PRIVMSG" or len(msg.args) < 2:
             return msg
 
@@ -1023,7 +999,7 @@ class LLM(callbacks.Plugin):
             not addressed_text
             and not is_pm
             and self.line_ids.is_reply_to_bot(irc, msg)
-            and not self._sender_is_bot(irc, msg)
+            and not self.bot_guard.is_bot(irc, msg)
         ):
             addressed_text = text.strip()
 
@@ -1066,419 +1042,6 @@ class LLM(callbacks.Plugin):
         JOIN itself — together they obviate the auto-WHO scan).
         """
         return irc_has_caps(irc, "account-tag", "extended-join")
-
-    @staticmethod
-    def _bot_flag_key(irc: callbacks.Irc, nick: str) -> str:
-        """Flag-store key. Nicks are case-insensitive; two networks are not."""
-        return f"{getattr(irc, 'network', '')}:{nick.lower()}"
-
-    def do354(self, irc: callbacks.Irc, msg: IrcMsg) -> None:  # noqa: N802
-        """Record the +B flag out of a WHOX reply.
-
-        Limnoria asks for ``%tuhnairf,1`` and unpacks the same nine fields
-        (irclib.py:975) but keeps only the hostmask and account — the status
-        field, where the bot flag lives, is dropped on the floor. Reading it
-        here costs nothing: the reply is already arriving.
-        """
-        args = getattr(msg, "args", ())
-        if len(args) == 9 and args[1] == irc_lookup.WHO_TOKEN:
-            # irc_lookup kind=who: <me> 7 <chan> <user> <host> <nick> <flags>
-            # <account> :<realname>
-            self._lookup.replies.feed("who", network_of(irc), args[2], tuple(args[3:]))
-            return
-        if len(args) != 9 or args[1] != "1":
-            return
-        nick, status = args[5], args[6]
-        with self._bot_loop_lock:
-            self._bot_flags[self._bot_flag_key(irc, nick)] = "B" in status
-
-    # ------------------------------------------------------------------
-    # LIST / NAMES numerics → ircquery.IrcQueryRegistry
-    # ------------------------------------------------------------------
-    # ------------------------------------------------------------------
-    # File host tokens (IRCv3 draft/FILEHOST + draft/authtoken)
-    # ------------------------------------------------------------------
-    def _filehost_irc(self) -> Any | None:
-        """The network that advertises an https file host and grants tokens for it."""
-        for irc in list(world.ircs):
-            url = irc.state.supported.get("draft/FILEHOST")
-            if (
-                "draft/authtoken" in irc.state.capabilities_ack
-                and isinstance(url, str)
-                and url.startswith("https://")
-            ):
-                return irc
-        return None
-
-    def filehost_endpoint(self) -> str | None:
-        """Upload URL of the network's file host, or None when it has none."""
-        irc = self._filehost_irc()
-        return irc.state.supported["draft/FILEHOST"] if irc else None
-
-    def filehost_token(self, endpoint: str) -> str | None:
-        """A fresh single-use token for ``endpoint``, or None with the reason logged.
-
-        Refuses when the advertising network changed since ``endpoint`` was read,
-        so one network's token never goes to another network's host.
-        """
-        irc = self._filehost_irc()
-        if irc is None or irc.state.supported["draft/FILEHOST"] != endpoint:
-            return None
-        with self._filehost_token_lock:
-            got = self._lookup.collect(
-                irc,
-                "filehost_token",
-                "FILEHOST",
-                ircmsgs.IrcMsg(command="TOKEN", args=("GENERATE", "FILEHOST")),
-            )
-        if got is None:
-            self.log.warning("filehost: no reply to TOKEN GENERATE; storing image locally")
-            return None
-        rows, error = got
-        if error is not None:
-            self.log.warning("filehost: server refused a token: %s", error)
-            return None
-        return rows[0] if rows else None
-
-    def doToken(self, irc: callbacks.Irc, msg: IrcMsg) -> None:  # noqa: N802
-        """``TOKEN GENERATE FILEHOST :<token>``."""
-        if msg.args[:2] == ("GENERATE", "FILEHOST") and len(msg.args) > 2:
-            network = network_of(irc)
-            self._lookup.replies.feed("filehost_token", network, "FILEHOST", msg.args[2])
-            self._lookup.replies.close("filehost_token", network, "FILEHOST")
-
-    def doFail(self, irc: callbacks.Irc, msg: IrcMsg) -> None:  # noqa: N802
-        """``FAIL <command> <code> [context] :<description>`` ends a wait on it.
-
-        ``FAIL TOKEN`` ends the wait for a file host token, ``FAIL METADATA``
-        the wait for the bot's avatar. Nefarious names the key in the context
-        for some METADATA codes and not others (VALUE_INVALID, RATE_LIMITED),
-        and only the avatar key is ever asked for, so any METADATA failure
-        answers it.
-        """
-        if len(msg.args) <= 2:
-            return
-        error = f"{msg.args[1]}: {msg.args[-1]}"
-        if msg.args[0] == "TOKEN":
-            self._lookup.replies.close("filehost_token", network_of(irc), "FILEHOST", error=error)
-        elif msg.args[0] == "METADATA":
-            self._bot_avatar.on_fail(irc, error)
-
-    def do322(self, irc: callbacks.Irc, msg: IrcMsg) -> None:  # noqa: N802
-        """RPL_LIST: ``<me> <channel> <count> :<topic>``."""
-        args = msg.args
-        if len(args) < 3:
-            return
-        try:
-            users = int(args[2])
-        except ValueError:
-            users = 0
-        topic = args[3] if len(args) > 3 else ""
-        self._lookup.replies.on_list_row(network_of(irc), args[1], users, topic)
-
-    def do323(self, irc: callbacks.Irc, msg: IrcMsg) -> None:  # noqa: N802
-        """RPL_LISTEND."""
-        self._lookup.replies.on_list_end(network_of(irc))
-
-    def do353(self, irc: callbacks.Irc, msg: IrcMsg) -> None:  # noqa: N802
-        """RPL_NAMREPLY: ``<me> <symbol> <channel> :<nicks>``."""
-        args = msg.args
-        if len(args) < 4:
-            return
-        self._lookup.replies.on_names_row(network_of(irc), args[2], args[3].split())
-
-    def do366(self, irc: callbacks.Irc, msg: IrcMsg) -> None:  # noqa: N802
-        """RPL_ENDOFNAMES: ``<me> <channel> :End of /NAMES list``."""
-        if len(msg.args) >= 2:
-            self._lookup.replies.on_names_end(network_of(irc), msg.args[1])
-
-    def do403(self, irc: callbacks.Irc, msg: IrcMsg) -> None:  # noqa: N802
-        """ERR_NOSUCHCHANNEL / ERR_NOSUCHNICK / RPL_TRYAGAIN: ``<me> <target> :<text>``.
-
-        Only a query already waiting on ``<target>`` is affected; a stray
-        error for something nobody asked about is dropped by the registry.
-        """
-        if len(msg.args) >= 3:
-            self._lookup.replies.on_error(network_of(irc), msg.args[1], msg.args[2])
-
-    def do404(self, irc: callbacks.Irc, msg: IrcMsg) -> None:  # noqa: N802
-        """ERR_CANNOTSENDTOCHAN: ``<me> <channel> :Cannot send to channel``.
-
-        A queued reply counts as sent, so a ban, +m or +n that swallows it is
-        otherwise invisible: prod logged two of these on #afternet only as
-        Limnoria's "Unhandled error message". Say so where replies are traced.
-        """
-        if len(msg.args) >= 2:
-            self.log.warning(
-                "server refused a line to %s, not delivered: %s",
-                msg.args[1],
-                msg.args[2] if len(msg.args) >= 3 else "",
-            )
-
-    do401 = do403
-    do263 = do403
-    do406 = do403  # ERR_WASNOSUCHNICK
-    do442 = do403  # ERR_NOTONCHANNEL (TOPIC)
-
-    def do311(self, irc: callbacks.Irc, msg: IrcMsg) -> None:  # noqa: N802
-        """WHOIS body lines: ``<me> <nick> ...`` — parsed in ircquery."""
-        if len(msg.args) >= 2:
-            self._lookup.replies.on_whois_numeric(network_of(irc), msg.command, msg.args[1:])
-            if msg.command in ("312", "301"):
-                # WHOWAS reuses 312 (server + signoff time) and 301 (away).
-                self._lookup.replies.feed(
-                    "whowas",
-                    network_of(irc),
-                    msg.args[1],
-                    (msg.command, tuple(msg.args[1:])),
-                )
-
-    do301 = do311
-    do312 = do311
-    do313 = do311
-    do317 = do311
-    do319 = do311
-    do330 = do311
-
-    def do318(self, irc: callbacks.Irc, msg: IrcMsg) -> None:  # noqa: N802
-        """RPL_ENDOFWHOIS."""
-        if len(msg.args) >= 2:
-            self._lookup.replies.on_whois_end(network_of(irc), msg.args[1])
-
-    # -- generic collectors (see IrcQueryRegistry.collect) ------------------
-
-    def _feed_query(self, irc: callbacks.Irc, kind: str, target: str, msg: IrcMsg) -> bool:
-        return self._lookup.replies.feed(
-            kind, network_of(irc), target, (msg.command, tuple(msg.args[1:]))
-        )
-
-    def do314(self, irc: callbacks.Irc, msg: IrcMsg) -> None:  # noqa: N802
-        """RPL_WHOWASUSER: ``<me> <nick> <user> <host> * :<realname>``."""
-        if len(msg.args) >= 2:
-            self._feed_query(irc, "whowas", msg.args[1], msg)
-
-    def do369(self, irc: callbacks.Irc, msg: IrcMsg) -> None:  # noqa: N802
-        """RPL_ENDOFWHOWAS."""
-        if len(msg.args) >= 2:
-            self._lookup.replies.close("whowas", network_of(irc), msg.args[1])
-
-    def do332(self, irc: callbacks.Irc, msg: IrcMsg) -> None:  # noqa: N802
-        """RPL_TOPIC: ``<me> <channel> :<topic>``."""
-        if len(msg.args) >= 3:
-            self._feed_query(irc, "topic", msg.args[1], msg)
-
-    def do333(self, irc: callbacks.Irc, msg: IrcMsg) -> None:  # noqa: N802
-        """RPL_TOPICWHOTIME: ``<me> <channel> <setter> <ts>`` — ends a TOPIC."""
-        if len(msg.args) >= 2 and self._feed_query(irc, "topic", msg.args[1], msg):
-            self._lookup.replies.close("topic", network_of(irc), msg.args[1])
-
-    def do331(self, irc: callbacks.Irc, msg: IrcMsg) -> None:  # noqa: N802
-        """RPL_NOTOPIC."""
-        if len(msg.args) >= 2:
-            self._lookup.replies.close(
-                "topic", network_of(irc), msg.args[1], error="no topic is set"
-            )
-
-    def do251(self, irc: callbacks.Irc, msg: IrcMsg) -> None:  # noqa: N802
-        """LUSERS / VERSION / ADMIN lines for the ``network`` lookup."""
-        self._feed_query(irc, "network", "*", msg)
-        if msg.command in ("259", "423"):
-            # ADMIN is sent last, so its end (or "no admin info") ends it all.
-            self._lookup.replies.close("network", network_of(irc), "*")
-
-    do252 = do251
-    do253 = do251
-    do254 = do251
-    do255 = do251
-    do256 = do251
-    do257 = do251
-    do258 = do251
-    do259 = do251
-    do265 = do251
-    do266 = do251
-    do351 = do251
-    do423 = do251
-
-    def _capture_ctcp_reply(self, irc: callbacks.Irc, msg: IrcMsg) -> None:
-        """Hand a CTCP VERSION / PING reply NOTICE to the lookup waiting on it."""
-        if len(msg.args) < 2 or not ircutils.strEqual(msg.args[0], irc.nick):
-            return
-        text = msg.args[1]
-        for kind in ("VERSION", "PING"):
-            if text.startswith(f"\x01{kind} "):
-                body = text[len(kind) + 2 :].rstrip("\x01")
-                net = network_of(irc)
-                if self._lookup.replies.feed(f"ctcp-{kind}", net, msg.nick or "", body):
-                    self._lookup.replies.close(f"ctcp-{kind}", net, msg.nick or "")
-                return
-
-    # CHATHISTORY: the server answers with a ``chathistory`` BATCH of
-    # PRIVMSG / NOTICE lines. inFilter hands them to the waiting lookup and
-    # drops them, so a replayed "vibebot ..." is never answered twice and
-    # ChannelLogger does not log an hour of chat a second time.
-
-    @staticmethod
-    def _history_batch(irc: callbacks.Irc, msg: IrcMsg):
-        """The chathistory batch ``msg`` belongs to, or None."""
-        if not (getattr(msg, "server_tags", None) or {}).get("batch"):
-            return None
-        try:
-            batches = irc.state.getParentBatches(msg)
-        except ValueError, AttributeError:
-            return None
-        for batch in batches:
-            if batch.type == "chathistory":
-                return batch
-        return None
-
-    def _capture_history(self, irc: callbacks.Irc, msg: IrcMsg) -> bool:
-        """Feed a chathistory line, or close on its batch end.
-
-        True means ``msg`` is a replayed history line and must be dropped,
-        whether or not a lookup was still waiting for it: nothing in this
-        plugin should act on a line from an hour ago.
-        """
-        net = network_of(irc)
-        if msg.command == "BATCH":
-            if msg.args and msg.args[0].startswith("-"):
-                batch = msg.tagged("batch")
-                if batch is not None and batch.type == "chathistory" and batch.arguments:
-                    self._lookup.replies.close("history", net, batch.arguments[0])
-            return False
-        if msg.command not in ("PRIVMSG", "NOTICE") or len(msg.args) < 2:
-            return False
-        batch = self._history_batch(irc, msg)
-        if batch is None:
-            return False
-        if batch.arguments:
-            tags = getattr(msg, "server_tags", None) or {}
-            row = (tags.get("time", ""), msg.nick or "", msg.args[1], tags.get("msgid", ""))
-            self._lookup.replies.feed("history", net, batch.arguments[0], row)
-        return True
-
-    def _known_bot(self, irc: callbacks.Irc, nick: str) -> bool | None:
-        """True/False once the network has told us, None until it has."""
-        with self._bot_loop_lock:
-            return self._bot_flags.get(self._bot_flag_key(irc, nick))
-
-    def _host_is_a_bot_host(self, prefix: object) -> bool:
-        """True when the sender's host is one the network reserves for bots.
-
-        The +B user mode is opt-in and the bot that actually loops with us does
-        not set it: grok answers on ``Hxz`` from ``grok.Bot.AfterNET.Org``.
-        AfterNET only hands those hosts to registered bots — a full day of
-        channel logs has grok, grook5 and vibebot on one, and no humans.
-        """
-        if not isinstance(prefix, str) or "@" not in prefix:
-            return False
-        host = prefix.rsplit("@", 1)[1].lower()
-        suffixes = self.registryValue("botLoopHostSuffixes")
-        if isinstance(suffixes, str):
-            suffixes = suffixes.split()
-        elif not isinstance(suffixes, (list, tuple, set)):
-            # A registry value of the wrong shape must not decide that every
-            # sender is a bot, nor raise on a path every addressed line takes.
-            return False
-        return any(host.endswith(str(suffix).lower()) for suffix in suffixes if suffix)
-
-    def _sender_is_bot(self, irc: callbacks.Irc, msg: IrcMsg) -> bool | None:
-        """True/False/None for "is the sender a bot", cheapest signal first.
-
-        The host is free and decides on the first line. The +B flag needs a
-        WHO, so it only answers for nicks we have already asked about — None
-        means nobody has told us yet and the caller should treat it as a
-        person. AfterNET advertises BOT=B, so per IRCv3 bot-mode a +B sender's
-        lines also carry a ``bot`` tag, which answers on the first line.
-        """
-        if self._host_is_a_bot_host(getattr(msg, "prefix", None)):
-            return True
-        tags = getattr(msg, "server_tags", None)
-        if isinstance(tags, dict) and "bot" in tags:
-            return True
-        return self._known_bot(irc, getattr(msg, "nick", "") or "")
-
-    def _probe_bot_flag(self, irc: callbacks.Irc, nick: str) -> None:
-        """Ask the network whether ``nick`` is a bot, at most once per window.
-
-        The auto-WHO on join is suppressed in production and the last WHO reply the
-        bot saw was six months ago, so waiting for a channel sync would mean
-        never learning anything. One WHO per stranger is cheap; the answer
-        lands before their second line in any real loop.
-        """
-        key = self._bot_flag_key(irc, nick)
-        now = time.time()
-        with self._bot_loop_lock:
-            if key in self._bot_flags:
-                return
-            if now - self._bot_probed_at.get(key, 0.0) < _BOT_PROBE_INTERVAL:
-                return
-            self._bot_probed_at[key] = now
-        irc.queueMsg(ircmsgs.who(nick, args=("%tuhnairf,1",)))
-
-    def _note_human_turn(self, irc: callbacks.Irc, msg: IrcMsg) -> None:
-        """Clear a target's bot counts when a human ADDRESSES the bot.
-
-        Only addressed lines, which is why this hangs off the addressed route
-        rather than doPrivmsg. Resetting on any human line at all reads well
-        and fails badly: what people actually say during a bot loop is "wtf",
-        "jesus", "but really?" — commentary ON the spam. #afternet,
-        2026-08-24 21:47-21:49 carried six such lines in two minutes, and a
-        reset on each would have licensed three more replies apiece, roughly
-        eighteen in all. A person talking TO the bot is a conversation; a
-        person talking about the noise is the noise being a problem.
-        """
-        nick = getattr(msg, "nick", "")
-        target = msg.args[0] if msg.args else ""
-        if not nick or not target:
-            return
-        if self._sender_is_bot(irc, msg):
-            return
-        with self._bot_loop_lock:
-            self._bot_reply_counts = {
-                key: value for key, value in self._bot_reply_counts.items() if key[0] != target
-            }
-
-    def _bot_loop_blocked(self, irc: callbacks.Irc, msg: IrcMsg) -> bool:
-        """True when this line is one robot talking to another, too many times.
-
-        Unknown nicks are treated as people: the flag store fails open, so the
-        worst case is the loop we already have rather than a silenced user. A
-        probe is fired on the way past so the next line is decidable.
-        """
-        nick = getattr(msg, "nick", "")
-        target = msg.args[0] if msg.args else ""
-        if not nick or not target:
-            return False
-
-        flag = self._sender_is_bot(irc, msg)
-        if flag is None:
-            self._probe_bot_flag(irc, nick)
-            return False
-        if not flag:
-            return False
-
-        limit, window = _BOT_LOOP_REPLY_LIMIT, _BOT_LOOP_WINDOW
-
-        now = time.time()
-        key = (target, nick.lower())
-        with self._bot_loop_lock:
-            count, last = self._bot_reply_counts.get(key, (0, 0.0))
-            if now - last > window:
-                count = 0
-            if count >= limit:
-                blocked = True
-            else:
-                self._bot_reply_counts[key] = (count + 1, now)
-                blocked = False
-        if blocked:
-            self.log.info(
-                "bot_loop_capped nick=%s target=%s limit=%i window=%is",
-                nick,
-                target,
-                limit,
-                window,
-            )
-        return blocked
 
     def doJoin(self, irc: callbacks.Irc, msg: IrcMsg) -> None:  # noqa: N802
         """Track channels the bot is joining for startup notification.
@@ -1731,9 +1294,8 @@ class LLM(callbacks.Plugin):
         # Bot-loop guard. Wrapped because it runs on every addressed line and
         # a guard that can swallow a reply is worse than the loop it prevents.
         try:
-            if self._bot_loop_blocked(irc, msg):
+            if not self.bot_guard.allows(irc, msg):
                 return
-            self._note_human_turn(irc, msg)
         except Exception:
             self.log.exception("bot loop guard failed nick=%s", getattr(msg, "nick", ""))
         preflight = self._run_preflight(irc, msg, text, "ask", require_account=False)
@@ -1880,24 +1442,6 @@ class LLM(callbacks.Plugin):
         # keeps it out of the schema entirely.
         history = channel is not None and not self.registryValue("privacyOptInOnly", channel)
         return self._lookup.build_tool(irc, channel or "", history=history)
-
-    # -- Numerics that belong to a feature ------------------------------------
-
-    def do761(self, irc: callbacks.Irc, msg: IrcMsg) -> None:  # noqa: N802
-        """RPL_KEYVALUE."""
-        self._bot_avatar.on_reply(irc, msg)
-
-    do766 = do761  # RPL_KEYNOTSET
-
-    def do730(self, irc: callbacks.Irc, msg: IrcMsg) -> None:  # noqa: N802
-        """RPL_MONONLINE."""
-        self._sign_on_watches.on_status(irc, msg)
-
-    do731 = do730  # RPL_MONOFFLINE
-
-    def do734(self, irc: callbacks.Irc, msg: IrcMsg) -> None:  # noqa: N802
-        """ERR_MONLISTFULL."""
-        self._sign_on_watches.on_list_full(irc, msg)
 
     def _dispatch_assistant_reply(
         self,
@@ -2361,167 +1905,26 @@ class LLM(callbacks.Plugin):
             )
             return PreflightResult(blocked=True, caller=caller)
 
-        # --- tier-based rate limit check ---
-        tier = self._resolve_tier(irc, msg)
-        # Owner and admin are always exempt from rate limits
-        if tier not in ("owner", "admin"):
-            key = caller.identity.key
-            if self._check_rate_limit(irc, command, key, key, caller.reply_target, text, tier=tier):
-                return PreflightResult(blocked=True, caller=caller)
-
-        return PreflightResult(blocked=False, caller=caller)
-
-    def _is_rate_limited(self, command: str, account: str, now: float, *, tier: str) -> bool:
-        """Check if a user exceeds the per-command rate limit.
-
-        Evicts timestamps outside the configured window before checking.
-
-        Args:
-            command: Command name (ask, code, or draw).
-            account: NickServ account name or nick-based identity.
-            now: Current time (seconds since epoch).
-            tier: User tier (trusted, registered, unregistered).
-
-        Returns:
-            True if the user has exceeded the rate limit.
-        """
-        max_count, window = self._get_tier_limits(command, tier)
-        key = f"{command}:{account}"
-
-        # count=0 means rate limiting is disabled for this tier. Drop any bucket
-        # left over from a non-zero setting (or from a caller that recorded
-        # before the limit was turned off) — nothing below this point ever
-        # prunes it while the tier is disabled, so it would grow unbounded.
-        if max_count == 0:
-            with self._rate_buckets_lock:
-                self._rate_buckets.pop(key, None)
-            return False
-
-        cutoff = now - window
-
-        with self._rate_buckets_lock:
-            bucket = self._rate_buckets.get(key)
-            if bucket is None:
-                return False
-
-            # Evict expired entries
-            while bucket and bucket[0] <= cutoff:
-                bucket.popleft()
-
-            # Clean up idle keys so bucket map cannot grow forever.
-            if not bucket:
-                self._rate_buckets.pop(key, None)
-                return False
-
-            return len(bucket) >= max_count
-
-    def _record_rate_limit_hit(self, command: str, account: str, now: float) -> None:
-        """Record a request timestamp in the rate-limit bucket.
-
-        Args:
-            command: Command name.
-            account: NickServ account name.
-            now: Current time.
-        """
-        key = f"{command}:{account}"
-        with self._rate_buckets_lock:
-            bucket = self._rate_buckets.get(key)
-            if bucket is None:
-                bucket = collections.deque()
-                self._rate_buckets[key] = bucket
-            bucket.append(now)
-
-    def _check_rate_limit(
-        self,
-        irc: callbacks.Irc | None,
-        command: str,
-        account: str,
-        nick: str,
-        channel: str,
-        text: str,
-        *,
-        tier: str,
-        silent: bool = False,
-        record: bool = True,
-        now: float | None = None,
-    ) -> bool:
-        """Check rate limit; optionally suppress user-facing error and usage row.
-
-        When ``record=False`` the check only PEEKS at the bucket: scheduled
-        fires (reminder actions, scheduled tasks) are skipped when the user
-        has already maxed their own interactive use, but the fire itself must
-        not consume interactive slots — a busy watch chain was rate-limiting
-        its owner's live @ask.
-
-        When ``silent=True``:
-          - ``irc.error(...)`` is NOT called on overage.
-          - ``db.log_usage(..., status="rate_limited")`` is NOT written.
-          - ``irc`` may be None (action-fire path has no caller IRC connection).
-          - ``nick``/``channel``/``text`` are still accepted but unused in the
-            silent branch — kept in the signature for caller-site uniformity.
-
-        ``now`` defaults to ``time.time()`` when not supplied — keeps the
-        original non-silent signature working without forcing every caller
-        to thread a timestamp.
-
-        Args:
-            irc: IRC connection (may be None when ``silent=True``).
-            command: Command name.
-            account: NickServ account name or nick-based identity.
-            nick: Resolved identity for logging.
-            channel: Channel name.
-            text: Prompt text for logging.
-            tier: User tier (trusted, registered, unregistered).
-            silent: When True, suppress ``irc.error`` and ``db.log_usage``.
-            now: Optional pre-computed timestamp; defaults to ``time.time()``.
-
-        Returns:
-            True if the request should be blocked.
-        """
-        if now is None:
-            now = time.time()
-        over_limit = self._is_rate_limited(command, account, now, tier=tier)
-
-        # Record the hit so the window tracks correctly (unless peeking).
-        # Skipped when the tier's limit is disabled (count 0 — e.g. the default
-        # codeTrustedRateLimitCount): there is no window to track, and the entry
-        # would sit in _rate_buckets unpruned for the life of the process.
-        if record and self._get_tier_limits(command, tier)[0] > 0:
-            self._record_rate_limit_hit(command, account, now)
-
-        if not over_limit:
-            return False
-
-        max_count, window = self._get_tier_limits(command, tier)
-        key = f"{command}:{account}"
-        with self._rate_buckets_lock:
-            count = len(self._rate_buckets.get(key, ()))
-
-        self.log.info(
-            "rate_limited command=%s account=%s tier=%s count=%i limit=%i window=%ss",
-            command,
-            account,
-            tier,
-            count,
-            max_count,
-            window,
+        tier = tier_of(msg.prefix, caller.identity.account)
+        key = caller.identity.key
+        if tier in UNLIMITED_TIERS or self.rate_limits.use(command, key, tier):
+            return PreflightResult(blocked=False, caller=caller)
+        window = self.rate_limits.limit(command, tier)[1]
+        self.delivery.error(
+            irc, _("Rate limit exceeded for %s. Try again in %ds.") % (command, window)
         )
-        if not silent and irc is not None:
-            self.delivery.error(
-                irc, _("Rate limit exceeded for %s. Try again in %ds.") % (command, window)
-            )
-            self.db.log_usage(
-                nick,
-                channel,
-                command,
-                "",
-                0,
-                0,
-                0.0,
-                prompt=text,
-                status="rate_limited",
-            )
-        return True
+        self.db.log_usage(
+            key,
+            caller.reply_target,
+            command,
+            "",
+            0,
+            0,
+            0.0,
+            prompt=text,
+            status="rate_limited",
+        )
+        return PreflightResult(blocked=True, caller=caller)
 
     @staticmethod
     def _is_content_blocked_error(error: str | None) -> bool:
@@ -2560,50 +1963,6 @@ class LLM(callbacks.Plugin):
         return (
             datetime.now(UTC).replace(day=1, hour=0, minute=0, second=0, microsecond=0).timestamp()
         )
-
-    # Tier config key prefixes: tier -> config infix
-    _TIER_CONFIG_PREFIX = {
-        "trusted": "Trusted",
-        "unregistered": "Unreg",
-        "registered": "",  # base config (no prefix)
-    }
-
-    def _resolve_tier(self, irc: callbacks.Irc, msg: IrcMsg) -> str:
-        """Classify a user into a rate-limit tier based on Limnoria capabilities.
-
-        Checks capabilities from most to least privileged.
-
-        Args:
-            irc: IRC connection (for account lookup).
-            msg: IRC message (uses msg.prefix for capability check).
-
-        Returns:
-            One of: "owner", "admin", "trusted", "registered", "unregistered".
-        """
-        prefix = msg.prefix
-        if ircdb.checkCapability(prefix, "owner"):
-            return "owner"
-        if ircdb.checkCapability(prefix, "admin"):
-            return "admin"
-        if ircdb.checkCapability(prefix, "trusted"):
-            return "trusted"
-        account = self._account_from_msg(irc, msg)
-        return "registered" if account else "unregistered"
-
-    def _get_tier_limits(self, command: str, tier: str) -> tuple[int, int]:
-        """Look up rate limit count and window for a command+tier.
-
-        Args:
-            command: Command name (ask, code, draw).
-            tier: User tier (trusted, registered, unregistered).
-
-        Returns:
-            (max_count, window_seconds). max_count=0 means disabled.
-        """
-        infix = self._TIER_CONFIG_PREFIX.get(tier, "")
-        count_key = f"{command}{infix}RateLimitCount"
-        window_key = f"{command}{infix}RateLimitWindow"
-        return self.registryValue(count_key), self.registryValue(window_key)
 
     def _is_old_message(self, msg: IrcMsg) -> bool:
         """Check if message predates bot startup (ZNC playback).

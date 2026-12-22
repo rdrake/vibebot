@@ -4256,7 +4256,7 @@ class TestOverlayReadsViaProfiles:
         active_irc.nick = "testbot"
         mock_world.ircs = [active_irc]
 
-        mocker.patch.object(plugin, "_check_rate_limit", return_value=False)
+        mocker.patch.object(plugin.rate_limits, "is_over", return_value=False)
         mocker.patch.object(plugin, "_gather_history", return_value=([], []))
         mocker.patch.object(plugin._memories, "facts", return_value=[])
         plugin.db.get_instruction.return_value = ""
@@ -4308,7 +4308,7 @@ class TestReminderActionFireDepth:
         active_irc.nick = "testbot"
         mock_world.ircs = [active_irc]
 
-        mocker.patch.object(plugin, "_check_rate_limit", return_value=False)
+        mocker.patch.object(plugin.rate_limits, "is_over", return_value=False)
         mocker.patch.object(plugin, "_gather_history", return_value=([], []))
         mocker.patch.object(plugin._memories, "facts", return_value=[])
         plugin.db.get_instruction.return_value = ""

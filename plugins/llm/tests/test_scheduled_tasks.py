@@ -460,7 +460,7 @@ def test_fired_task_cannot_schedule_a_nested_task(llm_service, db, mocker: Mocke
     mocker.patch("llm.scheduled_tasks.ircdb.checkCapability", return_value=True)
 
     plugin = llm_service.plugin
-    plugin._check_rate_limit.return_value = False
+    plugin.rate_limits.is_over.return_value = False
     plugin._gather_history.return_value = ([], [])
     plugin._memories.facts.return_value = []
     mocker.patch.object(plugin.db, "get_instruction", return_value="")
@@ -748,7 +748,7 @@ def test_reply_target_overrides_dispatch_target(llm_service, db, mocker: MockerF
     mocker.patch("llm.scheduled_tasks.ircdb.checkCapability", return_value=True)
 
     plugin = llm_service.plugin
-    plugin._check_rate_limit.return_value = False
+    plugin.rate_limits.is_over.return_value = False
     plugin._gather_history.return_value = ([], [])
     plugin._memories.facts.return_value = []
     mocker.patch.object(plugin.db, "get_instruction", return_value="")
@@ -819,7 +819,7 @@ def _fire_with_answer(
     fake_world.ircs = [irc]
     mocker.patch("llm.scheduled_tasks.ircdb.checkCapability", return_value=True)
     plugin = llm_service.plugin
-    plugin._check_rate_limit.return_value = False
+    plugin.rate_limits.is_over.return_value = False
     plugin._gather_history.return_value = ([], [])
     plugin._memories.facts.return_value = []
     mocker.patch.object(plugin.db, "get_instruction", return_value=instruction)

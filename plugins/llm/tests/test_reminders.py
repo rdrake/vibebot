@@ -718,7 +718,6 @@ class TestReminderHelperMethods:
 
         The rows are the schedule: they must survive a restart.
         """
-        from llm.plugin import LLM
 
         mock_remove_event = mocker.patch("llm.plugin.schedule.removeEvent")
 
@@ -742,7 +741,7 @@ class TestReminderHelperMethods:
             ),
         )
 
-        mocker.patch.object(LLM.__bases__[0], "die", return_value=None)
+        mocker.patch("llm.plugin.callbacks.Plugin.die", return_value=None)
         mocker.patch("llm.plugin.httpserver.unhook")
         plugin.die()
 
@@ -1498,7 +1497,7 @@ class TestReminderActionDelivery:
         active_irc = mocker.MagicMock()
         active_irc.nick = "testbot"
         mock_world.ircs = [active_irc]
-        mocker.patch.object(plugin, "_check_rate_limit", return_value=False)
+        mocker.patch.object(plugin.rate_limits, "is_over", return_value=False)
         mocker.patch.object(plugin, "_gather_history", return_value=([], []))
         memories = mocker.patch.object(plugin._memories, "facts", return_value=["secret"])
         plugin.db.get_instruction.return_value = "secret instruction"
@@ -1536,7 +1535,7 @@ class TestReminderActionDelivery:
         active_irc.nick = "testbot"
         mock_world.ircs = [active_irc]
 
-        mocker.patch.object(plugin, "_check_rate_limit", return_value=False)
+        mocker.patch.object(plugin.rate_limits, "is_over", return_value=False)
         mocker.patch.object(
             plugin,
             "_gather_history",
@@ -1623,7 +1622,7 @@ class TestReminderActionDelivery:
         active_irc.nick = "testbot"
         mock_world.ircs = [active_irc]
 
-        rl_spy = mocker.patch.object(plugin, "_check_rate_limit", return_value=False)
+        rl_spy = mocker.patch.object(plugin.rate_limits, "is_over", return_value=False)
         plugin.llm_service.assistant_completion.return_value = AssistantResult(
             content="done", spend=Spend.ZERO
         )
@@ -1651,13 +1650,8 @@ class TestReminderActionDelivery:
         deliver()
 
         rl_spy.assert_called_once()
-        args = rl_spy.call_args.args
+        assert rl_spy.call_args.args == ("ask", "alice", "unregistered")
         kwargs = rl_spy.call_args.kwargs
-        assert args[0] is None
-        assert args[1] == "ask"
-        assert args[2] == "alice"
-        assert kwargs["tier"] == "unregistered"
-        assert kwargs["silent"] is True
         assert isinstance(kwargs["now"], float)
 
     def test_action_delivery_falls_back_on_rate_limit(
@@ -1668,7 +1662,7 @@ class TestReminderActionDelivery:
         active_irc = mocker.MagicMock()
         active_irc.nick = "testbot"
         mock_world.ircs = [active_irc]
-        mocker.patch.object(plugin, "_check_rate_limit", return_value=True)
+        mocker.patch.object(plugin.rate_limits, "is_over", return_value=True)
 
         event_name = "llm_remind_action_3"
         put_reminder(
@@ -1708,7 +1702,7 @@ class TestReminderActionDelivery:
         active_irc.nick = "testbot"
         mock_world.ircs = [active_irc]
 
-        mocker.patch.object(plugin, "_check_rate_limit", return_value=False)
+        mocker.patch.object(plugin.rate_limits, "is_over", return_value=False)
         plugin.llm_service.assistant_completion.side_effect = RuntimeError("boom secret text")
 
         event_name = "llm_remind_action_4"
@@ -1751,7 +1745,7 @@ class TestReminderActionDelivery:
         active_irc.nick = "testbot"
         active_irc.state.capabilities_ack = {"message-tags"}
         mock_world.ircs = [active_irc]
-        mocker.patch.object(plugin, "_check_rate_limit", return_value=False)
+        mocker.patch.object(plugin.rate_limits, "is_over", return_value=False)
         plugin.llm_service.assistant_completion.return_value = AssistantResult(
             content="all green", spend=Spend.ZERO
         )
@@ -1782,7 +1776,7 @@ class TestReminderActionDelivery:
         active_irc.nick = "testbot"
         active_irc.state.capabilities_ack = set()
         mock_world.ircs = [active_irc]
-        mocker.patch.object(plugin, "_check_rate_limit", return_value=False)
+        mocker.patch.object(plugin.rate_limits, "is_over", return_value=False)
         plugin.llm_service.assistant_completion.return_value = AssistantResult(
             content="all green", spend=Spend.ZERO
         )
@@ -1814,7 +1808,7 @@ class TestReminderActionDelivery:
         active_irc.nick = "testbot"
         active_irc.state.capabilities_ack = set()
         mock_world.ircs = [active_irc]
-        mocker.patch.object(plugin, "_check_rate_limit", return_value=False)
+        mocker.patch.object(plugin.rate_limits, "is_over", return_value=False)
         long_reply = " ".join(f"word{i}" for i in range(150))  # ~900 chars
         assert len(long_reply) > 850
         plugin.llm_service.assistant_completion.return_value = AssistantResult(
@@ -1853,7 +1847,7 @@ class TestReminderActionDelivery:
         active_irc.nick = "testbot"
         mock_world.ircs = [active_irc]
 
-        mocker.patch.object(plugin, "_check_rate_limit", return_value=False)
+        mocker.patch.object(plugin.rate_limits, "is_over", return_value=False)
         # _gather_history runs BEFORE assistant_completion — make it raise.
         plugin._gather_history = mocker.MagicMock(
             side_effect=RuntimeError("internal token leak XYZ")
@@ -1898,7 +1892,7 @@ class TestReminderActionDelivery:
         active_irc.nick = "testbot"
         mock_world.ircs = [active_irc]
 
-        rl_spy = mocker.patch.object(plugin, "_check_rate_limit", return_value=False)
+        rl_spy = mocker.patch.object(plugin.rate_limits, "is_over", return_value=False)
         event_name = "llm_remind_echo_1"
         put_reminder(
             plugin,
@@ -1933,7 +1927,7 @@ class TestReminderActionDelivery:
         active_irc = mocker.MagicMock()
         active_irc.nick = "testbot"
         mock_world.ircs = [active_irc]
-        mocker.patch.object(plugin, "_check_rate_limit", return_value=False)
+        mocker.patch.object(plugin.rate_limits, "is_over", return_value=False)
         plugin.llm_service.assistant_completion.return_value = AssistantResult(
             content="status: green",
             model="xai/grok-4-1-fast",
@@ -1982,7 +1976,7 @@ class TestReminderActionDelivery:
         active_irc = mocker.MagicMock()
         active_irc.nick = "testbot"
         mock_world.ircs = [active_irc]
-        mocker.patch.object(plugin, "_check_rate_limit", return_value=False)
+        mocker.patch.object(plugin.rate_limits, "is_over", return_value=False)
         plugin.llm_service.assistant_completion.return_value = AssistantResult(
             content="[silent]",
             model="xai/grok-4-1-fast",
@@ -2020,36 +2014,6 @@ class TestReminderActionDelivery:
         kwargs = plugin.db.log_usage.call_args.kwargs
         assert kwargs["status"] == "silent"
 
-    def test_check_rate_limit_silent_enforced_blocks(
-        self, plugin: MagicMock, mocker: MockerFixture
-    ) -> None:
-        """GIVEN over-limit and enforce=true WHEN _check_rate_limit silent THEN returns True."""
-        plugin.registryValue = mocker.MagicMock(
-            side_effect=lambda key, *a: {
-                "askRateLimitCount": 1,
-                "askRateLimitWindow": 60,
-            }.get(key, "")
-        )
-        now = 1000.0
-        plugin._record_rate_limit_hit("ask", "alice", now - 1)
-
-        blocked = plugin._check_rate_limit(
-            None,
-            "ask",
-            "alice",
-            "",
-            "",
-            "",
-            tier="registered",
-            silent=True,
-            now=now,
-        )
-
-        assert blocked is True
-        assert len(plugin._rate_buckets["ask:alice"]) == 2
-        plugin.db.log_usage.assert_not_called()
-        assert "rate_limited" in plugin.log.info.call_args.args[0]
-
 
 class TestRoutingGateAndMechanicalReschedule:
     """Tests for B3.5 strict transition gate + B4 mechanical reschedule."""
@@ -2074,7 +2038,7 @@ class TestRoutingGateAndMechanicalReschedule:
         active_irc = mocker.MagicMock()
         active_irc.nick = "testbot"
         mock_world.ircs = [active_irc]
-        mocker.patch.object(plugin, "_check_rate_limit", return_value=False)
+        mocker.patch.object(plugin.rate_limits, "is_over", return_value=False)
         mocker.patch.object(plugin, "_gather_history", return_value=([], []))
         mocker.patch.object(plugin._memories, "facts", return_value=[])
         plugin.db.get_instruction.return_value = None

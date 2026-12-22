@@ -167,6 +167,65 @@ class IrcLookup:
         send = self._sender(irc, ircmsgs.whois(nick, nick))
         return self.replies.whois(network_of(irc), nick, send, timeout=QUERY_TIMEOUT)
 
+    # -- answers that are not numerics --------------------------------------
+
+    def capture_ctcp_reply(self, irc: callbacks.Irc, msg: ircmsgs.IrcMsg) -> None:
+        """Hand a CTCP VERSION / PING reply NOTICE to the lookup waiting on it."""
+        if len(msg.args) < 2 or not ircutils.strEqual(msg.args[0], irc.nick):
+            return
+        text = msg.args[1]
+        for kind in ("VERSION", "PING"):
+            if text.startswith(f"\x01{kind} "):
+                body = text[len(kind) + 2 :].rstrip("\x01")
+                net = network_of(irc)
+                if self.replies.feed(f"ctcp-{kind}", net, msg.nick or "", body):
+                    self.replies.close(f"ctcp-{kind}", net, msg.nick or "")
+                return
+
+    # CHATHISTORY: the server answers with a ``chathistory`` BATCH of
+    # PRIVMSG / NOTICE lines. inFilter hands them to the waiting lookup and
+    # drops them, so a replayed "vibebot ..." is never answered twice and
+    # ChannelLogger does not log an hour of chat a second time.
+
+    @staticmethod
+    def _history_batch(irc: callbacks.Irc, msg: ircmsgs.IrcMsg):
+        """The chathistory batch ``msg`` belongs to, or None."""
+        if not (getattr(msg, "server_tags", None) or {}).get("batch"):
+            return None
+        try:
+            batches = irc.state.getParentBatches(msg)
+        except ValueError, AttributeError:
+            return None
+        for batch in batches:
+            if batch.type == "chathistory":
+                return batch
+        return None
+
+    def capture_history(self, irc: callbacks.Irc, msg: ircmsgs.IrcMsg) -> bool:
+        """Feed a chathistory line, or close on its batch end.
+
+        True means ``msg`` is a replayed history line and must be dropped,
+        whether or not a lookup was still waiting for it: nothing in this
+        plugin should act on a line from an hour ago.
+        """
+        net = network_of(irc)
+        if msg.command == "BATCH":
+            if msg.args and msg.args[0].startswith("-"):
+                batch = msg.tagged("batch")
+                if batch is not None and batch.type == "chathistory" and batch.arguments:
+                    self.replies.close("history", net, batch.arguments[0])
+            return False
+        if msg.command not in ("PRIVMSG", "NOTICE") or len(msg.args) < 2:
+            return False
+        batch = self._history_batch(irc, msg)
+        if batch is None:
+            return False
+        if batch.arguments:
+            tags = getattr(msg, "server_tags", None) or {}
+            row = (tags.get("time", ""), msg.nick or "", msg.args[1], tags.get("msgid", ""))
+            self.replies.feed("history", net, batch.arguments[0], row)
+        return True
+
     # -- the tool ----------------------------------------------------------
 
     def build_tool(self, irc: callbacks.Irc, channel: str, *, history: bool) -> ExtraTools:

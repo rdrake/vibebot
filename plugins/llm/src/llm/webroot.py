@@ -24,6 +24,8 @@ from .safe_fetch import resolves_to_public, validate_external_url
 if TYPE_CHECKING:
     import logging
 
+    from .file_host import FileHost
+
 _MAX_FILES = 1000
 _UPLOAD_TIMEOUT = 120
 _PUBLISHED_SUFFIXES = frozenset({".html", *(f".{extension}" for extension in MIME_TYPES)})
@@ -32,9 +34,9 @@ _PUBLISHED_SUFFIXES = frozenset({".html", *(f".{extension}" for extension in MIM
 class WebHost(Protocol):
     """What this module uses from the plugin."""
 
+    file_host: FileHost
+
     def registryValue(self, name: str, *args: Any) -> Any: ...  # noqa: N802
-    def filehost_endpoint(self) -> str | None: ...
-    def filehost_token(self, endpoint: str) -> str | None: ...
 
 
 class WebRoot:
@@ -129,7 +131,7 @@ class WebRoot:
 
     def _endpoint(self) -> str:
         """Upload URL the IRC network advertises (draft/FILEHOST), or "" for none."""
-        url = self._host.filehost_endpoint()
+        url = self._host.file_host.endpoint()
         return url if isinstance(url, str) and validate_external_url(url) else ""
 
     def _upload(self, image_bytes: bytes, extension: str) -> str | None:
@@ -143,7 +145,7 @@ class WebRoot:
         endpoint = self._endpoint()
         if not endpoint or not resolves_to_public(endpoint):
             return None
-        token = self._host.filehost_token(endpoint)
+        token = self._host.file_host.token(endpoint)
         if not token:
             return None
         req = urllib.request.Request(

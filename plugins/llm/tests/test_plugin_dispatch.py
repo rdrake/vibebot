@@ -8,7 +8,8 @@ import time
 from typing import TYPE_CHECKING
 
 import pytest
-from llm import addressing
+from llm import addressing, irc_lookup
+from llm.bot_guard import BotGuard
 from llm.identity import Caller, Identity
 from llm.line_ids import LineIds, reply_parent
 from llm.plugin import PreflightResult
@@ -46,6 +47,7 @@ class TestDoPrivmsg:
         mocker.patch.object(LLM, "__init__", lambda self, irc: None)
         plugin = LLM.__new__(LLM)
         plugin.line_ids = LineIds(plugin)
+        plugin._lookup = irc_lookup.IrcLookup(None, None)
         plugin.startup_time = time.time()
         # Every key truthy except privacyOptInOnly, so chatter is tracked.
         plugin.registryValue = mocker.MagicMock(
@@ -65,10 +67,7 @@ class TestDoPrivmsg:
         # Bot-loop guard state (normally built in __init__, which these
         # bare-instance fixtures skip). Empty flags = every speaker reads
         # as a person, so the guard never fires in dispatch tests.
-        plugin._bot_flags = {}
-        plugin._bot_probed_at = {}
-        plugin._bot_reply_counts = {}
-        plugin._bot_loop_lock = threading.Lock()
+        plugin.bot_guard = BotGuard(plugin)
 
         try:
             yield plugin, mock_irc, mock_msg
@@ -262,7 +261,7 @@ class TestDoPrivmsg:
             )
         else:
             mock_msg.prefix = "Ender!ender@ender.Users.AfterNET.Org"
-            plugin._bot_flags[plugin._bot_flag_key(mock_irc, mock_msg.nick)] = True
+            plugin.bot_guard.on_who_status(mock_irc, mock_msg.nick, "HB")
 
         plugin.doPrivmsg(mock_irc, mock_msg)
 
@@ -292,6 +291,7 @@ class TestOwnMsgidTracking:
         mocker.patch.object(LLM, "__init__", lambda self, irc: None)
         plugin = LLM.__new__(LLM)
         plugin.line_ids = LineIds(plugin)
+        plugin._lookup = irc_lookup.IrcLookup(None, None)
         irc = mocker.MagicMock()
         irc.nick = "botname"
         irc.network = "afternet"
@@ -379,6 +379,7 @@ class TestInFilterDispatchGate:
         mocker.patch.object(LLM, "__init__", lambda self, irc: None)
         plugin = LLM.__new__(LLM)
         plugin.line_ids = LineIds(plugin)
+        plugin._lookup = irc_lookup.IrcLookup(None, None)
         irc = mocker.MagicMock()
         irc.nick = "botname"
         try:
@@ -435,6 +436,7 @@ class TestInFilter:
         mocker.patch.object(LLM, "__init__", lambda self, irc: None)
         plugin = LLM.__new__(LLM)
         plugin.line_ids = LineIds(plugin)
+        plugin._lookup = irc_lookup.IrcLookup(None, None)
         return plugin
 
     @pytest.fixture
@@ -517,7 +519,6 @@ class TestInvalidCommand:
     @pytest.fixture
     def plugin_with_mocks(self, mocker: MockerFixture) -> tuple:
         """Create plugin with mocked dependencies for invalidCommand tests."""
-        import threading
 
         from llm.plugin import LLM
 
@@ -534,6 +535,7 @@ class TestInvalidCommand:
         mocker.patch.object(LLM, "__init__", lambda self, irc: None)
         plugin = LLM.__new__(LLM)
         plugin.line_ids = LineIds(plugin)
+        plugin._lookup = irc_lookup.IrcLookup(None, None)
         plugin.startup_time = time.time()
         plugin.ask = mocker.MagicMock()
         plugin.llm_service = mocker.MagicMock()
@@ -920,6 +922,7 @@ class TestGetPluginHelp:
         mocker.patch.object(LLM, "__init__", lambda self, irc: None)
         plugin = LLM.__new__(LLM)
         plugin.line_ids = LineIds(plugin)
+        plugin._lookup = irc_lookup.IrcLookup(None, None)
         plugin.registryValue = mocker.MagicMock(return_value="https://example.com/help")
 
         help_text = plugin.getPluginHelp()
@@ -1154,6 +1157,7 @@ class TestNickAtEndAddressing:
         mocker.patch.object(LLM, "__init__", lambda self, irc: None)
         plugin = LLM.__new__(LLM)
         plugin.line_ids = LineIds(plugin)
+        plugin._lookup = irc_lookup.IrcLookup(None, None)
         plugin.startup_time = time.time()
         # Every key truthy except privacyOptInOnly, so chatter is tracked.
         plugin.registryValue = mocker.MagicMock(
@@ -1171,10 +1175,7 @@ class TestNickAtEndAddressing:
         # Bot-loop guard state (normally built in __init__, which these
         # bare-instance fixtures skip). Empty flags = every speaker reads
         # as a person, so the guard never fires in dispatch tests.
-        plugin._bot_flags = {}
-        plugin._bot_probed_at = {}
-        plugin._bot_reply_counts = {}
-        plugin._bot_loop_lock = threading.Lock()
+        plugin.bot_guard = BotGuard(plugin)
 
         try:
             yield plugin, mock_irc, mock_msg
@@ -1266,6 +1267,7 @@ class TestInFilterPreservesActions:
         mocker.patch.object(LLM, "__init__", lambda self, irc: None)
         plugin = LLM.__new__(LLM)
         plugin.line_ids = LineIds(plugin)
+        plugin._lookup = irc_lookup.IrcLookup(None, None)
         return plugin
 
     @pytest.fixture
@@ -1332,6 +1334,7 @@ class TestNickInMiddle:
         mocker.patch.object(LLM, "__init__", lambda self, irc: None)
         plugin = LLM.__new__(LLM)
         plugin.line_ids = LineIds(plugin)
+        plugin._lookup = irc_lookup.IrcLookup(None, None)
         plugin.startup_time = time.time()
         # Every key truthy except privacyOptInOnly, so chatter is tracked.
         plugin.registryValue = mocker.MagicMock(
@@ -1349,10 +1352,7 @@ class TestNickInMiddle:
         # Bot-loop guard state (normally built in __init__, which these
         # bare-instance fixtures skip). Empty flags = every speaker reads
         # as a person, so the guard never fires in dispatch tests.
-        plugin._bot_flags = {}
-        plugin._bot_probed_at = {}
-        plugin._bot_reply_counts = {}
-        plugin._bot_loop_lock = threading.Lock()
+        plugin.bot_guard = BotGuard(plugin)
 
         try:
             yield plugin, mock_irc, mock_msg
