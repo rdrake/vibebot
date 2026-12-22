@@ -82,4 +82,10 @@ python3 -c "import json,sys;[print(r['status'],r['line'],r['desc'],r['src'][:80]
 
 A whole-codebase sweep runs on the OTU cluster with `scripts/mutation_slurm.sh`. The laptop runs `scripts/mutation_sweep.sh`, but its test churn freezes the GUI under Defender.
 
-`docs/superpowers/plans/2026-10-21-mutation-testing-handoff.md` covers the triage → skeptic → test workflow and the last results. Treat an "uncovered" label from a sweep with suspicion: coverage line-mapping mislabelled about 30 mutants that a test in fact killed. Re-run the mutant before writing a test for it.
+Work through the survivors in this order:
+
+1. **Triage** each one as equivalent (no visible difference), cosmetic, a real gap or a code bug. State the intended behaviour and where it is written down.
+2. **Refute** the real gaps and code bugs before acting: is the mutant really visible, and does the intended behaviour come from the docs instead of the code?
+3. **Write the test**, and prove that it passes on the original and fails on the mutant. For a code bug, assert the intended behaviour and fix the code.
+
+The last full sweep (2026-10-22) killed 74.9% of mutants, or 83.3% of those on covered lines. Treat an "uncovered" label from a sweep with suspicion: coverage line-mapping mislabelled about 30 mutants that a test in fact killed. Re-run the mutant before writing a test for it.

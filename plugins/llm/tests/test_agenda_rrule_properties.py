@@ -11,7 +11,6 @@ Augments the DST-specific cases in ``test_agenda.py``
    an HOURLY rule stretches to 24 hours. The test uses a generous
    8-day cap that all generated combinations respect.
 
-Per the audit (``docs/reviews/2026-05-04-hypothesis-audit.md`` #11),
 RRULE shrinking can produce strings ``rrulestr`` rejects, so the
 implementation's fallback to ``None`` on parse failure is intentional;
 the test uses ``assume`` to skip those cases rather than fail on them.

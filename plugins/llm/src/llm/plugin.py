@@ -1019,7 +1019,7 @@ class LLM(callbacks.Plugin):
             )
 
         # Global concurrency cap for all LLM I/O. See
-        # docs/plans/2026-05-06-async-llm-concurrency.md
+        # docs/adr/0001-threads-and-one-cap-on-model-calls.md
         self._llm_executor = LLMExecutor(
             max_concurrency=_MAX_CONCURRENT_LLM_CALLS,
             log=self.log,

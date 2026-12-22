@@ -8,7 +8,7 @@ Exposes loaded Limnoria plugin commands to the LLM as a single
 3. ``MUTATING_COMMANDS``, never exposed.
 4. Limnoria's own capability system via ``checkCommandCapability``.
 
-See docs/plans/archive/2026-05-02-limnoria-tool-bridge-plan.md for the full design.
+See docs/adr/0003-limnoria-commands-as-tools.md for why.
 """
 
 from __future__ import annotations
@@ -128,9 +128,7 @@ DENY_COMMANDS: frozenset[tuple[str, str]] = frozenset(
 # them defense-in-depth.
 #
 # Sourcing: each entry is keyed to a method in a stock Limnoria plugin
-# under .venv/lib/python3.14/site-packages/supybot/plugins/<Plugin>/plugin.py
-# — see docs/plans/archive/2026-05-02-limnoria-bridge-task-1-implementation-plan.md
-# for line-level citations.
+# under .venv/lib/python3.14/site-packages/supybot/plugins/<Plugin>/plugin.py.
 MUTATING_COMMANDS: frozenset[tuple[str, str]] = frozenset(
     {
         # Misc — sends a private message to a third user.
