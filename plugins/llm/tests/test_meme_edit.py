@@ -292,7 +292,7 @@ class TestSharedGrounding:
     def test_picker_request_carries_the_dossier(self, meme_plugin, mocker) -> None:
         plugin, mock_irc, mock_msg = meme_plugin
         mocker.patch.object(plugin, "_subject_dossier_for", return_value="- Poilievre — glasses")
-        mocker.patch.object(plugin, "_verse_context_for", return_value="CANON: the stinky lads")
+        mocker.patch.object(plugin._verse, "context_for", return_value="CANON: the stinky lads")
 
         plugin.meme(mock_irc, mock_msg, ["spirit costume of Poilievre"])
 

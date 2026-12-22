@@ -79,7 +79,7 @@ plugins/llm/src/llm/
 ├── config.py          # Limnoria registry options
 ├── apikeys.py         # Provider-scoped API keys and secret redaction
 ├── tracing.py         # Per-request IDs threaded through the logs
-└── verse/             # Verse store, avatar engine, compaction
+└── verse/             # Shared-story subsystem; start at verse/engine.py
 ```
 
 ## Concurrency model

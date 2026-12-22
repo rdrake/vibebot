@@ -6,8 +6,9 @@ from typing import TYPE_CHECKING
 
 import pytest
 from llm.identity import Caller, Identity
-from llm.plugin import _VERSE_COMPACTION_MODEL, PreflightResult
+from llm.plugin import PreflightResult
 from llm.turn import AssistantResult, Spend
+from llm.verse.upkeep import COMPACTION_MODEL
 
 from .conftest import make_completion_response
 from .verse.conftest import link_avatar
@@ -26,7 +27,7 @@ class TestVerseoptCommand:
 
     Strategy: use the ``plugin_env`` fixture (mocked LLMService/DB) plus a
     real VerseStore backed by ``tmp_path`` so the avatar table round-trips
-    through actual SQLite.  We swap ``plugin._get_or_create_verse_store`` with
+    through actual SQLite.  We swap ``plugin._verse.store`` with
     a factory that always returns the same real store, giving us full
     DB coverage without touching production paths.
     """
@@ -44,8 +45,8 @@ class TestVerseoptCommand:
 
         # Patch store lookup so the command uses our real store.
         mocker.patch.object(
-            plugin,
-            "_get_or_create_verse_store",
+            plugin._verse.stores,
+            "open",
             return_value=store,
         )
 
@@ -276,7 +277,7 @@ class TestVerseoptCommand:
             side_effect=lambda prefix, cap: cap.startswith("llm."),
         )
 
-        store_cls = mocker.patch("llm.plugin.VerseStore")
+        store_cls = mocker.patch("llm.verse.stores.VerseStore")
 
         msg.args = ("#afnet", "@verseopt in")
         plugin.verseopt(irc, msg, ["in"])
@@ -313,8 +314,8 @@ class TestVerseCommand:
         store = VerseStore(tmp_path / "verse", "#afnet")
 
         mocker.patch.object(
-            plugin,
-            "_get_or_create_verse_store",
+            plugin._verse.stores,
+            "open",
             return_value=store,
         )
 
@@ -513,8 +514,8 @@ class TestLookCommand:
         store = VerseStore(tmp_path / "verse", "#afnet")
 
         mocker.patch.object(
-            plugin,
-            "_get_or_create_verse_store",
+            plugin._verse.stores,
+            "open",
             return_value=store,
         )
 
@@ -642,8 +643,8 @@ class TestWhoCommand:
         store = VerseStore(tmp_path / "verse", "#afnet")
 
         mocker.patch.object(
-            plugin,
-            "_get_or_create_verse_store",
+            plugin._verse.stores,
+            "open",
             return_value=store,
         )
 
@@ -762,13 +763,13 @@ class TestVersepurgeCommand:
         store = VerseStore(tmp_path / "verse", "#afnet")
 
         mocker.patch.object(
-            plugin,
-            "_get_or_create_verse_store",
+            plugin._verse.stores,
+            "open",
             return_value=store,
         )
 
         # Wire the store into the cache so versepurge can pop it.
-        plugin._verse_stores["#afnet"] = store
+        plugin._verse.stores._open["#afnet"] = store
 
         def _registry(key, *args):
             if key == "verseEnabled":
@@ -807,8 +808,8 @@ class TestVersepurgeCommand:
         assert "Confirm with @versepurge #afnet" in reply_text
         assert "within 60s" in reply_text
 
-        assert "#afnet" in plugin._versepurge_tokens
-        stored_token, expires_at = plugin._versepurge_tokens["#afnet"]
+        assert "#afnet" in plugin._purge_tokens._tokens
+        stored_token, expires_at = plugin._purge_tokens._tokens["#afnet"]
         assert len(stored_token) == 6  # token_hex(3) → 6 hex chars
         import time as _time
 
@@ -822,8 +823,8 @@ class TestVersepurgeCommand:
         plugin.versepurge(irc, msg, [])
 
         assert "Confirm with @versepurge #afnet" in irc.reply.call_args[0][0]
-        assert list(plugin._versepurge_tokens) == ["#afnet"]
-        token, _ = plugin._versepurge_tokens["#afnet"]
+        assert list(plugin._purge_tokens._tokens) == ["#afnet"]
+        token, _ = plugin._purge_tokens._tokens["#afnet"]
         plugin.versepurge(irc, msg, [token])
         assert irc.reply.call_args[0][0] == "Verse for #afnet purged."
 
@@ -838,7 +839,7 @@ class TestVersepurgeCommand:
 
         # Step 1: issue token.
         plugin.versepurge(irc, msg, ["#afnet"])
-        stored_token, _ = plugin._versepurge_tokens["#afnet"]
+        stored_token, _ = plugin._purge_tokens._tokens["#afnet"]
         irc.reply.reset_mock()
 
         # Step 2: confirm.
@@ -849,13 +850,13 @@ class TestVersepurgeCommand:
         assert reply_text == "Verse for #afnet purged."
 
         # Store evicted from cache.
-        assert "#afnet" not in plugin._verse_stores
+        assert "#afnet" not in plugin._verse.stores._open
 
         # DB file removed.
         assert not db_path.exists()
 
         # Token cleared.
-        assert "#afnet" not in plugin._versepurge_tokens
+        assert "#afnet" not in plugin._purge_tokens._tokens
 
     def test_purge_holds_store_lock_across_unlink(self, purge_env, mocker) -> None:
         """The DB unlink must run WHILE _verse_stores_lock is held.
@@ -871,13 +872,13 @@ class TestVersepurgeCommand:
         plugin, irc, msg, store = purge_env
 
         plugin.versepurge(irc, msg, ["#afnet"])
-        stored_token, _ = plugin._versepurge_tokens["#afnet"]
+        stored_token, _ = plugin._purge_tokens._tokens["#afnet"]
 
         lock_held_during_unlink: list[bool] = []
         real_unlink = Path.unlink
 
         def _record(self_path, *a, **kw):
-            lock_held_during_unlink.append(plugin._verse_stores_lock.locked())
+            lock_held_during_unlink.append(plugin._verse.stores._lock.locked())
             return real_unlink(self_path, *a, **kw)
 
         mocker.patch.object(Path, "unlink", autospec=True, side_effect=_record)
@@ -909,7 +910,7 @@ class TestVersepurgeCommand:
 
         # DB still exists; token NOT cleared (wrong token doesn't clear unexpired entry).
         assert db_path.exists()
-        assert "#afnet" in plugin._versepurge_tokens
+        assert "#afnet" in plugin._purge_tokens._tokens
 
     def test_a_token_nobody_issued_purges_nothing(self, purge_env) -> None:
         """Skipping the first step must not skip the confirmation."""
@@ -920,30 +921,30 @@ class TestVersepurgeCommand:
 
         assert "Token expired or invalid" in irc.reply.call_args[0][0]
         assert db_path.exists()
-        assert "#afnet" in plugin._verse_stores
+        assert "#afnet" in plugin._verse.stores._open
 
     # ------------------------------------------------------------------
     # Test 4: token expires after 60s
     # ------------------------------------------------------------------
 
-    def test_token_expires_after_60s(self, purge_env) -> None:
+    def test_token_expires_after_60s(self, purge_env, mocker: MockerFixture) -> None:
         """GIVEN token issued WHEN 60s pass and correct token presented THEN expired."""
         plugin, irc, msg, store = purge_env
         db_path = store.path
 
         plugin.versepurge(irc, msg, ["#afnet"])
-        stored_token, _ = plugin._versepurge_tokens["#afnet"]
+        stored_token, _ = plugin._purge_tokens._tokens["#afnet"]
         irc.reply.reset_mock()
 
-        # Use _versepurge_check_token directly with a fake clock past expiry.
+        # Redeem directly with a fake clock past expiry.
         import time as _time
 
-        future_now = _time.time() + 61.0
-        result = plugin._versepurge_check_token("#afnet", stored_token, now_func=lambda: future_now)
+        mocker.patch("llm.verse.operator.time.time", return_value=_time.time() + 61.0)
+        result = plugin._purge_tokens.redeem("#afnet", stored_token)
         assert result is False
 
         # Stale entry should be cleared.
-        assert "#afnet" not in plugin._versepurge_tokens
+        assert "#afnet" not in plugin._purge_tokens._tokens
 
         # DB still exists (no purge occurred).
         assert db_path.exists()
@@ -958,7 +959,7 @@ class TestVersepurgeCommand:
 
         # Issue T1.
         plugin.versepurge(irc, msg, ["#afnet"])
-        token_t1, _ = plugin._versepurge_tokens["#afnet"]
+        token_t1, _ = plugin._purge_tokens._tokens["#afnet"]
         irc.reply.reset_mock()
 
         # Issue T2 (while T1 still valid).
@@ -966,11 +967,11 @@ class TestVersepurgeCommand:
         reply_text = irc.reply.call_args[0][0]
         assert "Previous token invalidated" in reply_text or "invalidated" in reply_text
 
-        token_t2, _ = plugin._versepurge_tokens["#afnet"]
+        token_t2, _ = plugin._purge_tokens._tokens["#afnet"]
         assert token_t2 != token_t1
 
         # T1 no longer valid.
-        result = plugin._versepurge_check_token("#afnet", token_t1)
+        result = plugin._purge_tokens.redeem("#afnet", token_t1)
         assert result is False
 
     # ------------------------------------------------------------------
@@ -982,16 +983,16 @@ class TestVersepurgeCommand:
         plugin, irc, msg, store = purge_env
 
         # Issue token for a channel that has no store in cache.
-        plugin._verse_stores.pop("#newchan", None)
+        plugin._verse.stores._open.pop("#newchan", None)
         plugin.versepurge(irc, msg, ["#newchan"])
-        token, _ = plugin._versepurge_tokens["#newchan"]
+        token, _ = plugin._purge_tokens._tokens["#newchan"]
         irc.reply.reset_mock()
 
         plugin.versepurge(irc, msg, [f"#newchan {token}"])
 
         reply_text = irc.reply.call_args[0][0]
         assert reply_text == "Verse for #newchan purged."
-        assert "#newchan" not in plugin._versepurge_tokens
+        assert "#newchan" not in plugin._purge_tokens._tokens
 
     def test_purge_after_restart_unlinks_files_on_disk(self, purge_env, tmp_path, mocker) -> None:
         """GIVEN a verse DB on disk but no store in the cache (stores open
@@ -1001,16 +1002,16 @@ class TestVersepurgeCommand:
 
         plugin, irc, msg, _store = purge_env
         data_dir = tmp_path / "verse-data"
-        mocker.patch.object(plugin, "_verse_data_dir", return_value=data_dir)
+        mocker.patch.object(plugin._verse.stores, "_data_dir", data_dir)
         on_disk = VerseStore(data_dir, "#Restarted")
         on_disk.add_entity("npc", "Bob")
         db = on_disk.path
         db.with_suffix(".db-wal").touch()
         db.with_suffix(".db-shm").touch()
-        plugin._verse_stores.pop("#restarted", None)
+        plugin._verse.stores._open.pop("#restarted", None)
 
         plugin.versepurge(irc, msg, ["#Restarted"])
-        token, _ = plugin._versepurge_tokens["#Restarted"]
+        token, _ = plugin._purge_tokens._tokens["#Restarted"]
         plugin.versepurge(irc, msg, [f"#Restarted {token}"])
 
         assert irc.reply.call_args[0][0] == "Verse for #Restarted purged."
@@ -1031,12 +1032,12 @@ class TestVersepurgeCommand:
             return_value=False,
         )
 
-        plugin._versepurge_tokens.clear()
+        plugin._purge_tokens._tokens.clear()
         msg.args = ("#afnet", "@versepurge #afnet")
         plugin.versepurge(irc, msg, ["#afnet"])
 
         irc.errorNoCapability.assert_called_once()
-        assert "#afnet" not in plugin._versepurge_tokens
+        assert "#afnet" not in plugin._purge_tokens._tokens
 
     # ------------------------------------------------------------------
     # Test 8: llm.verse (not gm) is denied
@@ -1052,12 +1053,12 @@ class TestVersepurgeCommand:
             side_effect=lambda prefix, cap: cap == "llm.verse",
         )
 
-        plugin._versepurge_tokens.clear()
+        plugin._purge_tokens._tokens.clear()
         msg.args = ("#afnet", "@versepurge #afnet")
         plugin.versepurge(irc, msg, ["#afnet"])
 
         irc.errorNoCapability.assert_called_once()
-        assert "#afnet" not in plugin._versepurge_tokens
+        assert "#afnet" not in plugin._purge_tokens._tokens
 
 
 # =============================================================================
@@ -1082,8 +1083,8 @@ class TestVersedumpCommand:
         store = VerseStore(tmp_path / "verse", "#afnet")
 
         mocker.patch.object(
-            plugin,
-            "_get_or_create_verse_store",
+            plugin._verse.stores,
+            "open",
             return_value=store,
         )
 
@@ -1186,7 +1187,7 @@ class TestVersedumpCommand:
 
         plugin.versedump(irc, msg, [])
 
-        plugin._get_or_create_verse_store.assert_called_once_with("#afnet")
+        plugin._verse.stores.open.assert_called_once_with("#afnet")
         irc.error.assert_not_called()
 
     def test_dump_is_a_faithful_backup_field_for_field(self, dump_env) -> None:
@@ -1232,14 +1233,14 @@ class TestVersedumpCommand:
 
         plugin.versedump(irc, msg, ["foo"])
 
-        plugin._get_or_create_verse_store.assert_called_once_with("#afnet")
+        plugin._verse.stores.open.assert_called_once_with("#afnet")
 
     def test_named_channel_wins_over_this_one(self, dump_env) -> None:
         plugin, irc, msg, _store = dump_env
 
         plugin.versedump(irc, msg, ["#other"])
 
-        plugin._get_or_create_verse_store.assert_called_once_with("#other")
+        plugin._verse.stores.open.assert_called_once_with("#other")
 
     def test_no_channel_in_pm_is_an_error(self, dump_env) -> None:
         plugin, irc, msg, _store = dump_env
@@ -1248,7 +1249,7 @@ class TestVersedumpCommand:
         plugin.versedump(irc, msg, [])
 
         irc.error.assert_called_once_with("Specify a channel: @versedump #chan", prefixNick=False)
-        plugin._get_or_create_verse_store.assert_not_called()
+        plugin._verse.stores.open.assert_not_called()
 
     def test_dump_publishes_to_pastebin_when_available(self, dump_env, mocker) -> None:
         """WHEN save_markdown_to_http returns URL THEN reply is just the URL.
@@ -1284,7 +1285,7 @@ class TestAvatarVerseSync:
     """@avatar updates avatar.summary when channel is verse-enabled.
 
     Strategy: real VerseStore backed by tmp_path (no SQLite mocks).
-    We patch ``plugin._get_or_create_verse_store`` to return the same real
+    We patch ``plugin._verse.store`` to return the same real
     store used to assert post-condition, mirroring the TestVerseoptCommand
     pattern.
     """
@@ -1301,8 +1302,8 @@ class TestAvatarVerseSync:
 
         # Patch store lookup so the command uses our real store.
         mocker.patch.object(
-            plugin,
-            "_get_or_create_verse_store",
+            plugin._verse.stores,
+            "open",
             return_value=store,
         )
 
@@ -1389,7 +1390,7 @@ class TestAvatarVerseSync:
         plugin, irc, msg = plugin_env
         irc.state.nickToAccount.return_value = "alice"  # @avatar needs an account
 
-        get_store_spy = mocker.patch.object(plugin, "_get_or_create_verse_store")
+        get_store_spy = mocker.patch.object(plugin._verse.stores, "open")
 
         def _registry(key, *args):
             if key == "verseEnabled":
@@ -1451,7 +1452,7 @@ class TestAvatarVerseSync:
             def apply_direct(self, **kw):
                 raise RuntimeError("disk full")
 
-        mocker.patch.object(plugin, "_get_or_create_verse_store", return_value=_BrokenStore())
+        mocker.patch.object(plugin._verse.stores, "open", return_value=_BrokenStore())
 
         import pytest as _pytest
 
@@ -1471,7 +1472,7 @@ class TestInstructDoesNotTouchAvatar:
         plugin, irc, msg = plugin_env
         irc.state.nickToAccount.return_value = "alice"  # @avatar needs an account
         store = VerseStore(tmp_path / "verse", "#afnet")
-        mocker.patch.object(plugin, "_get_or_create_verse_store", return_value=store)
+        mocker.patch.object(plugin._verse.stores, "open", return_value=store)
 
         def _registry(key, *args):
             if key == "verseEnabled":
@@ -1536,7 +1537,7 @@ class TestAvatarRetiredAvatar:
         plugin, irc, msg = plugin_env
         irc.state.nickToAccount.return_value = "alice"  # @avatar needs an account
         store = VerseStore(tmp_path / "verse", "#afnet")
-        mocker.patch.object(plugin, "_get_or_create_verse_store", return_value=store)
+        mocker.patch.object(plugin._verse.stores, "open", return_value=store)
 
         def _registry(key, *args):
             if key == "verseEnabled":
@@ -1599,7 +1600,7 @@ class TestVerseRouteForGating:
         )
         mocker.patch("llm.plugin.ircdb.checkCapability", return_value=True)
 
-        result = plugin._verse_route_for("#afnet", "alice", "alice", "hello world")
+        result = plugin._verse.route_for("#afnet", "alice", "alice", "hello world")
 
         assert result is None
         plugin.registryValue.assert_any_call("verseEnabled", "#afnet")
@@ -1617,7 +1618,7 @@ class TestVerseRouteForGating:
         )
         cap_check = mocker.patch("llm.plugin.ircdb.checkCapability", return_value=False)
 
-        result = plugin._verse_route_for("#afnet", "alice", "alice", "hello world")
+        result = plugin._verse.route_for("#afnet", "alice", "alice", "hello world")
 
         assert result is None
         cap_check.assert_called_once_with("alice!*@*", "llm.verse")
@@ -1635,7 +1636,7 @@ class TestVerseRouteForGating:
         )
         mocker.patch("llm.plugin.ircdb.checkCapability", return_value=True)
 
-        result = plugin._verse_route_for("#afnet", "alice", "alice", "((this is OOC))")
+        result = plugin._verse.route_for("#afnet", "alice", "alice", "((this is OOC))")
 
         assert result is None
 
@@ -1653,13 +1654,13 @@ class TestVerseRouteForGating:
         plugin, _irc, _msg = plugin_env
 
         store = VerseStore(tmp_path / "verse", "#afnet")
-        mocker.patch.object(plugin, "_get_or_create_verse_store", return_value=store)
+        mocker.patch.object(plugin._verse.stores, "open", return_value=store)
         plugin.registryValue = mocker.MagicMock(
             side_effect=lambda key, *a: True if key == "verseEnabled" else ""
         )
         mocker.patch("llm.plugin.ircdb.checkCapability", return_value=True)
 
-        result = plugin._verse_route_for("#afnet", "alice", None, "just a plain message")
+        result = plugin._verse.route_for("#afnet", "alice", None, "just a plain message")
 
         assert result is None
 
@@ -1688,7 +1689,7 @@ class TestVerseRouteForC7c:
 
         store = VerseStore(tmp_path / "verse", "#afnet")
 
-        mocker.patch.object(plugin, "_get_or_create_verse_store", return_value=store)
+        mocker.patch.object(plugin._verse.stores, "open", return_value=store)
 
         def _registry(key, *args):
             if key == "verseEnabled":
@@ -1727,7 +1728,7 @@ class TestVerseRouteForC7c:
         plugin, _irc, _msg, _store = verse_env
         plugin.db.get_avatar_persona.return_value = "Be a wizard."
 
-        route = plugin._verse_route_for("#afnet", "alice", account, "hi", force_roleplay=True)
+        route = plugin._verse.route_for("#afnet", "alice", account, "hi", force_roleplay=True)
 
         assert route is not None
         assert ("Be a wizard." in route.system_prompt) is loaded
@@ -1737,7 +1738,7 @@ class TestVerseRouteForC7c:
         """GIVEN opted-in avatar WHEN _verse_route_for called THEN non-None route returned."""
         plugin, _irc, _msg, store = verse_env
 
-        route = plugin._verse_route_for("#afnet", "alice", None, "hello", force_roleplay=True)
+        route = plugin._verse.route_for("#afnet", "alice", None, "hello", force_roleplay=True)
 
         assert route is not None
         assert route.avatar_id is not None
@@ -1759,14 +1760,14 @@ class TestVerseRouteForC7c:
 
         # Sanity: the same message without the // marker DOES route to verse.
         assert (
-            plugin._verse_route_for(
+            plugin._verse.route_for(
                 "#afnet", "alice", None, "what model are you?", force_roleplay=True
             )
             is not None
         )
 
         assert (
-            plugin._verse_route_for(
+            plugin._verse.route_for(
                 "#afnet", "alice", None, "// what model are you?", force_roleplay=True
             )
             is None
@@ -1776,16 +1777,16 @@ class TestVerseRouteForC7c:
         """GIVEN bob never opted in WHEN @rp forces roleplay THEN chat path:
         no roleplay prompt is built for a caller with no avatar."""
         plugin, _irc, _msg, _store = verse_env
-        build = mocker.patch("llm.plugin.build_verse_system_prompt", return_value="SCENE")
+        build = mocker.patch("llm.verse.engine.build_verse_system_prompt", return_value="SCENE")
 
-        assert plugin._verse_route_for("#afnet", "bob", None, "hello", force_roleplay=True) is None
+        assert plugin._verse.route_for("#afnet", "bob", None, "hello", force_roleplay=True) is None
         build.assert_not_called()
 
     def test_route_tools_have_expected_names(self, verse_env) -> None:
         """Returned tools must be the six verse tool specs (incl. verse_edit)."""
         plugin, _irc, _msg, _store = verse_env
 
-        route = plugin._verse_route_for("#afnet", "alice", None, "hello", force_roleplay=True)
+        route = plugin._verse.route_for("#afnet", "alice", None, "hello", force_roleplay=True)
 
         assert route is not None
         tool_names = {t["function"]["name"] for t in route.tools}
@@ -1822,7 +1823,7 @@ class TestAskWithVerseRoute:
 
         store = VerseStore(tmp_path / "verse", "#afnet")
 
-        mocker.patch.object(plugin, "_get_or_create_verse_store", return_value=store)
+        mocker.patch.object(plugin._verse.stores, "open", return_value=store)
 
         def _registry(key, *args):
             if key == "verseEnabled":
@@ -2059,7 +2060,7 @@ class TestAskOnVerseChannelWithoutOptIn:
         # Verse store exists for the channel but the speaker has no avatar —
         # _verse_route_for will return None on that gate.
         store = VerseStore(tmp_path / "verse", "#afnet")
-        mocker.patch.object(plugin, "_get_or_create_verse_store", return_value=store)
+        mocker.patch.object(plugin._verse.stores, "open", return_value=store)
 
         def _registry(key, *args):
             if key == "verseEnabled":
@@ -2165,31 +2166,31 @@ class TestCompactionTimerWiring:
         driver — the same bug class as the addressed-message typing lag.
         """
         plugin, _irc, _msg = plugin_env
-        plugin._run_compaction_pass = mocker.MagicMock()
-        plugin._register_compaction_timer = mocker.MagicMock()
+        plugin._verse_upkeep.run_pass = mocker.MagicMock()
+        plugin._verse_upkeep.arm = mocker.MagicMock()
         plugin._llm_executor = mocker.MagicMock(closing=False)
 
-        plugin._compaction_tick()
+        plugin._verse_upkeep._tick()
 
-        plugin._run_compaction_pass.assert_not_called()  # offloaded, not inline
+        plugin._verse_upkeep.run_pass.assert_not_called()  # offloaded, not inline
         plugin._llm_executor.submit.assert_called_once_with(
-            "verse_compaction", plugin._run_compaction_pass
+            "verse_compaction", plugin._verse_upkeep.run_pass
         )
-        plugin._register_compaction_timer.assert_called_once()  # timer always re-arms
+        plugin._verse_upkeep.arm.assert_called_once()  # timer always re-arms
 
     def test_compaction_tick_skips_submit_when_closing(self, plugin_env, mocker) -> None:
         """During shutdown the pass is not submitted (executor closing), but
         the timer re-arm still runs in ``finally``."""
         plugin, _irc, _msg = plugin_env
-        plugin._run_compaction_pass = mocker.MagicMock()
-        plugin._register_compaction_timer = mocker.MagicMock()
+        plugin._verse_upkeep.run_pass = mocker.MagicMock()
+        plugin._verse_upkeep.arm = mocker.MagicMock()
         plugin._llm_executor = mocker.MagicMock(closing=True)
 
-        plugin._compaction_tick()
+        plugin._verse_upkeep._tick()
 
         plugin._llm_executor.submit.assert_not_called()
-        plugin._run_compaction_pass.assert_not_called()
-        plugin._register_compaction_timer.assert_called_once()
+        plugin._verse_upkeep.run_pass.assert_not_called()
+        plugin._verse_upkeep.arm.assert_called_once()
 
     def test_compaction_callback_walks_verse_enabled_channels(
         self, plugin_env, mocker, monkeypatch
@@ -2200,7 +2201,7 @@ class TestCompactionTimerWiring:
 
         # Only #afnet is verse-enabled. _verse_enabled_channels already
         # filters by registry; emulate that here.
-        mocker.patch.object(plugin, "_verse_enabled_channels", return_value=["#afnet"])
+        mocker.patch.object(plugin._verse, "enabled_channels", return_value=["#afnet"])
 
         # Defensive re-check inside _run_compaction_pass uses
         # registryValue("verseEnabled", channel) — return True for both
@@ -2214,7 +2215,7 @@ class TestCompactionTimerWiring:
         def _fake_store_for(channel: str):
             return mocker.MagicMock(_channel=channel)
 
-        mocker.patch.object(plugin, "_get_or_create_verse_store", side_effect=_fake_store_for)
+        mocker.patch.object(plugin._verse.stores, "open", side_effect=_fake_store_for)
 
         from llm.verse.compaction import CompactionOutcome
 
@@ -2226,7 +2227,7 @@ class TestCompactionTimerWiring:
 
         monkeypatch.setattr("llm.verse.compaction.compact_verse", fake_compact)
 
-        plugin._run_compaction_pass()
+        plugin._verse_upkeep.run_pass()
         assert called_for == ["#afnet"]
 
     def test_compaction_failure_does_not_abort_remaining_channels(
@@ -2235,7 +2236,7 @@ class TestCompactionTimerWiring:
         """A raise in one channel's compact_verse must not skip later channels."""
         plugin, _irc, _msg = plugin_env
 
-        mocker.patch.object(plugin, "_verse_enabled_channels", return_value=["#a", "#b"])
+        mocker.patch.object(plugin._verse, "enabled_channels", return_value=["#a", "#b"])
         plugin.registryValue = mocker.MagicMock(
             side_effect=lambda key, *args: True if key == "verseEnabled" else ""
         )
@@ -2243,7 +2244,7 @@ class TestCompactionTimerWiring:
         def _fake_store_for(channel: str):
             return mocker.MagicMock(_channel=channel)
 
-        mocker.patch.object(plugin, "_get_or_create_verse_store", side_effect=_fake_store_for)
+        mocker.patch.object(plugin._verse.stores, "open", side_effect=_fake_store_for)
 
         from llm.verse.compaction import CompactionOutcome
 
@@ -2257,7 +2258,7 @@ class TestCompactionTimerWiring:
 
         monkeypatch.setattr("llm.verse.compaction.compact_verse", maybe_bomb)
 
-        plugin._run_compaction_pass()
+        plugin._verse_upkeep.run_pass()
         assert "#a" in seen and "#b" in seen
 
 
@@ -2273,7 +2274,7 @@ class TestRunCompactionPassCallsAging:
 
         plugin, _irc, _msg = plugin_env
 
-        mocker.patch.object(plugin, "_verse_enabled_channels", return_value=["#a", "#b"])
+        mocker.patch.object(plugin._verse, "enabled_channels", return_value=["#a", "#b"])
         plugin.registryValue = mocker.MagicMock(
             side_effect=lambda key, *args: True if key == "verseEnabled" else ""
         )
@@ -2281,7 +2282,7 @@ class TestRunCompactionPassCallsAging:
         def _fake_store_for(channel: str):
             return mocker.MagicMock(_channel=channel)
 
-        mocker.patch.object(plugin, "_get_or_create_verse_store", side_effect=_fake_store_for)
+        mocker.patch.object(plugin._verse.stores, "open", side_effect=_fake_store_for)
         monkeypatch.setattr(
             "llm.verse.compaction.compact_verse",
             lambda *a, **kw: CompactionOutcome("skipped_disabled", 0, 0),
@@ -2295,7 +2296,7 @@ class TestRunCompactionPassCallsAging:
 
         monkeypatch.setattr("llm.verse.aging.age_auto_created_entities", _spy_aging)
 
-        plugin._run_compaction_pass()
+        plugin._verse_upkeep.run_pass()
 
         assert len(called) == 2
         stores = {id(c[0]) for c in called}
@@ -2316,13 +2317,13 @@ class TestRunCompactionPassCallsAging:
 
         plugin, _irc, _msg = plugin_env
 
-        mocker.patch.object(plugin, "_verse_enabled_channels", return_value=["#afnet"])
+        mocker.patch.object(plugin._verse, "enabled_channels", return_value=["#afnet"])
         plugin.registryValue = mocker.MagicMock(
             side_effect=lambda key, *args: True if key == "verseEnabled" else ""
         )
         mocker.patch.object(
-            plugin,
-            "_get_or_create_verse_store",
+            plugin._verse.stores,
+            "open",
             side_effect=lambda channel: mocker.MagicMock(_channel=channel),
         )
 
@@ -2339,7 +2340,7 @@ class TestRunCompactionPassCallsAging:
         monkeypatch.setattr("llm.verse.compaction.compact_verse", _spy_compact)
         monkeypatch.setattr("llm.verse.aging.age_auto_created_entities", _spy_age)
 
-        plugin._run_compaction_pass()
+        plugin._verse_upkeep.run_pass()
 
         assert order == ["age", "compact"]
 
@@ -2352,7 +2353,7 @@ class TestRunCompactionPassCallsAging:
 
         plugin, _irc, _msg = plugin_env
 
-        mocker.patch.object(plugin, "_verse_enabled_channels", return_value=["#a", "#b"])
+        mocker.patch.object(plugin._verse, "enabled_channels", return_value=["#a", "#b"])
         plugin.registryValue = mocker.MagicMock(
             side_effect=lambda key, *args: True if key == "verseEnabled" else ""
         )
@@ -2360,7 +2361,7 @@ class TestRunCompactionPassCallsAging:
         def _fake_store_for(channel: str):
             return mocker.MagicMock(_channel=channel)
 
-        mocker.patch.object(plugin, "_get_or_create_verse_store", side_effect=_fake_store_for)
+        mocker.patch.object(plugin._verse.stores, "open", side_effect=_fake_store_for)
         monkeypatch.setattr(
             "llm.verse.compaction.compact_verse",
             lambda *a, **kw: CompactionOutcome("skipped_disabled", 0, 0),
@@ -2376,7 +2377,7 @@ class TestRunCompactionPassCallsAging:
 
         monkeypatch.setattr("llm.verse.aging.age_auto_created_entities", _aging)
 
-        plugin._run_compaction_pass()
+        plugin._verse_upkeep.run_pass()
 
         assert len(seen) == 2
 
@@ -2400,7 +2401,7 @@ class TestRpCommandGates:
         plugin.rp(irc, msg, ["Archie kicks the door"])
 
         dispatch.assert_not_called()
-        assert not plugin._roleplay_sticky_active(PreflightResult(False, Caller.from_msg(msg)))
+        assert not plugin._verse.roleplay_active(Caller.from_msg(msg))
 
     @pytest.mark.parametrize(
         ("toggle", "active", "reply"),
@@ -2412,12 +2413,12 @@ class TestRpCommandGates:
     def test_on_and_off_toggle_sticky_mode(self, rp_env, toggle, active, reply) -> None:
         plugin, irc, msg, dispatch = rp_env
         pf = PreflightResult(False, Caller.from_msg(msg))
-        plugin._roleplay_sticky_set(pf, not active)
+        plugin._verse.set_roleplay(pf.caller, not active)
 
         plugin.rp(irc, msg, [toggle])
 
         dispatch.assert_not_called()
-        assert plugin._roleplay_sticky_active(pf) is active
+        assert plugin._verse.roleplay_active(pf.caller) is active
         assert irc.reply.call_args.args[0].startswith(reply)
 
 
@@ -2435,12 +2436,10 @@ class TestCompactionOutcomeLine:
         ],
     )
     def test_state_heads(self, state, total, expected) -> None:
-        from llm.plugin import _format_compaction_outcome
         from llm.verse.compaction import CompactionOutcome
+        from llm.verse.upkeep import format_outcome
 
-        line = _format_compaction_outcome(
-            CompactionOutcome(state, total, 0), None, min_keep_events=20
-        )
+        line = format_outcome(CompactionOutcome(state, total, 0), None, min_keep_events=20)
 
         assert line == expected
 
@@ -2464,11 +2463,11 @@ class TestVersecompactCommand:
 
         store = VerseStore(tmp_path / "verse", "#afnet")
         mocker.patch.object(
-            plugin,
-            "_get_or_create_verse_store",
+            plugin._verse.stores,
+            "open",
             return_value=store,
         )
-        plugin._verse_stores["#afnet"] = store
+        plugin._verse.stores._open["#afnet"] = store
 
         msg.args = ("#afnet", "@versecompact #afnet")
         msg.prefix = "owner!user@host"
@@ -2540,7 +2539,7 @@ class TestVersecompactCommand:
         reply_text = irc.reply.call_args[0][0]
         assert "compaction outcome for #afnet" in reply_text
         assert "compacted" in reply_text
-        assert captured_models == [_VERSE_COMPACTION_MODEL]
+        assert captured_models == [COMPACTION_MODEL]
 
     def test_manual_compaction_does_not_age_entities(self, compact_env, mocker) -> None:
         """@versecompact compacts without the daily pass's aging sweep, and a
@@ -2614,8 +2613,8 @@ class TestCanonCommand:
         store = VerseStore(tmp_path / "verse", "#afnet")
 
         mocker.patch.object(
-            plugin,
-            "_get_or_create_verse_store",
+            plugin._verse.stores,
+            "open",
             return_value=store,
         )
 
@@ -2685,7 +2684,7 @@ def test_verse_route_threads_style_exemplars(plugin_env, tmp_path, mocker):
     plugin, irc, msg = plugin_env
 
     store = VerseStore(tmp_path / "verse", "#afnet")
-    mocker.patch.object(plugin, "_get_or_create_verse_store", return_value=store)
+    mocker.patch.object(plugin._verse.stores, "open", return_value=store)
 
     def _registry(key, *args):
         if key == "verseEnabled":
@@ -2715,7 +2714,7 @@ def test_verse_route_threads_style_exemplars(plugin_env, tmp_path, mocker):
     plugin.verseopt(irc, msg, ["in"])
     irc.reply.reset_mock()
 
-    route = plugin._verse_route_for("#afnet", "alice", None, "what happened", force_roleplay=True)
+    route = plugin._verse.route_for("#afnet", "alice", None, "what happened", force_roleplay=True)
 
     assert route is not None
     assert "the lads marched on the chippy" in route.system_prompt
@@ -2775,41 +2774,45 @@ class TestVerseTriggerGate:
         """A message naming a canon place triggers verse even with no keyword."""
         plugin, store, avatar_id = gate_env
         self._set_regex(plugin, mocker, "")
-        assert plugin._verse_triggered("#afnet", store, avatar_id, "I wander into The Clearing")
+        assert plugin._verse.mentions_canon(
+            "#afnet", store, avatar_id, "I wander into The Clearing"
+        )
 
     def test_keyword_regex_triggers(self, gate_env, mocker) -> None:
         """A configured keyword triggers verse with no entity reference."""
         plugin, store, avatar_id = gate_env
         self._set_regex(plugin, mocker, r"\bverse\b")
-        assert plugin._verse_triggered("#afnet", store, avatar_id, "let's do some verse now")
+        assert plugin._verse.mentions_canon("#afnet", store, avatar_id, "let's do some verse now")
 
     def test_keyword_regex_is_case_insensitive(self, gate_env, mocker) -> None:
         plugin, store, avatar_id = gate_env
         self._set_regex(plugin, mocker, r"stinky lads")
-        assert plugin._verse_triggered("#afnet", store, avatar_id, "the STINKY LADS arrive")
+        assert plugin._verse.mentions_canon("#afnet", store, avatar_id, "the STINKY LADS arrive")
 
     def test_no_signal_does_not_trigger(self, gate_env, mocker) -> None:
         """No entity, no keyword match → chat path."""
         plugin, store, avatar_id = gate_env
         self._set_regex(plugin, mocker, r"\bverse\b")
-        assert not plugin._verse_triggered("#afnet", store, avatar_id, "hi all how are you")
+        assert not plugin._verse.mentions_canon("#afnet", store, avatar_id, "hi all how are you")
 
     def test_own_avatar_name_alone_does_not_trigger(self, gate_env, mocker) -> None:
         """Naming only your own avatar is not a signal."""
         plugin, store, avatar_id = gate_env
         self._set_regex(plugin, mocker, "")
-        assert not plugin._verse_triggered("#afnet", store, avatar_id, "alice waves hello")
+        assert not plugin._verse.mentions_canon("#afnet", store, avatar_id, "alice waves hello")
 
     def test_empty_regex_disables_keyword(self, gate_env, mocker) -> None:
         plugin, store, avatar_id = gate_env
         self._set_regex(plugin, mocker, "")
-        assert not plugin._verse_triggered("#afnet", store, avatar_id, "let's do some verse now")
+        assert not plugin._verse.mentions_canon(
+            "#afnet", store, avatar_id, "let's do some verse now"
+        )
 
     def test_malformed_regex_is_ignored(self, gate_env, mocker) -> None:
         """A bad regex must not raise into the message path — treated as no match."""
         plugin, store, avatar_id = gate_env
         self._set_regex(plugin, mocker, r"[unclosed(")
-        assert not plugin._verse_triggered("#afnet", store, avatar_id, "hello there")
+        assert not plugin._verse.mentions_canon("#afnet", store, avatar_id, "hello there")
 
 
 class TestProviderVerseClient:
@@ -2845,11 +2848,11 @@ def test_verse_store_cache_folds_channel_case(plugin_env, tmp_path, mocker) -> N
     """GIVEN '#AfterNet' (e.g. @versedit from a PM) and '#afternet' WHEN the
     store is fetched THEN both resolve to the one cached store and DB file."""
     plugin, _irc, _msg = plugin_env
-    mocker.patch.object(plugin, "_verse_data_dir", return_value=tmp_path / "verse")
-    plugin._verse_stores.clear()
+    mocker.patch.object(plugin._verse.stores, "_data_dir", tmp_path / "verse")
+    plugin._verse.stores._open.clear()
 
-    a = plugin._get_or_create_verse_store("#AfterNet")
-    b = plugin._get_or_create_verse_store("#afternet")
+    a = plugin._verse.store("#AfterNet")
+    b = plugin._verse.store("#afternet")
 
     assert a is b
     assert a.path.name == "_afternet_2de47b99.db"

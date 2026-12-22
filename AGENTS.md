@@ -78,7 +78,7 @@ For `plugins/llm/src/llm/`:
 - `polling.py`: `Poller`, the self-re-arming background poll that the status page and the storm announcer run on
 - `redirects.py`: the one urllib opener that refuses redirects; every outbound fetch that carries a key or a checked URL uses it
 - `tracing.py`: per-request trace ids (`request_id` ContextVar, `generate_request_id`, and `TraceFilter`, which prefixes log lines with the id)
-- `verse/`: the verse subsystem (SQLite world store, avatars, aging, compaction, validation); the two-step `@versepurge` lives in `plugin.py`
+- `verse/`: the shared-story subsystem. `engine.py` decides what a message means in a verse channel; `stores.py` opens each channel's `store.py` database; `avatar.py` writes the prompts and tools; `storybooks.py` makes illustrated pages; `upkeep.py` runs `aging.py` and `compaction.py` daily; `operator.py` is `@versedit`, `@versedump` and `@versepurge`. The plugin holds only the commands
 
 Keep those boundaries intact:
 

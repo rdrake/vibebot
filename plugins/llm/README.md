@@ -48,7 +48,7 @@ src/llm/
 ├── typing_holds.py     # One shared +typing indicator per target
 ├── usertz.py           # Per-user time zones
 ├── tracing.py          # Request-id ContextVar and the log filter that prefixes it
-└── verse/              # Verse subsystem
+└── verse/              # Shared-story subsystem; start at verse/engine.py
     ├── store.py        # SQLite world store (entities, events, relations, aliases)
     ├── avatar.py       # Verse prompt assembly, tool specs, verse_edit dispatch
     ├── aging.py        # Auto-created entity retirement sweep

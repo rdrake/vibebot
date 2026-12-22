@@ -49,7 +49,7 @@ def researching_plugin(plugin_env, mocker):
     plugin.llm_service.assistant_completion.side_effect = None
     plugin.llm_service.assistant_completion.return_value = _assistant_result()
     plugin.llm_service.subject_dossier.return_value = _dossier(_FACTS)
-    mocker.patch.object(plugin, "_verse_context_for", return_value=None)
+    mocker.patch.object(plugin._verse, "context_for", return_value=None)
     return plugin, mock_irc, mock_msg
 
 
@@ -91,7 +91,7 @@ class TestResearchSeam:
         both bodies of fact arrive and canon is stated first.
         """
         plugin, mock_irc, mock_msg = researching_plugin
-        mocker.patch.object(plugin, "_verse_context_for", return_value="CANON: the stinky lads")
+        mocker.patch.object(plugin._verse, "context_for", return_value="CANON: the stinky lads")
 
         plugin.draw(mock_irc, mock_msg, ["the", "stinky", "lads", "meet", "churchill"])
 

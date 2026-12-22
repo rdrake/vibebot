@@ -126,28 +126,27 @@ def test_verse_edit_rejects_destructive_op(tmp_path):
 
 
 # ---------------------------------------------------------------------------
-# Integration: the plugin-layer _verse_edit_handler binds the gate to the
+# Integration: VerseEngine.edit_handler binds the gate to the
 # TRIGGERING user's IRC prefix. These tests assert the capability decides
 # whether the store is mutated.
 # ---------------------------------------------------------------------------
 
 
-def _make_plugin(mocker):
-    from llm.plugin import LLM
+def _make_engine(mocker):
+    from llm.verse.engine import VerseEngine
 
-    mocker.patch.object(LLM, "__init__", lambda self, irc: None)
-    return LLM.__new__(LLM)
+    return VerseEngine(mocker.Mock(), mocker.Mock())
 
 
 def test_handler_unauthorized_user_mutates_nothing(tmp_path, mocker):
     """An invoking user WITHOUT llm.verse.edit gets a refusal and writes nothing."""
-    plugin = _make_plugin(mocker)
+    engine = _make_engine(mocker)
     store = VerseStore(tmp_path, "#chan")
     mocker.patch("llm.plugin.ircdb.checkCapability", return_value=False)
     msg = mocker.MagicMock()
     msg.prefix = "nobody!user@host"
 
-    handler = plugin._verse_edit_handler(msg=msg, store=store, account="nobody")
+    handler = engine.edit_handler(msg=msg, store=store, account="nobody")
     result = handler({"op": "add_entity", "payload": {"kind": "npc", "name": "Ghost"}})
 
     parsed = json.loads(result.content)
@@ -158,13 +157,13 @@ def test_handler_unauthorized_user_mutates_nothing(tmp_path, mocker):
 
 def test_handler_authorized_user_applies(tmp_path, mocker):
     """An invoking user WITH llm.verse.edit applies the edit to the store."""
-    plugin = _make_plugin(mocker)
+    engine = _make_engine(mocker)
     store = VerseStore(tmp_path, "#chan")
     mocker.patch("llm.plugin.ircdb.checkCapability", return_value=True)
     msg = mocker.MagicMock()
     msg.prefix = "gm!user@host"
 
-    handler = plugin._verse_edit_handler(msg=msg, store=store, account="gm")
+    handler = engine.edit_handler(msg=msg, store=store, account="gm")
     result = handler({"op": "add_entity", "payload": {"kind": "npc", "name": "Archie"}})
 
     parsed = json.loads(result.content)
@@ -177,20 +176,20 @@ def test_handler_authorized_user_applies(tmp_path, mocker):
 
 def test_handler_gate_checks_triggering_prefix(tmp_path, mocker):
     """The capability check is computed against the invoking msg.prefix."""
-    plugin = _make_plugin(mocker)
+    engine = _make_engine(mocker)
     store = VerseStore(tmp_path, "#chan")
     check = mocker.patch("llm.plugin.ircdb.checkCapability", return_value=True)
     msg = mocker.MagicMock()
     msg.prefix = "gm!user@host"
 
-    plugin._verse_edit_handler(msg=msg, store=store, account="gm")
+    engine.edit_handler(msg=msg, store=store, account="gm")
 
     check.assert_called_once_with("gm!user@host", "llm.verse.edit")
 
 
 def test_handler_authorized_but_destructive_op_refused(tmp_path, mocker):
     """Even an authorized user cannot delete via verse_edit; store is untouched."""
-    plugin = _make_plugin(mocker)
+    engine = _make_engine(mocker)
     store = VerseStore(tmp_path, "#chan")
     eid = store.add_entity("npc", "Doomed")
     ev_id = store.add_event("a thing happened", [eid], source="llm")
@@ -198,7 +197,7 @@ def test_handler_authorized_but_destructive_op_refused(tmp_path, mocker):
     msg = mocker.MagicMock()
     msg.prefix = "gm!user@host"
 
-    handler = plugin._verse_edit_handler(msg=msg, store=store, account="gm")
+    handler = engine.edit_handler(msg=msg, store=store, account="gm")
     result = handler({"op": "delete_event", "payload": {"event_id": ev_id}})
 
     parsed = json.loads(result.content)
@@ -209,13 +208,13 @@ def test_handler_authorized_but_destructive_op_refused(tmp_path, mocker):
 @pytest.mark.parametrize("bad_args", [None, [], "scalar", {"op": "add_entity"}])
 def test_handler_tolerates_malformed_args(tmp_path, mocker, bad_args):
     """Non-dict args / missing payload must not raise out of the turn."""
-    plugin = _make_plugin(mocker)
+    engine = _make_engine(mocker)
     store = VerseStore(tmp_path, "#chan")
     mocker.patch("llm.plugin.ircdb.checkCapability", return_value=True)
     msg = mocker.MagicMock()
     msg.prefix = "gm!user@host"
 
-    handler = plugin._verse_edit_handler(msg=msg, store=store, account="gm")
+    handler = engine.edit_handler(msg=msg, store=store, account="gm")
     result = handler(bad_args)
     parsed = json.loads(result.content)
     assert parsed["status"] in {"ok", "error", "refused"}

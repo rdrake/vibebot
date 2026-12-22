@@ -434,11 +434,11 @@ def test_storybook_job_records_canon_event(plugin_env, tmp_path, mocker):
     plugin.registryValue.side_effect = make_registry_side_effect({"verseEnabled": True})
     store = VerseStore(tmp_path / "verse", "#afnet")
     avatar_id = store.opt_in_avatar(nick="alice", account="alice-acct", instruct_text="").entity_id
-    mocker.patch.object(plugin, "_get_or_create_verse_store", return_value=store)
+    mocker.patch.object(plugin._verse.stores, "open", return_value=store)
     # Neutralize the async render/post job; the canon-record runs synchronously before it.
     mocker.patch.object(plugin, "_llm_executor")
 
-    plugin._submit_storybook_job(
+    plugin._storybooks.submit(
         caller=Caller.from_row("alice", "alice-acct", "#afnet"),
         persona="",
         brief="a tale of dragons",
@@ -458,10 +458,10 @@ def test_storybook_job_no_avatar_skips_record(plugin_env, tmp_path, mocker):
     plugin, irc, msg = plugin_env
     plugin.registryValue.side_effect = make_registry_side_effect({"verseEnabled": True})
     store = VerseStore(tmp_path / "verse", "#afnet")  # nobody opted in
-    mocker.patch.object(plugin, "_get_or_create_verse_store", return_value=store)
+    mocker.patch.object(plugin._verse.stores, "open", return_value=store)
     mocker.patch.object(plugin, "_llm_executor")
 
-    plugin._submit_storybook_job(
+    plugin._storybooks.submit(
         caller=Caller.from_row("ghost", None, "#afnet"), persona="", brief="x"
     )
 
@@ -471,13 +471,13 @@ def test_storybook_job_no_avatar_skips_record(plugin_env, tmp_path, mocker):
 def test_storybook_job_non_verse_channel_skips_store(plugin_env, mocker):
     """@story in a non-verse channel (or PM) must not lazily create a verse DB."""
     plugin, irc, msg = plugin_env  # verseEnabled defaults to False
-    get_store = mocker.patch.object(plugin, "_get_or_create_verse_store")
+    get_store = mocker.patch.object(plugin._verse.stores, "open")
     mocker.patch.object(plugin, "_llm_executor")
 
-    plugin._submit_storybook_job(
+    plugin._storybooks.submit(
         caller=Caller.from_row("alice", "acct", "#test"), persona="", brief="a tale"
     )
-    plugin._submit_storybook_job(
+    plugin._storybooks.submit(
         caller=Caller.from_row("alice", "acct", "testbot"), persona="", brief="a tale"
     )
 
@@ -502,7 +502,7 @@ def test_storybook_job_logs_usage_on_success(plugin_env, mocker):
     mocker.patch("llm.plugin.world.ircs", [irc])
     mocker.patch.object(plugin.delivery, "queue", return_value=True)
 
-    plugin._submit_storybook_job(
+    plugin._storybooks.submit(
         caller=Caller.from_row("alice", "acct", "#test"), persona="", brief="a tale"
     )
 
@@ -526,7 +526,7 @@ def test_storybook_job_pm_delivers_to_nick(plugin_env, mocker):
     safe_queue = mocker.patch.object(plugin.delivery, "queue", return_value=True)
 
     # A PM caller's reply target is their nick — never in state.channels.
-    plugin._submit_storybook_job(
+    plugin._storybooks.submit(
         caller=Caller.from_row("alice", "acct", "testbot"), persona="", brief="a tale"
     )
 
@@ -643,7 +643,7 @@ def test_a_story_that_fails_to_render_tells_the_requester(plugin_env, mocker):
     safe_queue = mocker.patch.object(plugin.delivery, "queue", return_value=True)
     plugin.llm_service.generate_storybook.return_value = None
 
-    plugin._submit_storybook_job(
+    plugin._storybooks.submit(
         caller=Caller.from_row("alice", "alice-acct", "#test"), persona="", brief="a tale"
     )
 

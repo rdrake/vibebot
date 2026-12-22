@@ -199,16 +199,14 @@ def _registered_config_keys() -> set[str]:
 
 def _registry_value_literals() -> list[tuple[Path, int, str]]:
     """Every string-literal key passed to a ``registryValue(...)`` call
-    under plugin.py / service.py.
+    anywhere in the plugin.
 
     A call that builds its key dynamically (an f-string, a bare variable, a
     ``PROFILES[...].overlay_setting`` lookup) is invisible to this scan and
-    must be reviewed by hand -- this only guards literals, of which there are
-    76 today against zero dynamic-key blind spots left unreviewed.
+    must be reviewed by hand -- this only guards literals.
     """
     found: list[tuple[Path, int, str]] = []
-    for fname in ("plugin.py", "service.py"):
-        path = LLM_SRC / fname
+    for path in sorted(LLM_SRC.rglob("*.py")):
         tree = ast.parse(path.read_text(), filename=str(path))
         for node in ast.walk(tree):
             if (
