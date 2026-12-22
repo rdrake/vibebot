@@ -559,7 +559,7 @@ def stub_model_calls(plugin: Any, mocker: MockerFixture) -> None:
     plugin.extract_memories = mocker.patch("llm.memories.extract_memories")
     plugin.plan_cleanup = mocker.patch("llm.memories.plan_cleanup")
     plugin.pick_template = mocker.patch("llm.meme_picker.pick_template")
-    plugin.research_subjects = mocker.patch("llm.plugin.research_subjects")
+    plugin.research_subjects = mocker.patch("llm.answers.research_subjects")
 
 
 @pytest.fixture

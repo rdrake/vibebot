@@ -29,6 +29,7 @@ if TYPE_CHECKING:
     from ..executor import LLMExecutor
     from ..persistence import LLMDatabase
     from ..service import LLMService
+    from ..turn_log import TurnLog
     from .engine import VerseEngine
 
 MAX_PER_TURN = 1  # verse_storybook calls honoured per completion
@@ -41,10 +42,10 @@ class StorybookHost(Protocol):
     db: LLMDatabase
     delivery: delivery.Delivery
     llm_service: LLMService
+    turn_log: TurnLog
     _llm_executor: LLMExecutor
 
     def registryValue(self, name: str, *args: Any) -> Any: ...  # noqa: N802
-    def _gather_history(self, caller: Caller) -> tuple[Any, Any]: ...
 
 
 class Storybooks:
@@ -160,7 +161,7 @@ class Storybooks:
         # never block delivery on it. Empty when context is off for the channel.
         scene_context = ""
         try:
-            _personal, channel_history = self._host._gather_history(caller)
+            _personal, channel_history = self._host.turn_log.history(caller)
             if channel_history:
                 scene_context = format_channel_history(channel_history)[:2000]
         except Exception:
@@ -194,7 +195,7 @@ class Storybooks:
                 )
                 if res is not None:
                     # @story's command wrapper returns before generation, so the
-                    # shared _store_context_and_log_usage path never sees the
+                    # shared TurnLog.record path never sees the
                     # spend — log the (image-dominated) usage here instead.
                     try:
                         self._host.db.log_usage(

@@ -12,8 +12,7 @@ import json
 
 import pytest
 from llm.identity import Caller, Identity
-from llm.plugin import AssistantResult
-from llm.turn import Spend
+from llm.turn import AssistantResult, Spend
 from supybot import ircmsgs
 
 from .conftest import make_registry_side_effect
@@ -161,7 +160,7 @@ class TestIrcLookupTool:
     def test_schema_offers_channels_and_names(self, lookup_env) -> None:
         plugin, irc, _msg = lookup_env
 
-        schemas, handlers = plugin._build_irc_lookup_tool(irc, None)
+        schemas, handlers = plugin._lookup.build_tool(irc, "", history=False)
 
         assert [s["function"]["name"] for s in schemas] == ["irc_lookup"]
         params = schemas[0]["function"]["parameters"]
@@ -171,7 +170,7 @@ class TestIrcLookupTool:
     def test_channels_returns_structured_rows(self, lookup_env) -> None:
         plugin, irc, _msg = lookup_env
         serve_list(plugin, irc, [("#a", 3, "\x02Alpha\x02"), ("#b", 12, "")])
-        _, handlers = plugin._build_irc_lookup_tool(irc, None)
+        _, handlers = plugin._lookup.build_tool(irc, "", history=False)
 
         result = handlers["irc_lookup"]({"kind": "channels"})
 
@@ -186,7 +185,7 @@ class TestIrcLookupTool:
     def test_channels_filters_by_target_glob(self, lookup_env) -> None:
         plugin, irc, _msg = lookup_env
         serve_list(plugin, irc, [("#linux", 3, ""), ("#bsd", 12, "")])
-        _, handlers = plugin._build_irc_lookup_tool(irc, None)
+        _, handlers = plugin._lookup.build_tool(irc, "", history=False)
 
         payload = json.loads(
             handlers["irc_lookup"]({"kind": "channels", "target": "#lin*"}).content
@@ -197,7 +196,7 @@ class TestIrcLookupTool:
     def test_channels_caps_rows_but_reports_total(self, lookup_env) -> None:
         plugin, irc, _msg = lookup_env
         serve_list(plugin, irc, [(f"#c{i}", i, "") for i in range(60)])
-        _, handlers = plugin._build_irc_lookup_tool(irc, None)
+        _, handlers = plugin._lookup.build_tool(irc, "", history=False)
 
         payload = json.loads(handlers["irc_lookup"]({"kind": "channels"}).content)
 
@@ -208,7 +207,7 @@ class TestIrcLookupTool:
     def test_names_returns_nicks(self, lookup_env) -> None:
         plugin, irc, _msg = lookup_env
         serve_names(plugin, irc, "#chan", ["@alice +bob", "carol"])
-        _, handlers = plugin._build_irc_lookup_tool(irc, None)
+        _, handlers = plugin._lookup.build_tool(irc, "", history=False)
 
         payload = json.loads(handlers["irc_lookup"]({"kind": "names", "target": "#chan"}).content)
 
@@ -221,7 +220,7 @@ class TestIrcLookupTool:
 
     def test_names_requires_a_channel_target(self, lookup_env) -> None:
         plugin, irc, _msg = lookup_env
-        _, handlers = plugin._build_irc_lookup_tool(irc, None)
+        _, handlers = plugin._lookup.build_tool(irc, "", history=False)
 
         payload = json.loads(handlers["irc_lookup"]({"kind": "names", "target": "alice"}).content)
 
@@ -231,7 +230,7 @@ class TestIrcLookupTool:
     def test_names_server_error_is_passed_through(self, lookup_env) -> None:
         plugin, irc, _msg = lookup_env
         serve_names(plugin, irc, "#nope", [], error="No such channel")
-        _, handlers = plugin._build_irc_lookup_tool(irc, None)
+        _, handlers = plugin._lookup.build_tool(irc, "", history=False)
 
         payload = json.loads(handlers["irc_lookup"]({"kind": "names", "target": "#nope"}).content)
 
@@ -240,7 +239,7 @@ class TestIrcLookupTool:
     def test_timeout_is_an_error_payload(self, lookup_env, mocker) -> None:
         plugin, irc, _msg = lookup_env
         mocker.patch("llm.irc_lookup.QUERY_TIMEOUT", 0.01)
-        _, handlers = plugin._build_irc_lookup_tool(irc, None)
+        _, handlers = plugin._lookup.build_tool(irc, "", history=False)
 
         payload = json.loads(handlers["irc_lookup"]({"kind": "channels"}).content)
 
@@ -293,7 +292,7 @@ class TestIrcLookupWhois:
     def test_whois_sends_remote_whois_and_returns_fields(self, lookup_env) -> None:
         plugin, irc, _msg = lookup_env
         serve_whois(plugin, irc, "eck")
-        _, handlers = plugin._build_irc_lookup_tool(irc, None)
+        _, handlers = plugin._lookup.build_tool(irc, "", history=False)
 
         payload = json.loads(handlers["irc_lookup"]({"kind": "whois", "target": "eck"}).content)
 
@@ -318,7 +317,7 @@ class TestIrcLookupWhois:
     def test_whois_no_such_nick(self, lookup_env) -> None:
         plugin, irc, _msg = lookup_env
         serve_whois(plugin, irc, "nobody", error="No such nick/channel")
-        _, handlers = plugin._build_irc_lookup_tool(irc, None)
+        _, handlers = plugin._lookup.build_tool(irc, "", history=False)
 
         payload = json.loads(handlers["irc_lookup"]({"kind": "whois", "target": "nobody"}).content)
 
@@ -326,7 +325,7 @@ class TestIrcLookupWhois:
 
     def test_whois_rejects_a_non_nick_target_without_sending(self, lookup_env) -> None:
         plugin, irc, _msg = lookup_env
-        _, handlers = plugin._build_irc_lookup_tool(irc, None)
+        _, handlers = plugin._lookup.build_tool(irc, "", history=False)
 
         for bad in ("", "#chan", "two words", "a" * 80):
             payload = json.loads(handlers["irc_lookup"]({"kind": "whois", "target": bad}).content)
@@ -338,7 +337,7 @@ class TestIrcLookupWhois:
         plugin, irc, _msg = lookup_env
         serve_whois(plugin, irc, "eck")
         log = mocker.patch.object(plugin._lookup, "_log")
-        _, handlers = plugin._build_irc_lookup_tool(irc, None)
+        _, handlers = plugin._lookup.build_tool(irc, "", history=False)
 
         handlers["irc_lookup"]({"kind": "whois", "target": "eck"})
 
@@ -357,7 +356,7 @@ class TestModelCommand:
             {"assistantModel": "anthropic/claude-haiku-5-5"}
         )
         mocker.patch("llm.plugin.time.time", return_value=1000.0)
-        plugin._served_models = {("afternet", "#test"): ("xai/grok-4.3", 1000.0 - 150)}
+        plugin.answers._last_model = {("afternet", "#test"): ("xai/grok-4.3", 1000.0 - 150)}
 
         plugin.model(irc, msg, [])
 
@@ -367,23 +366,21 @@ class TestModelCommand:
 
     def test_nothing_recorded_since_start(self, lookup_env) -> None:
         plugin, irc, msg = lookup_env
-        plugin._served_models = {}
+        plugin.answers._last_model = {}
 
         plugin.model(irc, msg, [])
 
         assert irc.reply.call_args.args[0].startswith("No reply in #test since the bot started.")
 
     def test_dispatch_records_the_model(self, lookup_env, mocker) -> None:
-        """Every assistant reply passes _dispatch_assistant_reply; it notes the model."""
+        """Every assistant reply passes _send_and_record; it notes the model."""
         plugin, irc, msg = lookup_env
-        plugin._served_models = {}
         result = mocker.MagicMock(model="anthropic/claude-haiku-5-5", last_successful_tool=None)
 
-        plugin._dispatch_assistant_reply(
-            irc, msg, result, caller=Caller(Identity("rdrake", None), "#Test"), response=""
-        )
+        caller = Caller(Identity("rdrake", None), "#Test")
+        plugin.answers._send_and_record(irc, msg, result, caller, "ask", "hi", "")
 
-        assert plugin._served_models[("afternet", "#test")][0] == "anthropic/claude-haiku-5-5"
+        assert plugin.answers.last_model("afternet", "#test")[0] == "anthropic/claude-haiku-5-5"
 
 
 @pytest.mark.parametrize(

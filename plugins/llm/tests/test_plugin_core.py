@@ -13,6 +13,7 @@ from llm.delivery import Delivery
 from llm.identity import Caller, Identity
 from llm.rate_limits import RateLimits
 from llm.turn import AssistantResult, Spend
+from llm.turn_log import is_refusal, status_of
 
 from .conftest import make_caller, make_registry_side_effect, make_reminder_row, stub_model_calls
 
@@ -937,8 +938,8 @@ class TestUsageBooking:
         plugin, irc, msg = plugin_env
         caller = make_caller(irc, msg, "testnick", account="acct", channel="#test")
         add_message = mocker.patch.object(plugin.context, "add_message")
-        plugin._store_context_and_log_usage(
-            caller, "ask", "hi", result.content, result, irc, delivered=delivered
+        plugin.turn_log.record(
+            caller, "ask", "hi", result.content, result, bot_nick="testbot", delivered=delivered
         )
         plugin.db.log_usage.assert_called_once()
         args, kwargs = plugin.db.log_usage.call_args
@@ -1007,12 +1008,12 @@ class TestUsageBooking:
         before the exception propagates, and nothing reaches history."""
         plugin, irc, msg = plugin_env
         caller = make_caller(irc, msg, "testnick", account="acct", channel="#test")
-        mocker.patch.object(plugin, "_dispatch_assistant_reply", side_effect=RuntimeError("boom"))
+        mocker.patch.object(plugin.answers, "_send", side_effect=RuntimeError("boom"))
         add_message = mocker.patch.object(plugin.context, "add_message")
         result = AssistantResult(content="reply", spend=self.SPEND, model="m")
 
         with pytest.raises(RuntimeError):
-            plugin._reply_and_book(
+            plugin.answers._send_and_record(
                 irc, msg, result, caller=caller, command="code", text="hi", response="reply"
             )
 
@@ -1027,7 +1028,7 @@ class TestUsageBooking:
         mocker.patch.object(plugin.delivery, "long_reply", return_value=False)
         result = AssistantResult(content="reply", spend=self.SPEND, model="m")
 
-        _response, delivered = plugin._dispatch_assistant_reply(
+        _response, delivered = plugin.answers._send(
             irc, msg, result, caller=caller, response="reply"
         )
 
@@ -1038,7 +1039,7 @@ class TestUsageBooking:
         turn every mocked turn into a ``timeout`` row."""
         plugin, _irc, _msg = plugin_env
         result = mocker.MagicMock(error=None)
-        assert plugin._usage_status(result, delivered=True) == ("success", "")
+        assert status_of(result, delivered=True) == ("success", "")
 
 
 class TestMemoryExtractionMigration:
@@ -1051,7 +1052,7 @@ class TestMemoryExtractionMigration:
         extract = mocker.patch.object(plugin._memories, "learn")
         result = mocker.MagicMock(error=None, content="reply", cost=0.0)
 
-        plugin._store_context_and_log_usage(caller, "ask", "hi", "reply", result, irc)
+        plugin.turn_log.record(caller, "ask", "hi", "reply", result, bot_nick="testbot")
 
         assert extract.called is scheduled
 
@@ -1791,27 +1792,23 @@ class TestIsContentBlockedError:
 
     def test_detects_content_keyword(self) -> None:
         """GIVEN error with 'content' WHEN checked THEN returns True."""
-        from llm.plugin import LLM
 
-        assert LLM._is_content_blocked_error("content policy violation") is True
+        assert is_refusal("content policy violation") is True
 
     def test_detects_moderation_keyword(self) -> None:
         """GIVEN error with 'moderation' WHEN checked THEN returns True."""
-        from llm.plugin import LLM
 
-        assert LLM._is_content_blocked_error("moderation_blocked") is True
+        assert is_refusal("moderation_blocked") is True
 
     def test_returns_false_for_generic_error(self) -> None:
         """GIVEN generic error WHEN checked THEN returns False."""
-        from llm.plugin import LLM
 
-        assert LLM._is_content_blocked_error("timeout exceeded") is False
+        assert is_refusal("timeout exceeded") is False
 
     def test_returns_false_for_none(self) -> None:
         """GIVEN None WHEN checked THEN returns False."""
-        from llm.plugin import LLM
 
-        assert LLM._is_content_blocked_error(None) is False
+        assert is_refusal(None) is False
 
 
 class TestHTTPCallbackOSErrorWithBrokenPipe:
@@ -1953,7 +1950,7 @@ class TestPreflightOptionalAccountTag:
 
 
 class TestChatProfileBridgeWiring:
-    """Tests that _ask_impl passes extra_tools/extra_handlers to assistant_completion."""
+    """Tests that _answer passes extra_tools/extra_handlers to assistant_completion."""
 
     def _make_assistant_result(self) -> AssistantResult:
         return AssistantResult(
@@ -2038,7 +2035,7 @@ class TestChatProfileBridgeWiring:
         def build(host, irc, msg, channel, trace=None):
             built = real_build(host, irc, msg, channel, trace=trace)
             assert trace is not None
-            trace.append(("Misc", "ping", "", "ok"))
+            trace.append(limnoria_bridge.BridgeCall("Misc", "ping", "", "ok"))
             return built
 
         mocker.patch.object(limnoria_bridge, "build_tools", side_effect=build)
@@ -2441,7 +2438,7 @@ def test_unattended_assistant_reads_state_under_account_key(mocker: MockerFixtur
     key the commands stored them under, not the raw nick."""
 
     plugin = mocker.MagicMock()
-    plugin._gather_history.return_value = ([], [])
+    plugin.turn_log.history.return_value = ([], [])
     plugin._memories.facts.return_value = []
     plugin.db.get_instruction.return_value = ""
     plugin.reminders.tool_callbacks.return_value = {}
@@ -2457,7 +2454,9 @@ def test_unattended_assistant_reads_state_under_account_key(mocker: MockerFixtur
         entry_route="reminder_action",
     )
 
-    plugin._gather_history.assert_called_once_with(Caller(Identity("alice_away", "alice"), "#test"))
+    plugin.turn_log.history.assert_called_once_with(
+        Caller(Identity("alice_away", "alice"), "#test")
+    )
     plugin._memories.facts.assert_called_once_with("alice")
     plugin.db.get_instruction.assert_called_once_with("alice")
 

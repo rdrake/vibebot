@@ -307,6 +307,6 @@ class TestNotifyWhenOnline:
 
 
 def test_delete_note_shape_counts_as_fake(env) -> None:
-    from llm.plugin import _FAKE_REACT_NOTE_RE
+    from llm.answers import _FAKE_NOTE_RE
 
-    assert _FAKE_REACT_NOTE_RE.match("[deleted my last reply (1 line)]")
+    assert _FAKE_NOTE_RE.match("[deleted my last reply (1 line)]")

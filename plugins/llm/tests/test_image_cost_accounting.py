@@ -4,7 +4,7 @@ A draw's price comes back on the provider's ``Picture`` (xAI's own ticks, or
 ``provider.IMAGE_PRICES`` when there are none). Two ways that price was being
 lost before it reached the usage table:
 
-* **The tool boundary.** `_draw_for_assistant` knew the cost and had nowhere to
+* **The tool boundary.** `draw_picture` knew the cost and had nowhere to
   put it, so nothing recorded it at all. From 2026-04-11, when @draw was
   converted to run through assistant_completion and every path to an image started
   going through that callback, until 2026-08-16, every image the bot drew was
@@ -147,7 +147,7 @@ class TestSpendIsAttributedToTheModelThatSpentIt:
 
     Folding it into the caller's total makes `GROUP BY model` read as though
     the chat model bought the pictures. The draw callback writes its own row
-    instead — see `LLM._draw_for_assistant` and the tests in test_assistant.py.
+    instead — see `LLM.draw_picture` and the tests in test_assistant.py.
     """
 
     def test_callback_result_carries_no_usage(self) -> None:
@@ -178,7 +178,7 @@ class TestSpendIsAttributedToTheModelThatSpentIt:
     ) -> None:
         """The turn's own row must not absorb the image bill.
 
-        `AssistantResult.cost` is what `_store_context_and_log_usage` writes
+        `AssistantResult.cost` is what `TurnLog.record` writes
         under the CHAT model. The image is billed separately, so this number
         stays text-only — otherwise the two rows sum to double the real spend.
         """
@@ -377,7 +377,7 @@ class TestRewordedImagesAreMarked:
         msg.prefix = "user!ident@host"
         msg.args = ["#test"]
 
-        result = plugin._draw_for_assistant(mocker.MagicMock(), msg, "a cat on fire")
+        result = plugin.answers.draw_picture(mocker.MagicMock(), msg, "a cat on fire")
 
         assert result.reworded is True
 
@@ -396,7 +396,7 @@ class TestRewordedImagesAreMarked:
         msg.prefix = "user!ident@host"
         msg.args = ["#test"]
 
-        result = plugin._draw_for_assistant(mocker.MagicMock(), msg, "a cat")
+        result = plugin.answers.draw_picture(mocker.MagicMock(), msg, "a cat")
 
         assert result.reworded is False
 

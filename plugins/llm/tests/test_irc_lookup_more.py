@@ -12,6 +12,7 @@ import threading
 
 import pytest
 from llm import irc_lookup
+from llm.identity import Caller, Identity
 from supybot import ircmsgs
 from supybot.irclib import Batch
 
@@ -30,8 +31,17 @@ def env(plugin_env):
     return plugin, irc, msg
 
 
+def offered(plugin, irc, channel: str) -> tuple[dict, dict]:
+    """``irc_lookup`` as a request made in ``channel`` is offered it."""
+    msg = ircmsgs.privmsg(channel, "hi", prefix="asker!u@h")
+    caller = Caller(Identity("asker", None), channel)
+    schemas, handlers = plugin.answers._irc_tools(irc, msg, caller, [])
+    (schema,) = (s for s in schemas if s["function"]["name"] == "irc_lookup")
+    return schema, handlers
+
+
 def lookup(plugin, irc, channel: str = "#test", **args) -> dict:
-    _, handlers = plugin._build_irc_lookup_tool(irc, channel)
+    _, handlers = offered(plugin, irc, channel)
     return json.loads(handlers["irc_lookup"](args).content)
 
 
@@ -375,8 +385,8 @@ class TestHistoryGate:
     def test_off_by_default_hides_the_kind(self, env) -> None:
         plugin, irc, _ = env
 
-        schemas, _ = plugin._build_irc_lookup_tool(irc, "#test")
-        fn = schemas[0]["function"]
+        schema, _ = offered(plugin, irc, "#test")
+        fn = schema["function"]
 
         assert "history" not in fn["parameters"]["properties"]["kind"]["enum"]
         assert "history" not in json.dumps(fn)
@@ -394,8 +404,8 @@ class TestHistoryGate:
     def test_on_advertises_the_kind(self, history_env) -> None:
         plugin, irc, _ = history_env
 
-        schemas, _ = plugin._build_irc_lookup_tool(irc, "#test")
-        fn = schemas[0]["function"]
+        schema, _ = offered(plugin, irc, "#test")
+        fn = schema["function"]
 
         assert "history" in fn["parameters"]["properties"]["kind"]["enum"]
         assert "what did I miss" in fn["description"]

@@ -19,11 +19,12 @@ from typing import TYPE_CHECKING
 
 import pytest
 from llm import addressing
+from llm.answers import Plan, looks_like_question
 from llm.assistant import PENDING_TASK_TOOLS
 from llm.context import Role
 from llm.identity import Caller, Identity
 from llm.persistence import UsageBreakdown, UsageRank, UsageSummary
-from llm.plugin import LLM, PreflightResult
+from llm.plugin import PreflightResult
 from llm.reminder_parser import ReminderParseResult
 from llm.turn import AssistantResult, Spend
 
@@ -425,7 +426,7 @@ class TestPendingTaskGate:
         plugin, _mock_irc, _mock_msg = plugin_env
         registry = make_registry_side_effect({"pendingTasksEnabled": True})
         plugin.registryValue = mocker.MagicMock(side_effect=registry)
-        assert plugin._pending_task_excludes("#test") == frozenset()
+        assert plugin.answers._left_out("#test") == frozenset()
 
     def test_ask_passes_exclusion_to_assistant_completion(self, plugin_env):
         """The chat entry route threads the gate into assistant_completion."""
@@ -678,7 +679,7 @@ class TestSendLongReplyMultiline:
         plugin, mock_irc, mock_msg = env
         result = AssistantResult(content="one\ntwo", spend=Spend.ZERO)
 
-        stored, delivered = plugin._dispatch_assistant_reply(
+        stored, delivered = plugin.answers._send(
             mock_irc, mock_msg, result, caller=Caller.from_msg(mock_msg), response="one\ntwo"
         )
 
@@ -800,9 +801,8 @@ class TestDrawCommand:
         MagicMock every other test uses swallows that (it accepts None
         happily), so this one enforces the real contract.
         """
-        from llm.profile import PROFILE_DRAW
-
-        plugin, _mock_irc, _mock_msg = plugin_env
+        plugin, mock_irc, mock_msg = plugin_env
+        mock_irc.state.nickToAccount.return_value = "acct"
         permissive = plugin.registryValue.side_effect
 
         def strict(name, *args):
@@ -812,9 +812,12 @@ class TestDrawCommand:
 
         plugin.registryValue = mocker.MagicMock(side_effect=strict)
 
-        for profile_id in (PROFILE_DRAW,):
-            overlay = plugin._verse_grounded_overlay(profile_id, "#test", "CANON: the lads")
-            assert overlay == "CANON: the lads"
+        mocker.patch.object(plugin._verse, "context_for", return_value="CANON: the lads")
+        mocker.patch.object(plugin.answers, "_send_and_record")
+        plugin.draw(mock_irc, mock_msg, ["the lads"])
+
+        sent = plugin.llm_service.assistant_completion.call_args.kwargs
+        assert sent["system_prompt"] == "CANON: the lads"
 
     def test_draw_requires_account(self, plugin_env, mocker: MockerFixture):
         """@draw still requires authenticated account."""
@@ -1004,12 +1007,12 @@ class TestDrawCommand:
 
 
 # ---------------------------------------------------------------------------
-# _dispatch_assistant_reply cross-command behaviour
+# Answers._send cross-command behaviour
 # ---------------------------------------------------------------------------
 
 
 class TestDispatchAssistantReply:
-    """Cross-command tests for the three critical behaviours in _dispatch_assistant_reply.
+    """Cross-command tests for the three critical behaviours in Answers._send.
 
     These tests cover ask, code, and draw together so any regression in the
     shared helper is caught regardless of which entry point triggered it.
@@ -1285,7 +1288,7 @@ class TestDispatchAssistantReply:
         self, plugin_env, mocker: MockerFixture
     ):
         """GIVEN last_successful_tool == verse_storybook and empty final text /
-        response WHEN _dispatch_assistant_reply runs THEN it sends nothing and
+        response WHEN Answers._send runs THEN it sends nothing and
         does NOT emit the empty-response error (the background job posts the
         illustrated-page link asynchronously)."""
         plugin, mock_irc, mock_msg = plugin_env
@@ -1298,7 +1301,7 @@ class TestDispatchAssistantReply:
             final_text_after_tools="",
         )
 
-        response, should_log = plugin._dispatch_assistant_reply(
+        response, should_log = plugin.answers._send(
             mock_irc,
             mock_msg,
             result,
@@ -1317,7 +1320,7 @@ class TestDispatchAssistantReply:
     # ------------------------------------------------------------------
 
     def test_action_dropped_and_log_skipped_when_closing(self, plugin_env, mocker: MockerFixture):
-        """GIVEN the executor is closing WHEN _dispatch_assistant_reply emits an
+        """GIVEN the executor is closing WHEN Answers._send emits an
         action THEN the send is serialized through Delivery.queue (dropped) and the
         helper reports should_log=False so shutdown does not store/log."""
         plugin, mock_irc, mock_msg = plugin_env
@@ -1331,7 +1334,7 @@ class TestDispatchAssistantReply:
             model="gpt-4",
         )
 
-        response, should_log = plugin._dispatch_assistant_reply(
+        response, should_log = plugin.answers._send(
             mock_irc,
             mock_msg,
             result,
@@ -2852,10 +2855,10 @@ class TestAccountBasedIdentity:
         squatter = Caller(Identity("alice", None), channel)
         result = AssistantResult(content="ok", spend=Spend.ZERO, model="m")
 
-        plugin._store_context_and_log_usage(owner, "ask", "my secret", "ok", result, mock_irc)
+        plugin.turn_log.record(owner, "ask", "my secret", "ok", result, bot_nick="testbot")
 
-        assert len(plugin._gather_history(owner)[0]) == 2
-        assert plugin._gather_history(squatter)[0] == []
+        assert len(plugin.turn_log.history(owner)[0]) == 2
+        assert plugin.turn_log.history(squatter)[0] == []
 
     def test_channel_buffer_labels_lines_with_the_nick(self, plugin_env):
         """GIVEN an unauthenticated caller WHEN their turn is stored
@@ -2865,12 +2868,12 @@ class TestAccountBasedIdentity:
         caller = Caller(Identity("alice", None), "#test")
         result = AssistantResult(content="ok", spend=Spend.ZERO, model="m")
 
-        plugin._store_context_and_log_usage(caller, "ask", "hello", "ok", result, mock_irc)
+        plugin.turn_log.record(caller, "ask", "hello", "ok", result, bot_nick="testbot")
 
         speakers = [m["nick"] for m in plugin.context.get_channel_messages("#test")]
         assert "alice" in speakers
         assert "!alice" not in speakers
-        assert all(m["nick"] != "alice" for m in plugin._gather_history(caller)[1])
+        assert all(m["nick"] != "alice" for m in plugin.turn_log.history(caller)[1])
 
     def test_squatter_has_its_own_rate_limit_bucket(self, plugin_env, mocker: MockerFixture):
         """GIVEN account testnick's ask bucket is full
@@ -3328,7 +3331,7 @@ class TestPlaybackIsIgnored:
         mock_irc.state.nickToAccount.return_value = "acct"
         mock_msg.time = plugin.startup_time - 10
         preflight = mocker.patch.object(plugin, "_run_preflight")
-        dispatch = mocker.patch.object(plugin, "_dispatch_with_verse_routing")
+        dispatch = mocker.patch.object(plugin.answers, "ask")
         before = list(plugin.llm_service.method_calls)
 
         getattr(plugin, command)(mock_irc, mock_msg, args)
@@ -3341,34 +3344,39 @@ class TestPlaybackIsIgnored:
         mock_irc.queueMsg.assert_not_called()
 
 
-class TestAskImplOverlay:
-    """What _ask_impl actually sends as the system overlay."""
+class TestAnswerOverlay:
+    """What _answer actually sends as the system overlay."""
 
-    def _run(self, plugin_env, mocker, **kwargs) -> str:
+    def _run(self, plugin_env, mocker, **plan) -> str:
         plugin, mock_irc, mock_msg = plugin_env
         plugin.registryValue = mocker.MagicMock(
             side_effect=make_registry_side_effect({"assistantSystemPrompt": "TALL TALES"})
         )
-        mocker.patch.object(plugin, "_reply_and_book")
+        mocker.patch.object(plugin.answers, "_send_and_record")
         plugin.db.get_memories.return_value = []
         plugin.db.get_instruction.return_value = None
         plugin.llm_service.detect_images.return_value = []
-        pf = PreflightResult(False, Caller(Identity("alice", "acct"), "#test"))
-
-        plugin._ask_impl(mock_irc, mock_msg, "who got rid of school milk", pf, **kwargs)
+        plugin.answers._answer(
+            mock_irc,
+            mock_msg,
+            "who got rid of school milk",
+            Caller(Identity("alice", "acct"), "#test"),
+            Plan(**plan),
+            entry_route="ask",
+        )
 
         return plugin.llm_service.assistant_completion.call_args.kwargs["system_prompt"]
 
     def test_overlay_override_replaces_the_channel_overlay(self, plugin_env, mocker) -> None:
         """A real-world question on a verse channel gets the factual overlay
         instead of the tall-tale one, not as well as it."""
-        prompt = self._run(plugin_env, mocker, overlay_override="FACTUAL")
+        prompt = self._run(plugin_env, mocker, overlay="FACTUAL")
 
         assert "FACTUAL" in prompt
         assert "TALL TALES" not in prompt
 
     def test_canon_block_is_appended_after_the_overlay(self, plugin_env, mocker) -> None:
-        prompt = self._run(plugin_env, mocker, verse_context="CANON BLOCK")
+        prompt = self._run(plugin_env, mocker, background="CANON BLOCK")
 
         assert prompt == "TALL TALES\n\nCANON BLOCK"
 
@@ -3403,7 +3411,6 @@ class TestVerseStorybook:
         mocker.patch.object(plugin.db, "get_avatar_persona", return_value="a sly fox")
         mocker.patch("llm.verse.engine.build_verse_system_prompt", return_value="SCENE")
         mocker.patch("llm.plugin.ircdb.checkCapability", return_value=True)
-        mocker.patch("llm.plugin.is_ooc", return_value=False)
 
         # Flag off → no storybook spec. force_roleplay=True enters the roleplay
         # route explicitly (a bare mention no longer routes); this test is about
@@ -3437,7 +3444,6 @@ class TestVerseStorybook:
         mocker.patch.object(plugin.db, "get_avatar_persona", return_value="a sly fox")
         mocker.patch("llm.verse.engine.build_verse_system_prompt", return_value="SCENE")
         mocker.patch("llm.plugin.ircdb.checkCapability", return_value=True)
-        mocker.patch("llm.plugin.is_ooc", return_value=False)
         base = make_registry_side_effect({"verseEnabled": True, "verseTriggerRegex": "."})
         plugin.registryValue = mocker.MagicMock(side_effect=base)
         # Trigger would match, but without the explicit signal → chat path.
@@ -3687,17 +3693,15 @@ class TestVerseStorybook:
         rf = mocker.patch.object(plugin._verse, "route_for", return_value=None)
         mocker.patch.object(plugin._verse, "context_for", return_value=None)
         mocker.patch.object(plugin._verse, "chat_record_handler", return_value=None)
-        mocker.patch.object(plugin, "_ask_impl")
+        mocker.patch.object(plugin.answers, "_answer")
         mock_msg.prefix = "alice!u@h"
         pf = PreflightResult(False, Caller(Identity("alice", None), "#test"))
         plugin._verse.set_roleplay(pf.caller, True)
 
-        plugin._dispatch_with_verse_routing(
-            mock_irc, mock_msg, "hello", pf, entry_route="addressed"
-        )
+        plugin.answers.ask(mock_irc, mock_msg, "hello", pf.caller, entry_route="addressed")
         assert rf.call_args.kwargs["force_roleplay"] is True
 
-        plugin._dispatch_with_verse_routing(mock_irc, mock_msg, "hello", pf, entry_route="ask")
+        plugin.answers.ask(mock_irc, mock_msg, "hello", pf.caller, entry_route="ask")
         assert rf.call_args.kwargs["force_roleplay"] is False
 
     # --- intent-routed ambient stories ------------------------------------
@@ -3722,7 +3726,7 @@ class TestVerseStorybook:
 
     def test_looks_like_question_classifier(self):
 
-        f = LLM._looks_like_question
+        f = looks_like_question
         assert f("who got rid of school milk entirely") is True
         assert f("what have the stinky lads done today") is True
         assert f("how does photosynthesis work") is True
@@ -3736,7 +3740,7 @@ class TestVerseStorybook:
     def test_factual_question_gets_straight_overlay(self, plugin_env, mocker):
         """A real-world question with no canon reference → chat path with the
         factual overlay swapped in for the tall-tale channel overlay."""
-        from llm.plugin import _FACTUAL_CHAT_OVERLAY
+        from llm.answers import FACTUAL_OVERLAY
 
         plugin, mock_irc, mock_msg = plugin_env
         mocker.patch.object(plugin._verse, "route_for", return_value=None)
@@ -3744,18 +3748,22 @@ class TestVerseStorybook:
         mocker.patch.object(plugin._verse, "wants_inline_story", return_value=False)
         mocker.patch.object(plugin._verse, "context_for", return_value=None)  # no canon
         mocker.patch.object(plugin._verse, "chat_record_handler", return_value=None)
-        ask = mocker.patch.object(plugin, "_ask_impl")
+        ask = mocker.patch.object(plugin.answers, "_answer")
         plugin.registryValue = mocker.MagicMock(
             side_effect=make_registry_side_effect({"verseEnabled": True})
         )
         mock_msg.prefix = "alice!u@h"
         pf = PreflightResult(False, Caller(Identity("alice", "acct"), "#test"))
 
-        plugin._dispatch_with_verse_routing(
-            mock_irc, mock_msg, "who got rid of school milk entirely", pf, entry_route="addressed"
+        plugin.answers.ask(
+            mock_irc,
+            mock_msg,
+            "who got rid of school milk entirely",
+            pf.caller,
+            entry_route="addressed",
         )
         ask.assert_called_once()
-        assert ask.call_args.kwargs["overlay_override"] == _FACTUAL_CHAT_OVERLAY
+        assert ask.call_args.args[4].overlay == FACTUAL_OVERLAY
 
     def test_canon_question_keeps_inworld_overlay(self, plugin_env, mocker):
         """A question that DOES pull canon keeps the in-world overlay (no swap)."""
@@ -3765,18 +3773,18 @@ class TestVerseStorybook:
         mocker.patch.object(plugin._verse, "wants_inline_story", return_value=False)
         mocker.patch.object(plugin._verse, "context_for", return_value="CANON: the lads")
         mocker.patch.object(plugin._verse, "chat_record_handler", return_value=None)
-        ask = mocker.patch.object(plugin, "_ask_impl")
+        ask = mocker.patch.object(plugin.answers, "_answer")
         plugin.registryValue = mocker.MagicMock(
             side_effect=make_registry_side_effect({"verseEnabled": True})
         )
         mock_msg.prefix = "alice!u@h"
         pf = PreflightResult(False, Caller(Identity("alice", "acct"), "#test"))
 
-        plugin._dispatch_with_verse_routing(
-            mock_irc, mock_msg, "who is the headmaster", pf, entry_route="addressed"
+        plugin.answers.ask(
+            mock_irc, mock_msg, "who is the headmaster", pf.caller, entry_route="addressed"
         )
         ask.assert_called_once()
-        assert ask.call_args.kwargs["overlay_override"] is None
+        assert ask.call_args.args[4].overlay is None
 
     def test_non_question_keeps_inworld_overlay(self, plugin_env, mocker):
         """A non-question with no canon still keeps the tall-tale overlay — the
@@ -3787,18 +3795,18 @@ class TestVerseStorybook:
         mocker.patch.object(plugin._verse, "wants_inline_story", return_value=False)
         mocker.patch.object(plugin._verse, "context_for", return_value=None)
         mocker.patch.object(plugin._verse, "chat_record_handler", return_value=None)
-        ask = mocker.patch.object(plugin, "_ask_impl")
+        ask = mocker.patch.object(plugin.answers, "_answer")
         plugin.registryValue = mocker.MagicMock(
             side_effect=make_registry_side_effect({"verseEnabled": True})
         )
         mock_msg.prefix = "alice!u@h"
         pf = PreflightResult(False, Caller(Identity("alice", "acct"), "#test"))
 
-        plugin._dispatch_with_verse_routing(
-            mock_irc, mock_msg, "go mental about dragons", pf, entry_route="addressed"
+        plugin.answers.ask(
+            mock_irc, mock_msg, "go mental about dragons", pf.caller, entry_route="addressed"
         )
         ask.assert_called_once()
-        assert ask.call_args.kwargs["overlay_override"] is None
+        assert ask.call_args.args[4].overlay is None
 
     def test_ambient_storybook_brief_gates(self, plugin_env, mocker, tmp_path):
         """Only an explicit 'illustrate' request → brief; a plain narrative /
@@ -3987,15 +3995,15 @@ class TestVerseStorybook:
         mocker.patch.object(plugin._verse, "context_for", return_value=None)
         mocker.patch.object(plugin._verse, "chat_record_handler", return_value=None)
         job = mocker.patch.object(plugin._storybooks, "submit")
-        mocker.patch.object(plugin, "_ask_impl")
+        mocker.patch.object(plugin.answers, "_answer")
         plugin.registryValue = mocker.MagicMock(
             side_effect=make_registry_side_effect({"verseEnabled": True})
         )
         mock_msg.prefix = "alice!u@h"
         pf = PreflightResult(False, Caller(Identity("alice", "acct"), "#test"))
 
-        plugin._dispatch_with_verse_routing(
-            mock_irc, mock_msg, "the lads stormed the chippy", pf, entry_route="addressed"
+        plugin.answers.ask(
+            mock_irc, mock_msg, "the lads stormed the chippy", pf.caller, entry_route="addressed"
         )
         assert rf.call_args.kwargs["force_roleplay"] is True
         job.assert_not_called()
@@ -4011,15 +4019,15 @@ class TestVerseStorybook:
         )
         plugin.db.get_avatar_persona = mocker.MagicMock(return_value="")
         job = mocker.patch.object(plugin._storybooks, "submit")
-        ask = mocker.patch.object(plugin, "_ask_impl")
+        ask = mocker.patch.object(plugin.answers, "_answer")
         plugin.registryValue = mocker.MagicMock(
             side_effect=make_registry_side_effect({"verseEnabled": True})
         )
         mock_msg.prefix = "alice!u@h"
         pf = PreflightResult(False, Caller(Identity("alice", "acct"), "#test"))
 
-        plugin._dispatch_with_verse_routing(
-            mock_irc, mock_msg, "illustrate the lads' saga", pf, entry_route="addressed"
+        plugin.answers.ask(
+            mock_irc, mock_msg, "illustrate the lads' saga", pf.caller, entry_route="addressed"
         )
         job.assert_called_once()
         assert job.call_args.kwargs["brief"] == "illustrate the lads' saga"
@@ -4033,16 +4041,14 @@ class TestVerseStorybook:
         mocker.patch.object(plugin._storybooks, "ambient_brief", return_value="illustrate it")
         plugin.db.get_avatar_persona = mocker.MagicMock(return_value="a sly fox")
         job = mocker.patch.object(plugin._storybooks, "submit")
-        mocker.patch.object(plugin, "_ask_impl")
+        mocker.patch.object(plugin.answers, "_answer")
         plugin.registryValue = mocker.MagicMock(
             side_effect=make_registry_side_effect({"verseEnabled": True})
         )
         mock_msg.prefix = "alice!u@h"
         pf = PreflightResult(False, Caller(Identity("alice", "acct"), "#test"))
 
-        plugin._dispatch_with_verse_routing(
-            mock_irc, mock_msg, "illustrate it", pf, entry_route="addressed"
-        )
+        plugin.answers.ask(mock_irc, mock_msg, "illustrate it", pf.caller, entry_route="addressed")
 
         assert job.call_args.kwargs["persona"] == "a sly fox"
         plugin.db.get_avatar_persona.assert_called_once_with("acct")
@@ -4058,7 +4064,7 @@ class TestVerseStorybook:
         mocker.patch.object(plugin._storybooks, "ambient_brief", return_value="illustrate it")
         plugin.db.get_avatar_persona = mocker.MagicMock(return_value="")
         job = mocker.patch.object(plugin._storybooks, "submit")
-        mocker.patch.object(plugin, "_ask_impl")
+        mocker.patch.object(plugin.answers, "_answer")
         plugin.registryValue = mocker.MagicMock(
             side_effect=make_registry_side_effect({"verseEnabled": True})
         )
@@ -4066,9 +4072,7 @@ class TestVerseStorybook:
         mock_msg.nick = "alice"
         pf = PreflightResult(False, Caller(Identity("alice", "acct"), "#test"))
 
-        plugin._dispatch_with_verse_routing(
-            mock_irc, mock_msg, "illustrate it", pf, entry_route="addressed"
-        )
+        plugin.answers.ask(mock_irc, mock_msg, "illustrate it", pf.caller, entry_route="addressed")
         assert job.call_args.kwargs["caller"] == Caller(Identity("alice", "acct"), "#test")
 
     def test_ambient_question_falls_through_to_chat(self, plugin_env, mocker):
@@ -4080,16 +4084,14 @@ class TestVerseStorybook:
         mocker.patch.object(plugin._verse, "context_for", return_value=None)
         mocker.patch.object(plugin._verse, "chat_record_handler", return_value=None)
         job = mocker.patch.object(plugin._storybooks, "submit")
-        ask = mocker.patch.object(plugin, "_ask_impl")
+        ask = mocker.patch.object(plugin.answers, "_answer")
         plugin.registryValue = mocker.MagicMock(
             side_effect=make_registry_side_effect({"verseEnabled": True})
         )
         mock_msg.prefix = "alice!u@h"
         pf = PreflightResult(False, Caller(Identity("alice", "acct"), "#test"))
 
-        plugin._dispatch_with_verse_routing(
-            mock_irc, mock_msg, "who is Dan?", pf, entry_route="addressed"
-        )
+        plugin.answers.ask(mock_irc, mock_msg, "who is Dan?", pf.caller, entry_route="addressed")
         job.assert_not_called()
         ask.assert_called_once()
 
@@ -4103,15 +4105,15 @@ class TestVerseStorybook:
         mocker.patch.object(plugin._verse, "context_for", return_value=None)
         mocker.patch.object(plugin._verse, "chat_record_handler", return_value=None)
         job = mocker.patch.object(plugin._storybooks, "submit")
-        ask = mocker.patch.object(plugin, "_ask_impl")
+        ask = mocker.patch.object(plugin.answers, "_answer")
         plugin.registryValue = mocker.MagicMock(
             side_effect=make_registry_side_effect({"verseEnabled": True})
         )
         mock_msg.prefix = "alice!u@h"
         pf = PreflightResult(False, Caller(Identity("alice", "acct"), "#test"))
 
-        plugin._dispatch_with_verse_routing(
-            mock_irc, mock_msg, "the lads stormed the chippy", pf, entry_route="ask"
+        plugin.answers.ask(
+            mock_irc, mock_msg, "the lads stormed the chippy", pf.caller, entry_route="ask"
         )
         sb.assert_not_called()
         job.assert_not_called()

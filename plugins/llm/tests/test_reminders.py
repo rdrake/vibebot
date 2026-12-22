@@ -1498,7 +1498,7 @@ class TestReminderActionDelivery:
         active_irc.nick = "testbot"
         mock_world.ircs = [active_irc]
         mocker.patch.object(plugin.rate_limits, "is_over", return_value=False)
-        mocker.patch.object(plugin, "_gather_history", return_value=([], []))
+        mocker.patch.object(plugin.turn_log, "history", return_value=([], []))
         memories = mocker.patch.object(plugin._memories, "facts", return_value=["secret"])
         plugin.db.get_instruction.return_value = "secret instruction"
         plugin.llm_service.assistant_completion.return_value = AssistantResult(
@@ -1537,8 +1537,8 @@ class TestReminderActionDelivery:
 
         mocker.patch.object(plugin.rate_limits, "is_over", return_value=False)
         mocker.patch.object(
-            plugin,
-            "_gather_history",
+            plugin.turn_log,
+            "history",
             return_value=([{"role": "user", "content": "hi"}], [{"role": "user", "content": "c"}]),
         )
         mocker.patch.object(plugin._memories, "facts", return_value=["prefers concise"])
@@ -1848,8 +1848,8 @@ class TestReminderActionDelivery:
         mock_world.ircs = [active_irc]
 
         mocker.patch.object(plugin.rate_limits, "is_over", return_value=False)
-        # _gather_history runs BEFORE assistant_completion — make it raise.
-        plugin._gather_history = mocker.MagicMock(
+        # The history lookup runs BEFORE assistant_completion — make it raise.
+        plugin.turn_log.history = mocker.MagicMock(
             side_effect=RuntimeError("internal token leak XYZ")
         )
 
@@ -2039,7 +2039,7 @@ class TestRoutingGateAndMechanicalReschedule:
         active_irc.nick = "testbot"
         mock_world.ircs = [active_irc]
         mocker.patch.object(plugin.rate_limits, "is_over", return_value=False)
-        mocker.patch.object(plugin, "_gather_history", return_value=([], []))
+        mocker.patch.object(plugin.turn_log, "history", return_value=([], []))
         mocker.patch.object(plugin._memories, "facts", return_value=[])
         plugin.db.get_instruction.return_value = None
         return active_irc

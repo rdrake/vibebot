@@ -6,10 +6,8 @@ import contextlib
 import json
 import logging
 import mimetypes
-import re
 import subprocess
 import time
-from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -39,22 +37,19 @@ from . import (
     delivery,
     irc_lookup,
     ircquery,
-    limnoria_bridge,
     meme,
     meme_maker,
-    message_tools,
     reminders,
     scheduled_tasks,
     status_monitor,
     unattended,
     weather,
-    weather_tools,
 )
-from .assistant import PENDING_TASK_TOOLS
+from .answers import Answers
 from .bot_avatar import BotAvatar
 from .bot_guard import BotGuard
 from .config import migrate_command_prefixes
-from .context import ContextConfig, ConversationContext, Role
+from .context import ContextConfig, ConversationContext
 from .delivery import irc_has_caps
 from .executor import LLMExecutor
 from .file_host import FileHost
@@ -68,28 +63,19 @@ from .persistence import (
     UsageSummary,
 )
 from .polling import drop_event
-from .profile import (
-    PROFILE_CHAT,
-    PROFILE_DRAW,
-    PROFILE_VERSE,
-    PROFILES,
-)
 from .rate_limits import UNLIMITED_TIERS, RateLimits, tier_of
-from .reply_guards import REMINDER_MUTATION_CONTEXT_NOTES
 from .server_replies import ServerReplies
 from .service import LLMService
 from .sign_on_watch import SignOnWatches
-from .subject_research import research_subjects
 from .tracing import TraceFilter, generate_request_id, request_id
-from .turn import SILENT_TOOLS, AssistantRequestContext, AssistantResult
+from .turn_log import TurnLog
 from .usertz import (
     SOURCE_SET,
     UserTz,
     parse_zone,
 )
 from .verse import operator, upkeep
-from .verse.avatar import _VerseToolResult, is_ooc, make_verse_denial_handlers, strip_ooc
-from .verse.engine import VerseEngine, VerseRoute
+from .verse.engine import VerseEngine
 from .verse.stores import VerseStores, avatar_place, find_avatar, scene_line
 from .verse.storybooks import Storybooks
 from .verse.upkeep import VerseUpkeep
@@ -97,71 +83,7 @@ from .verse.upkeep import VerseUpkeep
 if TYPE_CHECKING:
     from supybot.ircmsgs import IrcMsg
 
-    from .artist import ImageResult
-    from .assistant import ToolCallbackResult
 _ = PluginInternationalization("LLM")
-
-# Icon shown when Google grounding/search was used in the response
-GROUNDING_ICON = "\U0001f310"  # 🌐 (globe with meridians)
-
-# Icon shown when the answer came from a live data feed the bot read itself
-# (weather, aviation weather, aurora) rather than from the model's memory or a
-# web search, so readers can trust the numbers came from the source.
-LIVE_DATA_ICON = "\U0001f4e1"  # 📡 (satellite antenna)
-
-# Icon shown when the delivered image came from a prompt the safety rewriter
-# changed. The picture is still the subject that was asked for -- the rewriter
-# is held to that -- but the wording around it moved, so a picture that reads
-# slightly off is explained rather than mysterious.
-REWORDED_ICON = "\U0001f501"  # 🔁 (clockwise arrows)
-
-# Icon shown when the chat model consulted the stronger advisor model
-# (LLM.advisorModel) before answering.
-ADVISOR_ICON = "⚡"  # ⚡ (high voltage)
-
-# Commands that support long-term memory extraction
-_MEMORY_COMMANDS = frozenset({"ask"})
-
-# Usage-row label for image spend. Namespaced like "compaction:compact" rather
-# than reusing "draw", because a turn writes BOTH a text row and an image row
-# and counting draws by row would otherwise double. One image generated, one
-# row: `WHERE command = 'draw:image'` is the image bill.
-_IMAGE_USAGE_COMMAND = "draw:image"
-
-_REQUEST_CONTEXT_CAPABILITIES = frozenset(
-    {
-        "llm.ask",
-        "llm.draw",
-        "llm.verse",
-        "llm.verse.gm",
-        "llm.verse.edit",
-        "owner",
-        "admin",
-        "trusted",
-    }
-)
-
-# Pending-task mutation tools whose successful execution already produced
-# a user-visible emoji reaction. When the assistant loop ends with one of
-# these as the last successful tool AND no follow-up text, the chat
-# reply is suppressed to avoid a duplicate ack. See Task B5 of the
-# 2026-04-30 reminder simplification plan.
-#
-# The suppressed turn still needs a stand-in in stored context: an empty
-# assistant turn reads back as an unanswered request, so the next turn
-# repeats the mutation. On 2026-09-03 "remind me to do the needful in 60s"
-# followed by "do so kindly" set the same reminder twice for that reason.
-# The labels live in service.py, whose history strips must leave them alone.
-_REMINDER_MUTATION_TOOLS = frozenset(REMINDER_MUTATION_CONTEXT_NOTES)
-
-# Entry routes for "just talk" ambient messages (nick-addressed text and bare
-# `vibebot foo`), as opposed to explicit commands. Sticky @rp roleplay (Slice 3)
-# promotes only these to roleplay turns — explicit @ask / @rp stay as-is.
-_AMBIENT_ENTRY_ROUTES = frozenset({"addressed", "invalid_command"})
-
-# The stored react-only note ("[reacted 👍 to bob's message]"), as the model
-# reproduces it in plain text; see _dispatch_assistant_reply.
-_FAKE_REACT_NOTE_RE = re.compile(r"\s*\[(?:reacted|no recent message|deleted my)\b", re.IGNORECASE)
 
 # INFO, not WARNING: the recovery paths (image rewrites, tool calls,
 # guard short-circuits) log at INFO, and at WARNING none of them
@@ -171,39 +93,6 @@ _LOG_LEVEL = logging.INFO
 # Simultaneous outbound LLM calls, across the command path and background work.
 _MAX_CONCURRENT_LLM_CALLS = 16
 _HELP_URL = "https://rdrake.github.io/vibebot/"
-
-# @draw only passes conversation context when the conversation's last activity
-# is this recent, so a draw is grounded in the discussion it follows and not in
-# stale history.
-_DRAW_CONTEXT_MAX_AGE_SECONDS = 60
-
-
-# A message shaped like a question (interrogative opener, or ends in "?"). Used
-# on the chat path to spot a genuine question so a real-world one — asked in a
-# channel whose overlay says "tell the tallest tales, go mental" — gets a
-# straight, true answer instead of invented lore. Deliberately broad on the
-# opener; the canon check (verse_context is None) is what keeps in-world
-# questions ("what have the stinky lads done") out of the factual path.
-_QUESTION_SHAPE_RE = re.compile(
-    r"^\s*(?:who|whos|what|whats|when|where|which|whose|whom|why|how|"
-    r"is|are|was|were|do|does|did|can|could|would|will|should|has|have|had)\b",
-    re.IGNORECASE,
-)
-
-# Chat-overlay replacement for a real-world question with no canon reference.
-# Swapped in for the channel's "tallest tales / go mental" overlay so vibebot
-# answers the actual question (school milk → Margaret Thatcher) instead of
-# fictionalising it. The carve-out lets it still play along when the question is
-# genuinely about the channel's own running characters (which usually trip the
-# canon check anyway, but this covers the odd un-tracked in-joke).
-_FACTUAL_CHAT_OVERLAY = (
-    "The user is asking a real question. Answer it directly, accurately, and "
-    "truthfully from real-world knowledge — the actual answer, concise and "
-    "correct. Do NOT fictionalise it, invent facts, or spin it into a tall tale. "
-    "Only if the question is genuinely about this channel's own running "
-    "characters or in-jokes may you answer in that playful spirit. Stay vibebot "
-    "— never claim to be a user from the channel."
-)
 
 
 class PreflightResult(NamedTuple):
@@ -746,12 +635,6 @@ class LLM(ServerReplies, callbacks.Plugin):
         self.bot_guard = BotGuard(self)
         self.line_ids = LineIds(self)
         self.line_ids.load()
-        # (network, channel) -> (model, time) of the last assistant reply, for
-        # @model. In memory only: a restart forgets it, which @model says.
-        self._served_models: dict[tuple[str, str], tuple[str, float]] = {}
-        # Channels already warned about an empty verseModel (warn once per channel).
-        self._verse_model_warned: set[str] = set()
-
         # Recent addressed dispatches for duplicate suppression:
         # (channel, normalized-text) -> last-seen epoch. Drops relay echoes and
         # double entry-points close together (see
@@ -761,6 +644,8 @@ class LLM(ServerReplies, callbacks.Plugin):
         # Every send from a worker thread goes through this.
         self.delivery = delivery.Delivery(self)
         self._memories = Memories(self)
+        self.turn_log = TurnLog(self)
+        self.answers = Answers(self)
         # Reminders and scheduled LLM tasks: the rows are the schedule, and
         # one wakeup timer fires whatever is due (see agenda.py).
         self.clock = client_clock.ClientClock(self)
@@ -937,7 +822,7 @@ class LLM(ServerReplies, callbacks.Plugin):
 
         - Addressed text (channel message starting with our nick, or any PM
           without the configured command-prefix character) goes to
-          ``_ask_impl``. The Limnoria command dispatcher is suppressed for
+          ``Answers.ask``. The Limnoria command dispatcher is suppressed for
           these by ``inFilter``.
         - Other channel messages flow through the existing
           ``privacyOptInOnly`` capture logic.
@@ -1019,20 +904,8 @@ class LLM(ServerReplies, callbacks.Plugin):
         if self.registryValue("privacyOptInOnly", channel):
             return
 
-        display_nick = msg.nick
-        caller = self._resolve_caller(irc, msg)
-        message_text = text if action_body is None else f"* {display_nick} {action_body}"
-
-        # Store in conversation context for richer follow-up questions
-        # Use display nick for channel context (what the LLM sees) so it
-        # addresses people by their visible IRC name, not their account name.
-        ctx_cfg = self._get_context_config(channel)
-        self.context.add_message(
-            caller.identity.key, channel, Role.USER, message_text, config=ctx_cfg, persist=False
-        )
-        self.context.add_channel_message(
-            channel, display_nick, Role.USER, message_text, config=ctx_cfg
-        )
+        line = text if action_body is None else f"* {msg.nick} {action_body}"
+        self.turn_log.add_chatter(self._resolve_caller(irc, msg), channel, line)
 
     def _will_skip_auto_who(self, irc: callbacks.Irc) -> bool:
         """Return True iff the auto-WHO on channel join should be suppressed.
@@ -1184,18 +1057,6 @@ class LLM(ServerReplies, callbacks.Plugin):
         config = ContextConfig(timeout_minutes=self.registryValue("contextTimeoutMinutes"))
         self.context = ConversationContext(config, db=self.db)
 
-    def _get_context_config(self, channel: str) -> ContextConfig:
-        """Read channel-specific context configuration.
-
-        Args:
-            channel: IRC channel name (passed to ``registryValue``
-                for per-channel overrides)
-
-        Returns:
-            ContextConfig with channel-specific values
-        """
-        return ContextConfig(timeout_minutes=self.registryValue("contextTimeoutMinutes", channel))
-
     @contextlib.contextmanager
     def _allow_concurrent(self):
         """Temporarily release the MetaSynchronized RLock for concurrent commands.
@@ -1259,7 +1120,7 @@ class LLM(ServerReplies, callbacks.Plugin):
 
         When someone says "vibebot draw a cat" or "vibebot what time is it"
         without a command prefix, the chat profile handles everything — general
-        questions AND tool-based operations — via ``_ask_impl`` with the
+        questions AND tool-based operations — via ``Answers.ask`` with the
         ``assistant_completion`` tool loop.
         """
         if not tokens:
@@ -1288,7 +1149,7 @@ class LLM(ServerReplies, callbacks.Plugin):
         self._dispatch_addressed_async(irc, msg, text, preflight, entry_route="invalid_command")
 
     def _route_addressed_to_assistant(self, irc: callbacks.Irc, msg: IrcMsg, text: str) -> None:
-        """Run preflight and dispatch addressed text through ``_ask_impl``."""
+        """Run preflight and dispatch addressed text through ``Answers.ask``."""
         if not ircdb.checkCapability(msg.prefix, "llm.ask"):
             return
         # Bot-loop guard. Wrapped because it runs on every addressed line and
@@ -1311,7 +1172,6 @@ class LLM(ServerReplies, callbacks.Plugin):
         preflight: PreflightResult,
         *,
         entry_route: str,
-        force_roleplay: bool = False,
     ) -> None:
         """Run addressed-text dispatch in a daemon thread so the IRC driver
         thread is freed to flush the typing indicator immediately.
@@ -1337,11 +1197,11 @@ class LLM(ServerReplies, callbacks.Plugin):
         daemon ``SupyThread`` runs the dispatch, the callback returns at once,
         and the driver flushes the typing TAGMSG on its next loop iteration.
         LLM concurrency stays bounded by the ``_llm_executor.permit()`` inside
-        ``_ask_impl`` (identical to the command path), so this unblocks the
+        ``Answers.ask`` (identical to the command path), so this unblocks the
         driver without adding new concurrency.
 
         Deliberately NOT routed through ``_llm_executor.submit``: that worker
-        acquires the concurrency semaphore itself, and ``_ask_impl`` acquires
+        acquires the concurrency semaphore itself, and ``Answers.ask`` acquires
         it again via ``permit()``, so a submitted dispatch would double-acquire
         and deadlock once the pool fills — ``submit`` guards against exactly
         this nesting with ``RecursiveSubmitError``.
@@ -1362,14 +1222,7 @@ class LLM(ServerReplies, callbacks.Plugin):
             if self._llm_executor.closing:
                 return
             try:
-                self._dispatch_with_verse_routing(
-                    irc,
-                    msg,
-                    text,
-                    preflight,
-                    entry_route=entry_route,
-                    force_roleplay=force_roleplay,
-                )
+                self.answers.ask(irc, msg, text, preflight.caller, entry_route=entry_route)
             except Exception:
                 self.log.exception("addressed dispatch failed in worker thread")
 
@@ -1436,403 +1289,6 @@ class LLM(ServerReplies, callbacks.Plugin):
         except KeyError, AttributeError:
             return nick
         return Identity(nick, account or None).key
-
-    def _build_irc_lookup_tool(self, irc: callbacks.Irc, channel: str | None):
-        # Channel history goes to the model's provider, so privacyOptInOnly
-        # keeps it out of the schema entirely.
-        history = channel is not None and not self.registryValue("privacyOptInOnly", channel)
-        return self._lookup.build_tool(irc, channel or "", history=history)
-
-    def _dispatch_assistant_reply(
-        self,
-        irc: callbacks.Irc,
-        msg: IrcMsg,
-        result: AssistantResult,
-        *,
-        caller: Caller,
-        response: str,
-        suppress_reminder_mutations: bool = False,
-    ) -> tuple[str, bool]:
-        """Send the reply for an assistant result.
-
-        Returns ``(response_for_context, delivered)``. When the response is
-        empty (and not suppressed by a successful reminder mutation), the
-        helper emits ``irc.error`` and returns ``(response, False)``; the
-        caller passes ``delivered`` to ``_store_context_and_log_usage``, which
-        books the spend either way and stores history only for a delivery.
-
-        Reminder-mutation suppression (``ask`` only) is checked BEFORE the
-        empty-response error branch; that is the existing behaviour and must
-        be preserved.
-        """
-        nick, channel = caller.identity.key, caller.reply_target
-        if result.model and caller.channel:
-            served = getattr(self, "_served_models", None)
-            if served is None:
-                served = self._served_models = {}
-            served[(network_of(irc), caller.channel.lower())] = (
-                result.model,
-                time.time(),
-            )
-        if suppress_reminder_mutations and result.last_successful_tool in _REMINDER_MUTATION_TOOLS:
-            # Any text is dropped, not just empty text: told it may stay
-            # quiet, gemini narrated the silence instead (2026-09-25:
-            # "An empty response is submitted to stay quiet...").
-            self.log.info(
-                "suppressing post-reminder-mutation reply tool=%s chars=%s %s/%s",
-                result.last_successful_tool,
-                len(result.final_text_after_tools.strip()),
-                channel,
-                nick,
-            )
-            # Nothing goes to IRC — the emoji reaction is the ack — but the
-            # stored turn records that the tool ran, so a follow-up message
-            # does not look like the original request went unanswered. Carry
-            # the tool's own words too: a bare "[reminder set]" says nothing
-            # about what was set or when, and a follow-up that revises the
-            # time ("wait no make it 30s") then has nothing in this user's
-            # history to attach to and binds to whatever else in the channel
-            # mentioned a duration (observed 2026-09-03: it answered about
-            # another user's request).
-            label = REMINDER_MUTATION_CONTEXT_NOTES[result.last_successful_tool]
-            detail = result.last_tool_message.strip()
-            return (f"[{label}: {detail}]" if detail else f"[{label}]"), True
-
-        # verse_storybook delivers its illustrated page link from a background
-        # job, so the assistant's post-tool reply is intentionally empty (see
-        # the short-circuit in assistant_completion). Suppress it silently —
-        # no message, no empty-response error; the async link is the reply.
-        if (
-            result.last_successful_tool == "verse_storybook"
-            and not (result.final_text_after_tools or "").strip()
-        ):
-            self.log.info("suppressing verse_storybook interim reply %s/%s", channel, nick)
-            return response, True
-
-        # A react-only turn (see the short-circuit in assistant_completion):
-        # the emoji is the reply. Nothing goes to IRC, but the stored turn
-        # says what happened, for the same reason the reminder note does.
-        if result.last_successful_tool in SILENT_TOOLS and not (response or "").strip():
-            detail = result.last_tool_message.strip()
-            self.log.info("react-only reply %s/%s: %s", channel, nick, detail)
-            return (f"[{detail}]" if detail else "[reacted]"), True
-
-        # Text shaped like that stored note is the model copying it, not a
-        # reaction: a real one short-circuits above with no text. 2026-10-10
-        # #afternet: grok's react missed and it posted "[reacted 🫡 to Larry's
-        # last message]". Send the ❌ it should have got, and store nothing so
-        # the fake line does not become the next exemplar.
-        if _FAKE_REACT_NOTE_RE.match(response or ""):
-            self.log.warning("fake react note dropped %s/%s: %r", channel, nick, response[:120])
-            self._react(irc, msg, "❌")
-            return response, False
-
-        if not response or not response.strip():
-            self.delivery.error(irc, _("The model returned an empty response. Please try again."))
-            return response, False
-
-        action_text = delivery.extract_action(irc.nick, response)
-        style = "story" if getattr(result, "was_verse", False) else "answer"
-        icons = self._reply_icons(result)
-        lead = f"{icons} " if icons else ""
-        if action_text:
-            self.log.info("sending action to %s/%s", channel, nick)
-            target = caller.reply_target
-            # The CTCP wrapper rides inside the same line budget as the text.
-            # Sent raw, an overlong /me was cut off by the server mid-sentence.
-            action_line = self.delivery.summarized_line(
-                action_text,
-                inline=f"{lead}{action_text}",
-                allowed=self.delivery.line_budget(target, network=irc.network)
-                - len(delivery.ACTION_WRAPPER),
-                target=target,
-                style=style,
-                lead=lead,
-            )
-            action_text = f"{lead}{action_text}"
-            # safeArgument for the same reason as delivery.privmsg: this is a
-            # raw-queue send of model-derived text, and IrcMsg's own CR/LF/NUL
-            # assertion vanishes under python -O. sanitize_output already
-            # removed the CTCP delimiter that safeArgument does NOT cover.
-            if not self.delivery.queue(
-                irc, ircmsgs.action(target, ircutils.safeArgument(action_line))
-            ):
-                return response, False
-            return f"* {irc.nick} {action_text}", True
-
-        self.log.info("replying to %s/%s", channel, nick)
-        # Verse scenes that overflow to a paste render with the storybook
-        # parchment theme — they're stories, not Q&A answers.
-        if not self.delivery.long_reply(
-            irc, msg, response, prefixNick=False, style=style, icons=icons
-        ):
-            return response, False
-        return response, True
-
-    def _reply_and_book(
-        self,
-        irc: callbacks.Irc,
-        msg: IrcMsg,
-        result: AssistantResult,
-        *,
-        caller: Caller,
-        command: str,
-        text: str,
-        response: str,
-        suppress_reminder_mutations: bool = False,
-    ) -> None:
-        """Send an assistant turn's reply, then book it.
-
-        The turn is billed before anything is sent, so a send that raises
-        still books its row (as undelivered) before the exception goes on.
-        """
-        try:
-            response, delivered = self._dispatch_assistant_reply(
-                irc,
-                msg,
-                result,
-                caller=caller,
-                response=response,
-                suppress_reminder_mutations=suppress_reminder_mutations,
-            )
-        except Exception:
-            try:
-                self._store_context_and_log_usage(
-                    caller,
-                    command,
-                    text,
-                    response,
-                    result,
-                    irc,
-                    delivered=False,
-                )
-            except Exception:
-                self.log.exception("%s usage log failed after a failed reply", command)
-            raise
-        self._store_context_and_log_usage(
-            caller,
-            command,
-            text,
-            response,
-            result,
-            irc,
-            delivered=delivered,
-        )
-
-    def _build_request_context(
-        self,
-        irc: callbacks.Irc,
-        msg: IrcMsg,
-        preflight: PreflightResult,
-        *,
-        entry_route: str,
-        profile: str,
-    ) -> AssistantRequestContext:
-        """Normalize route metadata into a shared assistant request context."""
-        capabilities = frozenset(
-            capability
-            for capability in _REQUEST_CONTEXT_CAPABILITIES
-            if ircdb.checkCapability(msg.prefix, capability)
-        )
-        return AssistantRequestContext(
-            entry_route=entry_route,
-            profile=profile,
-            caller=preflight.caller,
-            is_owner="owner" in capabilities,
-            capabilities=capabilities,
-        )
-
-    def _verse_grounded_overlay(self, profile: str, channel: str, verse_context: str) -> str:
-        """Lore block layered onto a profile's channel overlay, for the overlay slot.
-
-        ``system_prompt=`` on an assistant_completion is the personality-overlay
-        slot; the profile's framework prompt and tools are still added
-        downstream by assistant_completion. So a media planner that wants its
-        request grounded in canon puts the facts-only block here, on top of
-        whatever overlay the channel configures for that profile.
-
-        The media profiles currently set ``overlay_setting=None`` — they build
-        their system prompt without reading a channel key — and ``None`` is not
-        a registry name: passing it to registryValue raises TypeError inside
-        Limnoria's own ``registry.split``. Hence the guard rather than a
-        straight lookup, so this keeps working whichever way a profile is
-        configured.
-        """
-        overlay_key = PROFILES[profile].overlay_setting
-        overlay = self.registryValue(overlay_key, channel) if overlay_key else ""
-        return "\n\n".join(p for p in [overlay, verse_context] if p)
-
-    def _subject_dossier_for(self, nick: str, channel: str, text: str) -> str | None:
-        """Appearance facts for the real subjects ``text`` names, or None.
-
-        The research half of the media planners' grounding, and the sibling of
-        ``_verse_context_for``: canon covers what the channel invented, this
-        covers what the world already contains. Best-effort in the same way — a
-        failure here costs the request its detail, never its render, so every
-        exit that is not "facts to inject" returns None and says nothing to the
-        channel.
-
-        Books its own usage row. The pre-stage runs on a different model from
-        the planner it feeds (gemini and grok respectively, in this
-        deployment), so folding its spend into the planner's row would file one
-        provider's tokens under the other's name. A call that cost nothing gets
-        no row: an exception is already in the log and a zero row only
-        pollutes the spend table.
-
-        Caller's contract: this makes a blocking LLM call, so wrap it in
-        ``with self._allow_concurrent(), self._llm_executor.permit():``.
-        """
-        from .prompts import SUBJECT_DOSSIER_BLOCK_FOOTER, SUBJECT_DOSSIER_BLOCK_HEADER
-
-        try:
-            dossier = research_subjects(self.llm_service, text, channel=channel)
-        except Exception:
-            self.log.exception("subject research failed (non-fatal) channel=%s", channel)
-            return None
-        if dossier.prompt_tokens or dossier.completion_tokens or dossier.cost:
-            self.db.log_usage(
-                nick,
-                channel,
-                "dossier",
-                dossier.model,
-                dossier.prompt_tokens,
-                dossier.completion_tokens,
-                dossier.cost,
-                prompt=text,
-            )
-        if not dossier.text:
-            return None
-        return "\n".join([SUBJECT_DOSSIER_BLOCK_HEADER, dossier.text, SUBJECT_DOSSIER_BLOCK_FOOTER])
-
-    @staticmethod
-    def _looks_like_question(text: str) -> bool:
-        """True when the message reads as a question (interrogative opener or a
-        trailing '?'). Used to route a real-world question to a straight,
-        truthful answer instead of the channel's tall-tale voice — see the
-        chat-path use of ``_FACTUAL_CHAT_OVERLAY``.
-        """
-        t = (text or "").strip()
-        if not t:
-            return False
-        return bool(_QUESTION_SHAPE_RE.match(t)) or t.endswith("?")
-
-    # --- Slice 3: sticky @rp roleplay sessions -----------------------------
-
-    def _draw_for_assistant(
-        self, irc: callbacks.Irc, msg: IrcMsg, prompt: str, *, aspect: str | None = None
-    ) -> ToolCallbackResult:
-        """Generate an image for the generate_image tool.
-
-        The documented rule is that leaf tool handlers do not log usage —
-        ``_store_context_and_log_usage`` writes one row for the turn. This is
-        the exception, and the reason is that a usage row records exactly ONE
-        model. Every other leaf spends on a text model close enough to the
-        caller's that folding the cost in loses nothing worth having; this one
-        spends on the image model, and folding it in files image spend under
-        whatever chat model happened to answer.
-
-        That is not hypothetical. Since 2026-04-11, when @draw was converted to
-        run through assistant_completion like everything else, EVERY path to an
-        image has gone through this callback — so from that date no row in the
-        usage table attributed image spend correctly, and `GROUP BY model` read
-        as if the bot had stopped generating images. Storybook already solved it
-        the same way, logging its own row from the background job.
-
-        So: one row per turn from the wrapper for the text, one row per image
-        from here, each naming the model that actually spent.
-        """
-        from .assistant import ToolCallbackResult as _ToolCallbackResult
-
-        result = self.llm_service.artist.draw(prompt, irc=irc, msg=msg, aspect=aspect)
-        self._log_image_usage(msg, prompt, result)
-        return _ToolCallbackResult(
-            not bool(result.error),
-            result.content,
-            reworded=result.rewritten_prompt is not None,
-        )
-
-    def _log_image_usage(self, msg: IrcMsg, prompt: str, result: ImageResult) -> None:
-        """Write one usage row per provider call, under the image model.
-
-        Usually that is one row. It is more when the safety-rewrite loop ran:
-        each refusal it recovered from was a real, usually billed, call to the
-        provider, and folding those into the delivered row hides both the
-        refusal and the prompt that caused it. ``blocked_attempts`` carries them
-        out, deliberately holding back the refusal that IS the returned result
-        (a draw that ran out of rewrites) so that call is not booked twice.
-
-        The bill is split, not duplicated: ``result.cost`` already includes
-        every attempt, so the blocked rows take their share and the final row
-        takes the remainder — which is where the rewriter's own text spend
-        stays, under the image model, since the row names one model and the
-        image is the one worth naming.
-
-        Skips silently when nothing was spent and nothing was refused — a prompt
-        rejected by ``validate_prompt`` or a missing API key never reaches the
-        provider, and a zero row would only dilute the averages. A refusal that
-        the provider did not charge for is not that: it reached the provider, so
-        it gets its row. Never raises: an accounting write must not be able to
-        sink a picture the user is waiting for.
-        """
-        blocked = result.blocked_attempts
-        final_cost = max(0.0, result.cost - sum(attempt.cost for attempt in blocked))
-        if not (blocked or result.cost or result.prompt_tokens or result.completion_tokens):
-            return
-        try:
-            if result.error is None:
-                status = "success"
-            elif self._is_content_blocked_error(result.error):
-                status = "content_blocked"
-            else:
-                status = "error"
-            where = Caller.from_msg(msg)
-            nick, channel = where.identity.raw_nick, where.reply_target
-            for attempt in blocked:
-                self.db.log_usage(
-                    nick,
-                    channel,
-                    _IMAGE_USAGE_COMMAND,
-                    result.model,
-                    0,
-                    0,
-                    attempt.cost,
-                    prompt=attempt.prompt[:200],
-                    status="content_blocked",
-                    error_detail=attempt.reason[:200],
-                )
-            self.db.log_usage(
-                nick,
-                channel,
-                _IMAGE_USAGE_COMMAND,
-                result.model,
-                result.prompt_tokens,
-                result.completion_tokens,
-                final_cost,
-                prompt=prompt[:200],
-                status=status,
-                error_detail=(result.error or "")[:200],
-            )
-        except Exception:
-            self.log.exception("image usage logging failed")
-
-    @staticmethod
-    def _reply_icons(result: AssistantResult) -> str:
-        """One icon per signal the turn raised, space-joined; "" for none.
-
-        Several can apply at once — an advised, grounded answer that also
-        drew a reworded image — so they chain rather than choosing. Order is
-        fixed so the same turn always renders the same way.
-        """
-        icons = []
-        if getattr(result, "advisor_used", False):
-            icons.append(ADVISOR_ICON)
-        if getattr(result, "grounding_used", False):
-            icons.append(GROUNDING_ICON)
-        if getattr(result, "live_data_used", False):
-            icons.append(LIVE_DATA_ICON)
-        if getattr(result, "image_reworded", False):
-            icons.append(REWORDED_ICON)
-        return " ".join(icons)
 
     def _resolve_caller(self, irc: callbacks.Irc, msg: IrcMsg) -> Caller:
         """Resolve the sender of ``msg`` to a :class:`Caller`.
@@ -1927,37 +1383,6 @@ class LLM(ServerReplies, callbacks.Plugin):
         return PreflightResult(blocked=True, caller=caller)
 
     @staticmethod
-    def _is_content_blocked_error(error: str | None) -> bool:
-        """Return True if an error string indicates a content safety block.
-
-        Checks for common keywords that LLM providers use when content
-        is rejected for safety/moderation reasons.
-
-        Args:
-            error: Error message string from the LLM service, or None.
-
-        Returns:
-            True if the error looks like a content safety block.
-        """
-        if not error:
-            return False
-        lower = error.lower()
-        # Phrase-level matching: a bare "content" substring also matches
-        # "content-length mismatch" / "unsupported content type" and skewed
-        # the usage-status analytics toward content_blocked.
-        phrases = (
-            "content policy",
-            "content blocked",
-            "content_blocked",
-            "content filter",
-            "content management policy",
-            "moderation",
-            "safety",
-            "blocked",
-        )
-        return any(p in lower for p in phrases)
-
-    @staticmethod
     def _month_start_ts() -> float:
         """Return the UNIX timestamp for midnight UTC on the 1st of the current month."""
         return (
@@ -1976,133 +1401,6 @@ class LLM(ServerReplies, callbacks.Plugin):
         if msg.time == 0:
             return False  # No timestamp = live message (not ZNC playback)
         return msg.time < self.startup_time
-
-    def _gather_history(
-        self,
-        caller: Caller,
-        *,
-        max_age_seconds: int | None = None,
-    ) -> tuple[list[dict[str, str]], list[dict[str, str]]]:
-        """Return (personal_history, channel_history) for ``caller``.
-
-        Personal history is the caller's own thread, keyed on their storage
-        key at their reply target. Channel history is the channel's shared
-        buffer, which a private message does not have: a PM caller always
-        gets ``[]``, so no one's PM can surface in another request, even
-        under a nick the earlier sender has since given up.
-
-        A ``max_age_seconds`` filters stale conversations at the context
-        layer.
-        """
-        nick, channel = caller.identity.key, caller.reply_target
-        ctx_cfg = self._get_context_config(channel)
-        history = self.context.get_messages(
-            nick, channel, config=ctx_cfg, max_age_seconds=max_age_seconds
-        )
-        if caller.channel is None:
-            return history, []
-        # The shared buffer labels lines with the nick people see, not the key.
-        channel_history = self.context.get_channel_messages(
-            caller.channel,
-            exclude_nick=caller.identity.raw_nick,
-            config=ctx_cfg,
-            max_age_seconds=max_age_seconds,
-        )
-        return history, channel_history
-
-    def _usage_status(self, result: AssistantResult, *, delivered: bool) -> tuple[str, str]:
-        """``(status, error_detail)`` for an assistant turn's usage row.
-
-        ``timeout`` for a call that timed out, then
-        ``content_blocked`` / ``error`` from ``result.error``. A turn with no
-        error that still delivered nothing is an ``error`` too: it was billed
-        and the user got nothing for it.
-        """
-        detail = (result.error or "")[:200]
-        # ``is True``, so a test's MagicMock result can't read as a timeout.
-        if result.timed_out is True:
-            return "timeout", detail
-        if result.error is not None:
-            if self._is_content_blocked_error(result.error):
-                return "content_blocked", detail
-            return "error", detail
-        if not delivered:
-            return "error", "not delivered"
-        return "success", ""
-
-    def _store_context_and_log_usage(
-        self,
-        caller: Caller,
-        command: str,
-        text: str,
-        response: str,
-        result: AssistantResult,
-        irc: callbacks.Irc,
-        *,
-        delivered: bool = True,
-    ) -> None:
-        """Log API usage for a command, and store the turn if it was delivered.
-
-        Shared between all commands (ask, code, draw).
-
-        The usage row is written whether or not anything reached IRC: the
-        provider billed the turn either way, and a turn that spent and then
-        delivered nothing (an echo after the retry, an empty reply, a failed
-        send) used to vanish from the ledger. History is written only for a
-        delivered reply with no error.
-
-        History and the usage row go under the caller's storage key and
-        reply target; background memory extraction runs only for a
-        personal key.
-
-        Args:
-            caller: Who asked, and where
-            command: Command name ("ask" or "draw")
-            text: Original user input
-            response: Text to store in context (e.g. LLM response or
-                ``"[Generated image: <url>]"``)
-            result: Result with usage metadata
-            irc: IRC connection instance
-            delivered: Whether the reply reached IRC (the second value
-                ``_dispatch_assistant_reply`` returns).
-        """
-        nick, channel = caller.identity.key, caller.reply_target
-        stored = delivered and result.error is None
-        if stored:
-            ctx_cfg = self._get_context_config(channel)
-            self.context.add_message(nick, channel, Role.USER, text, config=ctx_cfg)
-            self.context.add_message(nick, channel, Role.ASSISTANT, response, config=ctx_cfg)
-            # The shared buffer is the channel's; a PM never writes to it
-            # (see _gather_history).
-            if caller.channel is not None:
-                shared = caller.channel
-                self.context.add_channel_message(
-                    shared, caller.identity.raw_nick, Role.USER, text, config=ctx_cfg
-                )
-                self.context.add_channel_message(
-                    shared, irc.nick, Role.ASSISTANT, response, config=ctx_cfg
-                )
-
-        status, error_detail = self._usage_status(result, delivered=delivered)
-        self.db.log_usage(
-            nick,
-            channel,
-            command,
-            result.model,
-            result.prompt_tokens,
-            result.completion_tokens,
-            result.cost,
-            prompt=text,
-            status=status,
-            error_detail=error_detail,
-        )
-
-        # Schedule background memory extraction for eligible commands. Only for
-        # a personal key: memories are read by it alone, so a nick-keyed fact
-        # is a wasted LLM call (and could land on someone else's account key).
-        personal_key = caller.identity.personal_key
-        if command in _MEMORY_COMMANDS and stored and personal_key:
-            self._memories.learn(personal_key, channel, text, result.content)
 
     def ask(
         self,
@@ -2135,7 +1433,7 @@ class LLM(ServerReplies, callbacks.Plugin):
         if pf.blocked:
             return
 
-        self._dispatch_with_verse_routing(irc, msg, text, pf, entry_route="ask")
+        self.answers.ask(irc, msg, text, pf.caller, entry_route="ask")
 
     ask = wrap(ask, [("checkCapability", "llm.ask"), "text"])
 
@@ -2184,417 +1482,9 @@ class LLM(ServerReplies, callbacks.Plugin):
             else:
                 irc.reply("Roleplay mode off — back to normal chat.", prefixNick=False)
             return
-        self._dispatch_with_verse_routing(
-            irc, msg, text, pf, entry_route="rp_command", force_roleplay=True
-        )
+        self.answers.ask(irc, msg, text, pf.caller, entry_route="rp_command", roleplay=True)
 
     rp = wrap(rp, [("checkCapability", "llm.verse"), "text"])
-
-    def _dispatch_with_verse_routing(
-        self,
-        irc: callbacks.Irc,
-        msg: IrcMsg,
-        text: str,
-        preflight: PreflightResult,
-        *,
-        entry_route: str,
-        force_roleplay: bool = False,
-    ) -> None:
-        """Look up a VerseRoute for the (channel, nick, account, text) and
-        dispatch to ``_ask_impl`` with the verse overrides applied when one
-        matches; otherwise fall through to the chat path. Used from every
-        call site that turns user-addressed text into an assistant request
-        (the explicit ``@ask`` command, ``invalidCommand`` for bare
-        ``vibebot foo`` text, and ``_route_addressed_to_assistant`` for
-        nick-comma-prefixed text). Without this on every entry point a
-        verse-enabled channel still falls back to the chat profile for any
-        message that isn't routed through ``@ask``, so verse_record never
-        fires and the canon goes unrecorded.
-
-        ``force_roleplay`` (the @rp command) enters verse roleplay mode
-        explicitly; sticky @rp and the ambient-prose promotion below set it for
-        a turn too. Otherwise a canon mention only injects facts into the chat
-        turn (``verse_context`` below) — it no longer arms roleplay."""
-        # Fire the typing indicator the moment we know preflight passed —
-        # before any DB work (verse route lookup, history fetch, memory
-        # fetch, executor permit acquisition). Otherwise the user waits
-        # several seconds before "is composing" appears.
-        caller = preflight.caller
-        channel = caller.reply_target
-        stop_typing = self.llm_service._begin_typing(irc, msg)
-        try:
-            # Sticky @rp promotes ambient "just talk" messages to
-            # roleplay turns while a session is live (explicit @ask/@rp untouched).
-            if (
-                not force_roleplay
-                and entry_route in _AMBIENT_ENTRY_ROUTES
-                and self._verse.roleplay_active(caller)
-            ):
-                force_roleplay = True
-            # OOC opt-out (((like this)) or a leading //) means "skip the verse
-            # engine for this message". route_for enforces that for
-            # roleplay, but the two ambient OUTPUT paths below run before/around
-            # it, so they have to honour the marker themselves — otherwise
-            # `// illustrate the lads` still spends a whole storybook. Gated on
-            # verseEnabled because these markers only carry OOC meaning on a
-            # verse channel; elsewhere they are ordinary text.
-            # Verse is per channel: a PM has no verse store to read or grow.
-            verse_enabled = not caller.is_private and self.registryValue("verseEnabled", channel)
-            ooc = bool(verse_enabled and is_ooc(text))
-            # Prose-first ambient story, the DEFAULT for a canon mention: any
-            # message that references canon becomes a multi-paragraph INLINE
-            # tale in the avatar's voice (the verse completion) — no image,
-            # questions included. One-shot: this promotes only THIS turn; it
-            # does not arm sticky @rp. Only an explicit draw/illustrate request
-            # keeps its own path (image / storybook), both canon-grounded.
-            if (
-                not force_roleplay
-                and not ooc
-                and entry_route in _AMBIENT_ENTRY_ROUTES
-                and self._verse.wants_inline_story(caller, text)
-            ):
-                force_roleplay = True
-            route = self._verse.route_for(
-                channel,
-                caller.identity.raw_nick,
-                caller.identity.account,
-                text,
-                msg.prefix,
-                force_roleplay=force_roleplay,
-            )
-            if route is None:
-                # Strip the OOC marker so the chat model receives a clean prompt
-                # instead of the literal ((...)) / //.
-                if ooc:
-                    text = strip_ooc(text)
-                # Explicit "illustrate"/comic mention → grounded illustrated
-                # STORYBOOK (an image page). Only for "just talk" turns (not
-                # @ask/@rp) that ask to be illustrated, reference canon, are not
-                # OOC-opted-out, and pass the @story spend gates. Every other
-                # canon mention became an inline prose tale above
-                # (force_roleplay); a draw request returns None here and falls
-                # through to chat (drawn), still verse-grounded.
-                if verse_enabled and not ooc and entry_route in _AMBIENT_ENTRY_ROUTES:
-                    brief = self._storybooks.ambient_brief(msg, caller, text)
-                    if brief is not None:
-                        persona = self._verse.persona(caller.identity)
-                        self._storybooks.submit(
-                            caller=caller,
-                            persona=persona,
-                            brief=brief,
-                            max_images=int(
-                                self.registryValue("verseStorybookMaxImages", channel) or 3
-                            ),
-                        )
-                        return
-                # Verse-enabled channel + non-opted-in speaker: advertise the
-                # verse tool *schemas* anyway so the channel's tool surface is
-                # byte-identical across all speakers. Invocations land on
-                # denial handlers (see ``_ask_impl``). Without this branch the
-                # tools list flips between roughly 15 and 23 entries depending
-                # on opt-in state, which fragments xAI's automatic prompt
-                # cache per-user instead of per-channel.
-                if verse_enabled:
-                    verse_specs = self._verse.tool_specs(channel)
-                    verse_context = self._verse.context_for(preflight.caller, text, for_chat=True)
-                    # A real-world question with NO canon reference (verse_context
-                    # is None) is a genuine ask, not a story cue — answer it
-                    # straight instead of letting the "tell the tallest tales"
-                    # overlay fictionalise it (e.g. "who got rid of school milk"
-                    # → Margaret Thatcher, not invented Stinky Lads lore). A
-                    # question that DOES pull canon keeps the in-world voice.
-                    overlay_override = (
-                        _FACTUAL_CHAT_OVERLAY
-                        if verse_context is None and self._looks_like_question(text)
-                        else None
-                    )
-                    self._ask_impl(
-                        irc,
-                        msg,
-                        text,
-                        preflight,
-                        entry_route=entry_route,
-                        extra_tools_override=verse_specs,
-                        verse_context=verse_context,
-                        verse_record_handler=self._verse.chat_record_handler(caller),
-                        overlay_override=overlay_override,
-                    )
-                    return
-                self._ask_impl(irc, msg, text, preflight, entry_route=entry_route)
-                return
-            # Per-channel verse model override. Empty string falls back to
-            # assistantModel inside ``_ask_impl``. Useful when the channel's
-            # assistantModel is a reasoning model that hard-caps verse output
-            # at ~120 visible tokens regardless of prompt — point ``verseModel``
-            # at a non-reasoning model (e.g. gemini-flash-latest) for richer
-            # long-form scenes without affecting chat-mode behavior.
-            verse_model = self.registryValue("verseModel", channel) or None
-            if verse_model is None and channel not in self._verse_model_warned:
-                self._verse_model_warned.add(channel)
-                self.log.warning(
-                    "verse turn on channel=%s has empty verseModel; falling back to "
-                    "assistantModel — set a non-reasoning verseModel or verse prose may be "
-                    "cratered by a reasoning model",
-                    channel,
-                )
-            self._ask_impl(
-                irc,
-                msg,
-                text,
-                preflight,
-                entry_route=entry_route,
-                system_prompt_override=route.system_prompt,
-                extra_tools_override=route.tools,
-                profile_override=PROFILE_VERSE,
-                verse_route=route,
-                model_override=verse_model,
-            )
-        finally:
-            stop_typing()
-
-    def _ask_impl(
-        self,
-        irc: callbacks.Irc,
-        msg: IrcMsg,
-        text: str,
-        pf: PreflightResult,
-        *,
-        entry_route: str = "ask",
-        system_prompt_override: str | None = None,
-        extra_tools_override: list[dict] | None = None,
-        profile_override: str | None = None,
-        verse_route: VerseRoute | None = None,
-        model_override: str | None = None,
-        verse_context: str | None = None,
-        verse_record_handler: Callable[[dict], _VerseToolResult] | None = None,
-        overlay_override: str | None = None,
-    ) -> None:
-        """Core ask logic, separated so invalidCommand can reuse without double-preflight.
-
-        Optional keyword-only overrides for verse routing (C7c/C7d):
-        - ``system_prompt_override``: when set, replaces the normal
-          ``assistantSystemPrompt`` personality overlay entirely.
-        - ``extra_tools_override``: tool specs appended to the profile tool list.
-        - ``profile_override``: when set, overrides the profile selection
-          (e.g. PROFILE_VERSE to bypass the token cap).
-        - ``verse_route``: when set, verse tool handlers are built and merged
-          into extra_handlers so the assistant loop can dispatch them (C7d).
-        - ``verse_context``: facts-only canon block appended to the chat overlay
-          (retrieval side of the canon layer). ADDITIVE — unlike
-          ``system_prompt_override`` it keeps the personality overlay and layers
-          reference lore after it, so a normal answer is grounded in canon
-          without assuming the avatar persona.
-        - ``overlay_override``: REPLACES the channel ``assistantSystemPrompt``
-          personality overlay (e.g. swap a "tell the tallest tales" overlay for
-          ``_FACTUAL_CHAT_OVERLAY`` so a real-world question gets a straight
-          answer, not invented lore). Distinct from ``system_prompt_override``,
-          which APPENDS a verse scene to the overlay; here we substitute it.
-        """
-        caller = pf.caller
-        nick, channel = caller.identity.key, caller.reply_target
-        effective_profile = profile_override or PROFILE_CHAT
-        request_context = self._build_request_context(
-            irc,
-            msg,
-            pf,
-            entry_route=entry_route,
-            profile=effective_profile,
-        )
-
-        with self._trace_request("ask", nick, channel):
-            # Detect images for vision
-            images = self.llm_service.detect_images(text)
-
-            history, channel_history = self._gather_history(caller)
-
-            # Personal data: read only through the personal key.
-            personal_key = caller.identity.personal_key
-            memories = self._memories.facts(personal_key) if personal_key else []
-            user_instruction = self.db.get_instruction(personal_key) if personal_key else None
-
-            # Personality overlay assembly.
-            #
-            # Default (chat): channel ``assistantSystemPrompt``, optionally
-            # prefixed with the user's persistent @instruct. The structural
-            # framework (plain-text rules, tool-behavior rules) is layered in
-            # by ``assistant_completion``.
-            #
-            # Verse: the override is just avatar identity + scene + recent
-            # canon. Empirically dropping the channel's ``assistantSystemPrompt``
-            # ("tell the tallest tales", "go mental") here cratered output
-            # length on #afternet — grok happily produced 600+ tokens in chat
-            # under the same model with that overlay, but only ~150 tokens in
-            # verse without it. The energy/length pump comes from the
-            # personality overlay, not the framework. So we PREPEND the
-            # channel overlay (and @instruct) to the verse scene context;
-            # the framework's verse-mode rules still apply on top.
-            # The user's @instruct rides as user-role data (passed as
-            # user_instruction below), NOT prepended to the system overlay —
-            # a user request must not pose as system/developer authority. The
-            # channel overlay (ask_prompt) and verse override are unchanged, so
-            # the verse energy/length pump is preserved.
-            ask_prompt = self.registryValue(PROFILES[effective_profile].overlay_setting, channel)
-            # A real-world question with no canon reference: substitute the
-            # channel personality overlay ("tell the tallest tales, go mental")
-            # with a factual one so the answer is true, not invented lore. Never
-            # combined with a verse scene (system_prompt_override), which is a
-            # roleplay turn — this is the plain chat path only.
-            if overlay_override is not None:
-                ask_prompt = overlay_override
-            if system_prompt_override is not None:
-                parts: list[str] = []
-                if ask_prompt:
-                    parts.append(ask_prompt)
-                parts.append(system_prompt_override)
-                effective_prompt = "\n\n".join(parts)
-            else:
-                effective_prompt = ask_prompt
-            # Retrieval side of the canon layer: append facts-only lore AFTER the
-            # personality overlay (never replacing it), so a canon mention grounds
-            # a normal chat answer without the roleplay persona. Off on roleplay
-            # turns (system_prompt_override already carries the full scene).
-            if verse_context and system_prompt_override is None:
-                effective_prompt = "\n\n".join(p for p in [effective_prompt, verse_context] if p)
-
-            with self._allow_concurrent(), self._llm_executor.permit():
-                request_text = text
-                if images:
-                    # Clean prompt by removing image URLs
-                    for img in images:
-                        request_text = request_text.replace(img, "").strip()
-
-                bridge_trace: list = []
-                bridge = limnoria_bridge.build_tools(self, irc, msg, channel, trace=bridge_trace)
-                bridge_debug = bool(
-                    bridge[0] and self.registryValue("bridgeDebugInChannel", channel)
-                )
-                # Every speaker is offered the same tools, whoever may use
-                # them, so the channel's cached prompt prefix stays the same.
-                bridge_schemas: list[dict] = []
-                bridge_handlers: dict = {}
-                for extra_schemas, extra_handlers in (
-                    bridge,
-                    self._build_irc_lookup_tool(irc, caller.channel),
-                    message_tools.build(self, irc, msg, caller),
-                    self._sign_on_watches.build_tool(irc, caller),
-                    self._bot_avatar.build_tool(irc, msg),
-                    self._memes.build_tool(caller),
-                    self._aurora.build(),
-                    weather_tools.build(self._weather, self.log),
-                ):
-                    bridge_schemas += extra_schemas
-                    bridge_handlers |= extra_handlers
-                # Combine bridge tools with any verse tools from the route.
-                bridge_list = bridge_schemas
-                verse_list = list(extra_tools_override) if extra_tools_override else []
-                extra_tools = (bridge_list + verse_list) or None
-
-                # C7d: merge verse handlers into extra_handlers so the
-                # assistant_completion loop can dispatch verse tool calls
-                # in-flight rather than passing them to the generic executor.
-                #
-                # When verse tool *schemas* are advertised on a verse-enabled
-                # channel but the caller hasn't opted in (verse_route is None
-                # while extra_tools_override carries verse specs), wire denial
-                # handlers so the model gets a clean rejection. Advertising
-                # the same tool surface to every speaker keeps the channel's
-                # cacheable prefix byte-stable across opted-in/non-opted-in
-                # users — the cohort split that was costing prompt-cache hits.
-                if verse_route is not None:
-                    verse_handlers = self._verse.handlers_for(verse_route)
-                    combined_handlers: dict | None = {
-                        **bridge_handlers,
-                        **verse_handlers,
-                    }
-                    # verse_edit (gated): overlay a live handler bound to the
-                    # TRIGGERING user's prefix so the llm.verse.edit capability
-                    # check reflects who drove this turn, not the channel's
-                    # active avatar. The tool spec is always advertised on a
-                    # verse route (make_verse_tool_specs), so the handler must
-                    # always be present here — an unauthorized caller is refused
-                    # inside dispatch_verse_edit, not by withholding the tool.
-                    combined_handlers["verse_edit"] = self._verse.edit_handler(
-                        msg=msg,
-                        store=verse_route.store,
-                        account=caller.identity.account,
-                    )
-                    # Storybook tool (gated): overlay a live handler that can
-                    # capture irc/msg/channel/account/persona. Only wired
-                    # when the per-channel flag is on; otherwise the spec isn't
-                    # advertised and this key is never reached. The persona is
-                    # the clean character voice (NOT the system_prompt overlay).
-                    if self.registryValue("verseStorybookEnabled", channel):
-                        persona = self._verse.persona(caller.identity)
-                        combined_handlers["verse_storybook"] = self._storybooks.tool_handler(
-                            msg=msg,
-                            caller=caller,
-                            persona=persona,
-                        )
-                elif verse_list:
-                    denial_handlers = make_verse_denial_handlers(verse_list)
-                    combined_handlers = {
-                        **bridge_handlers,
-                        **denial_handlers,
-                    }
-                    # Slice 2: overlay a LIVE verse_record over its denial handler
-                    # so an opted-in avatar's ordinary chat turn can save canon
-                    # (gated by verseChatRecordEnabled; None otherwise). All other
-                    # verse tools stay denied on the chat path — only recording is
-                    # freed, not the roleplay actions.
-                    if verse_record_handler is not None:
-                        combined_handlers["verse_record"] = verse_record_handler
-                else:
-                    combined_handlers = bridge_handlers
-
-                # Typing keepalive is started in
-                # ``_dispatch_with_verse_routing`` so it covers the verse
-                # route lookup and history/memory fetches that run before
-                # this point. ``manage_typing=False`` keeps the
-                # service-level layer from clobbering it.
-                result = self.llm_service.assistant_completion(
-                    request_text,
-                    **request_context.completion_kwargs(),
-                    db=self.db,
-                    context=self.context,
-                    bot_nick=irc.nick,
-                    images=images,
-                    history=history,
-                    channel_history=channel_history,
-                    irc=irc,
-                    msg=msg,
-                    memories=memories,
-                    user_instruction=user_instruction,
-                    system_prompt=effective_prompt,
-                    model_override=model_override,
-                    search_fn=lambda q: self.llm_service.search_completion(q, channel=channel),
-                    fetch_fn=lambda u: self.llm_service.url_completion(u, channel=channel),
-                    draw_fn=lambda p, **kw: self._draw_for_assistant(irc, msg, p, **kw),
-                    cleanup_fn=lambda n: self._memories.tidy(n, channel),
-                    extra_tools=extra_tools,
-                    extra_handlers=combined_handlers,
-                    manage_typing=False,
-                    exclude_tools=self._pending_task_excludes(channel),
-                    **self.reminders.tool_callbacks(caller=caller, irc=irc, msg=msg),
-                )
-
-                response = result.content
-
-                # Optional in-channel debug footer listing bridge tool calls.
-                if bridge_debug and bridge_trace:
-                    footer = limnoria_bridge.debug_footer(bridge_trace)
-                    if footer:
-                        response = f"{response}\n{footer}" if response else footer
-
-                self._reply_and_book(
-                    irc,
-                    msg,
-                    result,
-                    caller=caller,
-                    command="ask",
-                    text=text,
-                    response=response,
-                    suppress_reminder_mutations=True,
-                )
 
     def draw(
         self,
@@ -2628,79 +1518,7 @@ class LLM(ServerReplies, callbacks.Plugin):
         )
         if pf.blocked:
             return
-        caller = pf.caller
-        nick, channel = caller.identity.key, caller.reply_target
-
-        # Typing fires immediately after preflight so users see "is composing"
-        # before the subject-research call / history fetch / executor permit /
-        # image generation latency stack up. The overlay assembly sits inside
-        # the try for that reason: @draw has nothing to hide a research round
-        # trip behind, so the indicator goes up first.
-        stop_typing = self.llm_service._begin_typing(irc, msg)
-        try:
-            # Verse grounding: if the prompt references canon, layer the
-            # facts-only lore block onto the draw overlay (personality-overlay
-            # slot; the draw framework/tools are still added downstream by
-            # assistant_completion) so "@draw the stinky lads" depicts the
-            # canon cast, not literal words.
-            overlay_parts: list[str] = []
-            verse_ctx = self._verse.context_for(pf.caller, text)
-            if verse_ctx:
-                overlay_parts.append(self._verse_grounded_overlay(PROFILE_DRAW, channel, verse_ctx))
-            # Subject research: canon covers what the channel invented, this
-            # covers what the world already contains. Second, so canon is
-            # stated first — the block itself says canon wins on overlap.
-            with self._allow_concurrent(), self._llm_executor.permit():
-                dossier_block = self._subject_dossier_for(nick, channel, text)
-            if dossier_block:
-                overlay_parts.append(dossier_block)
-            # None when nothing is referenced and nobody real is named → the
-            # default draw prompt, unchanged.
-            draw_system_prompt = "\n\n".join(overlay_parts) or None
-
-            request_context = self._build_request_context(
-                irc,
-                msg,
-                pf,
-                entry_route=PROFILE_DRAW,
-                profile=PROFILE_DRAW,
-            )
-
-            with self._trace_request("draw", nick, channel):
-                history, channel_history = self._gather_history(
-                    caller,
-                    max_age_seconds=_DRAW_CONTEXT_MAX_AGE_SECONDS,
-                )
-
-                with self._allow_concurrent(), self._llm_executor.permit():
-                    result = self.llm_service.assistant_completion(
-                        text,
-                        **request_context.completion_kwargs(),
-                        db=self.db,
-                        context=self.context,
-                        bot_nick=irc.nick,
-                        history=history,
-                        channel_history=channel_history,
-                        irc=irc,
-                        msg=msg,
-                        memories=[],
-                        system_prompt=draw_system_prompt,
-                        draw_fn=lambda p, **kw: self._draw_for_assistant(irc, msg, p, **kw),
-                        manage_typing=False,
-                        **self.reminders.tool_callbacks(caller=caller, irc=irc, msg=msg),
-                    )
-
-                    self._reply_and_book(
-                        irc,
-                        msg,
-                        result,
-                        caller=caller,
-                        command="draw",
-                        text=text,
-                        response=result.content,
-                    )
-        finally:
-            stop_typing()
+        self.answers.draw(irc, msg, text, pf.caller)
 
     draw = wrap(draw, [("checkCapability", "llm.draw"), "text"])
 
@@ -2784,7 +1602,7 @@ class LLM(ServerReplies, callbacks.Plugin):
         permit = self._llm_executor.permit() if picks else contextlib.nullcontext()
         try:
             with self._allow_concurrent(), permit:
-                context = self._meme_grounding(pf, text) if picks else None
+                context = self.answers.facts_for_picture(pf.caller, text) if picks else None
                 hosted, error = self._memes.make(
                     pf.caller, template_query, lines, options, context=context
                 )
@@ -2795,26 +1613,6 @@ class LLM(ServerReplies, callbacks.Plugin):
             self.delivery.error(irc, error)
             return
         self.delivery.reply(irc, hosted)
-
-    def _meme_grounding(self, pf: PreflightResult, text: str) -> str | None:
-        """Canon block + subject dossier for the picker, or None.
-
-        The same two pre-stages @draw runs, in the same order (canon first;
-        the dossier block says canon wins on overlap), minus the planner
-        overlay wrapping: the picker takes the blocks as they are.
-
-        Caller holds the executor permit (``meme`` takes it).
-        """
-        parts: list[str] = []
-        verse_ctx = self._verse.context_for(pf.caller, text)
-        if verse_ctx:
-            parts.append(verse_ctx)
-        dossier_block = self._subject_dossier_for(
-            pf.caller.identity.key, pf.caller.reply_target, text
-        )
-        if dossier_block:
-            parts.append(dossier_block)
-        return "\n\n".join(parts) or None
 
     meme = wrap(
         meme,
@@ -2874,9 +1672,7 @@ class LLM(ServerReplies, callbacks.Plugin):
         if self._is_old_message(msg):
             return
         configured = self.registryValue("assistantModel", channel) or "unset"
-        served = (getattr(self, "_served_models", None) or {}).get(
-            (network_of(irc), channel.lower())
-        )
+        served = self.answers.last_model(network_of(irc), channel)
         if served is None:
             self.delivery.reply(
                 irc,
@@ -3436,7 +2232,7 @@ class LLM(ServerReplies, callbacks.Plugin):
         identity = self._resolve_caller(irc, msg).identity
         since = self._month_start_ts()
 
-        ctx_cfg = self._get_context_config(channel)
+        ctx_cfg = self.turn_log.context_config(channel)
         ctx_stats = self.context.get_user_stats(identity.key, channel, config=ctx_cfg)
         if ctx_stats["message_count"] == 0:
             ctx_part = "Context: empty"
@@ -3467,20 +2263,6 @@ class LLM(ServerReplies, callbacks.Plugin):
     def _usage_for_channel(self, irc: callbacks.Irc, msg: IrcMsg, channel: str) -> None:
         """Show usage stats for a specific channel."""
         irc.reply(self._channel_usage_text(channel, self._month_start_ts()), prefixNick=False)
-
-    def _pending_task_excludes(self, channel: str | None) -> frozenset[str]:
-        """Tool names to drop from a user-facing request for ``channel``.
-
-        When ``pendingTasksEnabled`` is off (the default) the five
-        reminder/scheduled-task schemas and their prompt rules stay out of
-        the request — they cost ~1,100 prompt tokens per completion. Only
-        the chat entry route is gated: verse already excludes these tools,
-        code/draw never see them, and reminder/scheduled fires must keep
-        them so chains can list/cancel/reschedule.
-        """
-        if self.registryValue("pendingTasksEnabled", channel):
-            return frozenset()
-        return PENDING_TASK_TOOLS
 
     def _react(self, irc: callbacks.Irc, msg: IrcMsg, emoji: str) -> bool:
         """Send a +draft/react reaction to ``msg``. Returns True if queued.

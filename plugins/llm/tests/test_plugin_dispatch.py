@@ -9,10 +9,12 @@ from typing import TYPE_CHECKING
 
 import pytest
 from llm import addressing, irc_lookup
+from llm.answers import Answers
 from llm.bot_guard import BotGuard
 from llm.identity import Caller, Identity
 from llm.line_ids import LineIds, reply_parent
 from llm.plugin import PreflightResult
+from llm.turn_log import TurnLog
 
 if TYPE_CHECKING:
     from pytest_mock import MockerFixture
@@ -48,6 +50,8 @@ class TestDoPrivmsg:
         plugin = LLM.__new__(LLM)
         plugin.line_ids = LineIds(plugin)
         plugin._lookup = irc_lookup.IrcLookup(None, None)
+        plugin.turn_log = TurnLog(plugin)
+        plugin.answers = Answers(plugin)
         plugin.startup_time = time.time()
         # Every key truthy except privacyOptInOnly, so chatter is tracked.
         plugin.registryValue = mocker.MagicMock(
@@ -292,6 +296,8 @@ class TestOwnMsgidTracking:
         plugin = LLM.__new__(LLM)
         plugin.line_ids = LineIds(plugin)
         plugin._lookup = irc_lookup.IrcLookup(None, None)
+        plugin.turn_log = TurnLog(plugin)
+        plugin.answers = Answers(plugin)
         irc = mocker.MagicMock()
         irc.nick = "botname"
         irc.network = "afternet"
@@ -380,6 +386,8 @@ class TestInFilterDispatchGate:
         plugin = LLM.__new__(LLM)
         plugin.line_ids = LineIds(plugin)
         plugin._lookup = irc_lookup.IrcLookup(None, None)
+        plugin.turn_log = TurnLog(plugin)
+        plugin.answers = Answers(plugin)
         irc = mocker.MagicMock()
         irc.nick = "botname"
         try:
@@ -437,6 +445,8 @@ class TestInFilter:
         plugin = LLM.__new__(LLM)
         plugin.line_ids = LineIds(plugin)
         plugin._lookup = irc_lookup.IrcLookup(None, None)
+        plugin.turn_log = TurnLog(plugin)
+        plugin.answers = Answers(plugin)
         return plugin
 
     @pytest.fixture
@@ -536,6 +546,8 @@ class TestInvalidCommand:
         plugin = LLM.__new__(LLM)
         plugin.line_ids = LineIds(plugin)
         plugin._lookup = irc_lookup.IrcLookup(None, None)
+        plugin.turn_log = TurnLog(plugin)
+        plugin.answers = Answers(plugin)
         plugin.startup_time = time.time()
         plugin.ask = mocker.MagicMock()
         plugin.llm_service = mocker.MagicMock()
@@ -611,26 +623,26 @@ class TestInvalidCommand:
         plugin._run_preflight = mocker.MagicMock(
             return_value=PreflightResult(False, Caller(Identity("vibebot", None), "vibebot"))
         )
-        plugin._ask_impl = mocker.MagicMock()
+        plugin.answers._answer = mocker.MagicMock()
         plugin.invalidCommand(mock_irc, mock_msg, ["VibeBot", "started"])
 
         plugin._run_preflight.assert_not_called()
-        plugin._ask_impl.assert_not_called()
+        plugin.answers._answer.assert_not_called()
 
     def test_invalid_command_delegates_to_ask(
         self, plugin_with_mocks: tuple, mocker: MockerFixture
     ) -> None:
-        """GIVEN valid tokens WHEN invalidCommand THEN delegates to _ask_impl."""
+        """GIVEN valid tokens WHEN invalidCommand THEN delegates to _answer."""
         plugin, mock_irc, mock_msg = plugin_with_mocks
 
         mocker.patch("llm.plugin.ircdb.checkCapability", return_value=True)
         plugin._run_preflight = mocker.MagicMock(
             return_value=PreflightResult(False, Caller(Identity("testuser", None), "#channel"))
         )
-        plugin._ask_impl = mocker.MagicMock()
+        plugin.answers._answer = mocker.MagicMock()
         plugin.invalidCommand(mock_irc, mock_msg, ["hello", "there"])
 
-        plugin._ask_impl.assert_called_once()
+        plugin.answers._answer.assert_called_once()
         plugin._run_preflight.assert_called_once()
 
     def test_a_plain_addressed_line_is_a_chat_turn_not_roleplay(
@@ -644,7 +656,7 @@ class TestInvalidCommand:
         plugin._run_preflight = mocker.MagicMock(
             return_value=PreflightResult(False, Caller(Identity("testuser", None), "#channel"))
         )
-        plugin._ask_impl = mocker.MagicMock()
+        plugin.answers._answer = mocker.MagicMock()
         plugin.invalidCommand(mock_irc, mock_msg, ["hello", "there"])
 
         assert plugin._verse.route_for.call_args.kwargs["force_roleplay"] is False
@@ -661,25 +673,25 @@ class TestInvalidCommand:
             return_value=PreflightResult(True, Caller(Identity("testuser", None), "#channel"))
         )
         dispatch = mocker.patch.object(plugin, "_dispatch_addressed_async")
-        plugin._ask_impl = mocker.MagicMock()
+        plugin.answers._answer = mocker.MagicMock()
         plugin.invalidCommand(mock_irc, mock_msg, ["hello", "there"])
 
         dispatch.assert_not_called()
-        plugin._ask_impl.assert_not_called()
+        plugin.answers._answer.assert_not_called()
 
     def test_invalid_command_routes_through_verse_dispatch(
         self, plugin_with_mocks: tuple, mocker: MockerFixture
     ) -> None:
         """When a verse-enabled channel has an avatar for this user, an
-        unprefixed `vibebot, …` message must reach _ask_impl with
-        profile_override=PROFILE_VERSE — otherwise the chat profile fires
+        unprefixed `vibebot, …` message must be answered with
+        PROFILE_VERSE — otherwise the chat profile fires
         and verse_record never gets a chance to run.
 
-        Regression: invalidCommand previously called _ask_impl directly,
+        Regression: invalidCommand previously answered directly,
         bypassing _verse_route_for. The whole verse subsystem only kicked in
         for the explicit @ask command, so unprefixed messages in a verse
         channel produced narration without canon. Fixed by routing every
-        addressed-text entry point through _dispatch_with_verse_routing."""
+        addressed-text entry point through Answers.ask."""
         from llm.profile import PROFILE_VERSE
         from llm.verse.engine import VerseRoute
 
@@ -696,22 +708,22 @@ class TestInvalidCommand:
             store=mocker.MagicMock(),
         )
         plugin._verse.route_for = mocker.MagicMock(return_value=fake_route)
-        plugin._ask_impl = mocker.MagicMock()
+        plugin.answers._answer = mocker.MagicMock()
 
         plugin.invalidCommand(mock_irc, mock_msg, ["diarrhoea", "dan", "did", "X"])
 
         plugin._verse.route_for.assert_called_once()
-        plugin._ask_impl.assert_called_once()
-        kwargs = plugin._ask_impl.call_args.kwargs
-        assert kwargs["profile_override"] == PROFILE_VERSE
-        assert kwargs["verse_route"] is fake_route
-        assert kwargs["system_prompt_override"] == "verse system prompt"
+        plugin.answers._answer.assert_called_once()
+        plan = plugin.answers._answer.call_args.args[4]
+        assert plan.profile == PROFILE_VERSE
+        assert plan.background == "verse system prompt"
+        assert plan.tools == fake_route.tools
 
     def test_dispatch_strips_ooc_wrapper_before_chat_path(
         self, plugin_with_mocks: tuple, mocker: MockerFixture
     ) -> None:
         """GIVEN an OOC-wrapped message on a verse channel that falls to the
-        chat path WHEN dispatched THEN _ask_impl receives the unwrapped text,
+        chat path WHEN dispatched THEN _answer receives the unwrapped text,
         not the literal ((parentheses))."""
         plugin, mock_irc, mock_msg = plugin_with_mocks
 
@@ -720,20 +732,19 @@ class TestInvalidCommand:
             side_effect=lambda key, *a: True if key == "verseEnabled" else 8
         )
         plugin._verse.route_for = mocker.MagicMock(return_value=None)
-        plugin._ask_impl = mocker.MagicMock()
+        plugin.answers._answer = mocker.MagicMock()
         preflight = PreflightResult(False, Caller(Identity("forest", None), "#afternet"))
 
-        plugin._dispatch_with_verse_routing(
+        plugin.answers.ask(
             mock_irc,
             mock_msg,
             "((what model are you running?))",
-            preflight,
+            preflight.caller,
             entry_route="addressed",
         )
 
-        plugin._ask_impl.assert_called_once()
-        # Positional args: (irc, msg, text, preflight).
-        assert plugin._ask_impl.call_args.args[2] == "what model are you running?"
+        plugin.answers._answer.assert_called_once()
+        assert plugin.answers._answer.call_args.args[2] == "what model are you running?"
 
     def test_dispatch_keeps_ooc_parens_when_verse_disabled(
         self, plugin_with_mocks: tuple, mocker: MockerFixture
@@ -747,25 +758,25 @@ class TestInvalidCommand:
             side_effect=lambda key, *a: False if key == "verseEnabled" else 8
         )
         plugin._verse.route_for = mocker.MagicMock(return_value=None)
-        plugin._ask_impl = mocker.MagicMock()
+        plugin.answers._answer = mocker.MagicMock()
         preflight = PreflightResult(False, Caller(Identity("forest", None), "#linux"))
 
-        plugin._dispatch_with_verse_routing(
+        plugin.answers.ask(
             mock_irc,
             mock_msg,
             "((array[0]))",
-            preflight,
+            preflight.caller,
             entry_route="addressed",
         )
 
-        plugin._ask_impl.assert_called_once()
-        assert plugin._ask_impl.call_args.args[2] == "((array[0]))"
+        plugin.answers._answer.assert_called_once()
+        assert plugin.answers._answer.call_args.args[2] == "((array[0]))"
 
     def test_dispatch_strips_slash_marker_before_chat_path(
         self, plugin_with_mocks: tuple, mocker: MockerFixture
     ) -> None:
         """GIVEN a leading-// OOC message on a verse channel that falls to the
-        chat path WHEN dispatched THEN _ask_impl receives the text with the //
+        chat path WHEN dispatched THEN _answer receives the text with the //
         marker removed, not the literal '// ...' prefix."""
         plugin, mock_irc, mock_msg = plugin_with_mocks
 
@@ -774,20 +785,19 @@ class TestInvalidCommand:
             side_effect=lambda key, *a: True if key == "verseEnabled" else 8
         )
         plugin._verse.route_for = mocker.MagicMock(return_value=None)
-        plugin._ask_impl = mocker.MagicMock()
+        plugin.answers._answer = mocker.MagicMock()
         preflight = PreflightResult(False, Caller(Identity("forest", None), "#afternet"))
 
-        plugin._dispatch_with_verse_routing(
+        plugin.answers.ask(
             mock_irc,
             mock_msg,
             "// what model are you running?",
-            preflight,
+            preflight.caller,
             entry_route="addressed",
         )
 
-        plugin._ask_impl.assert_called_once()
-        # Positional args: (irc, msg, text, preflight).
-        assert plugin._ask_impl.call_args.args[2] == "what model are you running?"
+        plugin.answers._answer.assert_called_once()
+        assert plugin.answers._answer.call_args.args[2] == "what model are you running?"
 
     def test_ooc_message_does_not_fire_ambient_storybook(
         self, plugin_with_mocks: tuple, mocker: MockerFixture
@@ -806,24 +816,24 @@ class TestInvalidCommand:
             side_effect=lambda key, *a: True if key == "verseEnabled" else 8
         )
         plugin._verse.route_for = mocker.MagicMock(return_value=None)
-        plugin._ask_impl = mocker.MagicMock()
+        plugin.answers._answer = mocker.MagicMock()
         plugin._storybooks.ambient_brief = mocker.MagicMock(return_value="brief")
         plugin._storybooks.submit = mocker.MagicMock()
         preflight = PreflightResult(False, Caller(Identity("forest", "forest"), "#afternet"))
 
-        plugin._dispatch_with_verse_routing(
+        plugin.answers.ask(
             mock_irc,
             mock_msg,
             "// illustrate the stinky lads",
-            preflight,
+            preflight.caller,
             entry_route="addressed",
         )
 
         plugin._storybooks.submit.assert_not_called()
         plugin._storybooks.ambient_brief.assert_not_called()
         # Still answered, with the marker stripped.
-        plugin._ask_impl.assert_called_once()
-        assert plugin._ask_impl.call_args.args[2] == "illustrate the stinky lads"
+        plugin.answers._answer.assert_called_once()
+        assert plugin.answers._answer.call_args.args[2] == "illustrate the stinky lads"
 
     def test_ooc_message_does_not_fire_ambient_inline_story(
         self, plugin_with_mocks: tuple, mocker: MockerFixture
@@ -837,15 +847,15 @@ class TestInvalidCommand:
             side_effect=lambda key, *a: True if key == "verseEnabled" else 8
         )
         plugin._verse.route_for = mocker.MagicMock(return_value=None)
-        plugin._ask_impl = mocker.MagicMock()
+        plugin.answers._answer = mocker.MagicMock()
         plugin._verse.wants_inline_story = mocker.MagicMock(return_value=True)
         preflight = PreflightResult(False, Caller(Identity("forest", "forest"), "#afternet"))
 
-        plugin._dispatch_with_verse_routing(
+        plugin.answers.ask(
             mock_irc,
             mock_msg,
             "((what have the stinky lads been up to))",
-            preflight,
+            preflight.caller,
             entry_route="addressed",
         )
 
@@ -923,6 +933,8 @@ class TestGetPluginHelp:
         plugin = LLM.__new__(LLM)
         plugin.line_ids = LineIds(plugin)
         plugin._lookup = irc_lookup.IrcLookup(None, None)
+        plugin.turn_log = TurnLog(plugin)
+        plugin.answers = Answers(plugin)
         plugin.registryValue = mocker.MagicMock(return_value="https://example.com/help")
 
         help_text = plugin.getPluginHelp()
@@ -1158,6 +1170,8 @@ class TestNickAtEndAddressing:
         plugin = LLM.__new__(LLM)
         plugin.line_ids = LineIds(plugin)
         plugin._lookup = irc_lookup.IrcLookup(None, None)
+        plugin.turn_log = TurnLog(plugin)
+        plugin.answers = Answers(plugin)
         plugin.startup_time = time.time()
         # Every key truthy except privacyOptInOnly, so chatter is tracked.
         plugin.registryValue = mocker.MagicMock(
@@ -1268,6 +1282,8 @@ class TestInFilterPreservesActions:
         plugin = LLM.__new__(LLM)
         plugin.line_ids = LineIds(plugin)
         plugin._lookup = irc_lookup.IrcLookup(None, None)
+        plugin.turn_log = TurnLog(plugin)
+        plugin.answers = Answers(plugin)
         return plugin
 
     @pytest.fixture
@@ -1335,6 +1351,8 @@ class TestNickInMiddle:
         plugin = LLM.__new__(LLM)
         plugin.line_ids = LineIds(plugin)
         plugin._lookup = irc_lookup.IrcLookup(None, None)
+        plugin.turn_log = TurnLog(plugin)
+        plugin.answers = Answers(plugin)
         plugin.startup_time = time.time()
         # Every key truthy except privacyOptInOnly, so chatter is tracked.
         plugin.registryValue = mocker.MagicMock(

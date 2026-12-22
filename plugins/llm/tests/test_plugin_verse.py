@@ -2388,7 +2388,7 @@ class TestRpCommandGates:
     @pytest.fixture
     def rp_env(self, plugin_env, mocker: MockerFixture):
         plugin, irc, msg = plugin_env
-        dispatch = mocker.patch.object(plugin, "_dispatch_with_verse_routing")
+        dispatch = mocker.patch.object(plugin.answers, "ask")
         return plugin, irc, msg, dispatch
 
     def test_rate_limited_caller_gets_no_turn(self, rp_env, mocker: MockerFixture) -> None:
@@ -2732,7 +2732,7 @@ class TestVersePasteStyle:
         scene = "beat one\nbeat two"
         result = AssistantResult(content=scene, spend=Spend.ZERO, was_verse=True)
 
-        plugin._dispatch_assistant_reply(
+        plugin.answers._send(
             irc, msg, result, caller=Caller(Identity("fc42", None), "#test"), response=scene
         )
 

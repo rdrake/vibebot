@@ -45,7 +45,9 @@ make docs
 
 For `plugins/llm/src/llm/`:
 
-- `plugin.py`: IRC protocol layer, command routing, and command wrappers
+- `plugin.py`: the Limnoria plugin: its commands, who may use them, and which lines are meant for the bot
+- `answers.py`: `Answers` — from a request to its reply: what kind of turn it is (chat, chat beside a story, a scene, a picture), the prompt and tools for it, sending the answer
+- `turn_log.py`: `TurnLog` — what is kept of a turn: conversation history and the usage row
 - `addressing.py`: pure text rules for whether a line is meant for the bot, plus the duplicate-line guard
 - `delivery.py`: shapes replies into IRC lines, and `Delivery`, the only path a worker thread may send through
 - `service.py`: `LLMService` — a model call as the features see it: which model, its key, the cache lane, timing and cost logs, error wording, and cleaning the text that comes back. The features own their prompts
@@ -96,7 +98,7 @@ For `plugins/llm/src/llm/`:
 
 Keep those boundaries intact:
 
-- IRC command parsing and reply flow belong in `plugin.py`; line formatting and thread-safe sending belong in `delivery.py`, and nothing below the plugin imports `plugin.py`.
+- IRC command parsing belongs in `plugin.py`, and the path from a request to its reply in `answers.py`; line formatting and thread-safe sending belong in `delivery.py`, and nothing below the plugin imports `plugin.py`.
 - Provider wire calls belong in `provider.py`; sanitization and output shaping belong in `service.py`.
 - Registry options belong in `config.py`.
 - Shared mutable state must remain thread-safe because `Plugin.threaded = True`.
@@ -142,7 +144,7 @@ Keep those boundaries intact:
 
 ## Important files
 
-- `plugins/llm/src/llm/turn.py` and `service.py`: main LLM execution path
+- `plugins/llm/src/llm/answers.py`, `turn.py` and `service.py`: main LLM execution path
 - `plugins/llm/src/llm/plugin.py`: command surface and IRC integration
 - `plugins/llm/src/llm/context.py`: volatile memory implementation
 - `plugins/llm/src/llm/limnoria_bridge.py`: Limnoria-to-LLM tool bridge

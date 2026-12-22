@@ -170,7 +170,7 @@ class TestMemeCommand:
         """A broken install is one clear error: no picker, no grounding, no typing."""
         plugin, mock_irc, mock_msg = meme_plugin
         mocker.patch.object(meme, "bundled_catalog", return_value=None)
-        dossier = mocker.patch.object(plugin, "_subject_dossier_for", return_value=None)
+        dossier = mocker.patch.object(plugin.answers, "_research", return_value=None)
 
         plugin.meme(mock_irc, mock_msg, ["drake | a | b"])
 
