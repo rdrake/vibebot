@@ -10,7 +10,7 @@ import logging
 from collections.abc import Callable
 from typing import Any, NamedTuple
 
-_LOG = logging.getLogger("llm.verse.aging")
+_LOG = logging.getLogger("supybot.plugins.LLM.verse.aging")
 _SECONDS_PER_DAY = 86400.0
 
 

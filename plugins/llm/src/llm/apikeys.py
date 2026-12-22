@@ -186,19 +186,12 @@ def install_secret_filter() -> int:
 
     Handlers, not loggers: a logger's filters run only for records that
     originate on it, and propagation to an ancestor runs the ancestor's
-    *handlers*, not its *filters*. This plugin logs through at least ten loggers
-    across two hierarchies (``supybot.plugins.LLM.*`` and ``llm.verse.*``), so
-    per-logger installation would cover whichever two we happened to name.
+    *handlers*, not its *filters*. The plugin's loggers are all under
+    ``supybot``, so that hierarchy's handlers cover them.
 
-    In this deployment, only the ``supybot`` hierarchy actually has a handler
-    attached anywhere (supybot's own startup does that); nothing in this repo
-    attaches one to root or to ``llm`` (``grep addHandler plugins/llm/src/`` —
-    no hits). So an ``llm.verse.*`` record propagates all the way up without
-    finding a single handler, and Python's fallback path takes over:
-    ``logging.lastResort`` — a bare stderr handler that belongs to no logger —
-    handles it instead, unfiltered, straight into ``docker logs``. Filtering
-    ``logging.lastResort`` here closes that path regardless of whether a real
-    handler ever gets attached to ``llm`` later.
+    A library's logger has no handler of its own, so its records fall through
+    to ``logging.lastResort``, a stderr handler that ends up in ``docker logs``.
+    That one is filtered too.
 
     Handlers created later — supybot adds per-plugin file handlers when
     ``individualLogfiles`` is true; prod has it false — are not covered. Calling

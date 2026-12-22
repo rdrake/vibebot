@@ -387,7 +387,7 @@ class TestCompactVerse:
                 source="avatar",
                 ts=now - 60 * seconds_per_day,
             )
-        with caplog.at_level(logging.INFO, logger="llm.verse.compaction"):
+        with caplog.at_level(logging.INFO, logger="supybot.plugins.LLM.verse.compaction"):
             compact_verse(
                 store,
                 retention_days=30,

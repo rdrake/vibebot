@@ -89,7 +89,7 @@ class TestAgeAutoCreatedEntities:
         eid = store.add_entity("npc", "ghost", "")
         store.set_attribute(eid, "auto_created", "1")
         store.set_attribute(eid, "last_seen_ts", "not-a-number")
-        with caplog.at_level(logging.WARNING, logger="llm.verse.aging"):
+        with caplog.at_level(logging.WARNING, logger="supybot.plugins.LLM.verse.aging"):
             outcome = age_auto_created_entities(store, retire_after_days=14, now=lambda: 1e9)
         assert outcome.scanned == 1
         assert outcome.retired == 0

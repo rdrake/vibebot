@@ -1138,7 +1138,7 @@ class TestPluginInit:
         environment-backed _sanitize tests only exercise apikeys.scrub
         directly and never construct a real plugin, so a mutant that drops
         the call still leaves _sanitize apparently working while
-        llm.verse.* records go out unfiltered via logging.lastResort.
+        log records go out unfiltered.
         """
         from llm import apikeys
         from llm.plugin import LLM

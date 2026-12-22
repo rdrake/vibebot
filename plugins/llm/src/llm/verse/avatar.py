@@ -14,7 +14,7 @@ from typing import Any, NamedTuple
 from .store import Event, VerseStore
 from .validation import validate_payload
 
-_log = logging.getLogger(__name__)
+_log = logging.getLogger("supybot.plugins.LLM.verse.avatar")
 
 #: Boundary between the cacheable stable prefix (identity + persona + durable
 #: CANON roster) and the per-turn volatile scene block in the verse system

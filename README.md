@@ -173,7 +173,7 @@ To learn how it works, read [Internals](docs/guide/reference/internals.md): it f
 
 ## Licence
 
-See the LICENSE file for details.
+The code is under the MIT License; see [LICENSE](LICENSE). The bundled meme images are not: see [their notice](plugins/llm/src/llm/memes/README.md).
 
 ## Credits
 

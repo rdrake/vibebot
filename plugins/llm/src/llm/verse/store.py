@@ -17,7 +17,7 @@ from typing import Any, NamedTuple
 
 from supybot import ircutils
 
-_log = logging.getLogger(__name__)
+_log = logging.getLogger("supybot.plugins.LLM.verse.store")
 
 _SAFE_RE = re.compile(r"[^a-z0-9_-]")
 
