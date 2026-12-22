@@ -43,7 +43,7 @@ Grant them the normal Limnoria way:
 
 The `llm.verse.edit` capability is checked globally against the caller's account. A channel-scoped grant fails closed: it denies rather than escalates. Grant trusted accounts globally.
 
-`@avatar` is the one verse command with no capability check. It only stores a persona string, and only for an authenticated account. The persona shapes verse turns once the user also holds `llm.verse` and opts in, and it also voices that user's storybook pages, from `@story` or an ambient illustrate request.
+`@avatar` is the one verse command with no capability check. It only stores a persona string, and only for an authenticated account. The persona shapes verse turns once the user also holds `llm.verse` and opts in.
 
 Without `llm.verse`, a user can still talk to the bot in a verse channel; their messages never enter roleplay. Canon *grounding* is not capability-gated, so naming an entity still pulls the facts block into their reply.
 
@@ -60,7 +60,7 @@ A message carries a canon signal when either of these holds:
 - **Entity reference.** The message names a known active entity other than the speaker's own avatar. Matching is whole-word and alias-aware.
 - **Trigger keyword.** The message matches `verseTriggerRegex`, a case-insensitive pattern with default `\bverse\b`. Set a channel-specific phrase to give users a deliberate cue. An empty value disables the keyword signal; a malformed pattern is ignored.
 
-A canon signal pulls a compact facts block (roster, relations, recent events) into the turn. On `@ask`, that is all it does. For a speaker without an avatar the reply stays ordinary chat, except for an explicit illustrate request when `verseStorybookEnabled` is on (see the table). For an avatar holder speaking ambiently it also promotes *that single turn* to the verse route, so the answer comes back in the avatar's voice — unless the message asks for a picture. What it never does is arm sticky roleplay; see the table below.
+A canon signal pulls a compact facts block (roster, relations, recent events) into the turn. On `@ask`, that is all it does. For a speaker without an avatar the reply stays ordinary chat. For an avatar holder speaking ambiently it also promotes *that single turn* to the verse route, so the answer comes back in the avatar's voice — unless the message asks for a picture. What it never does is arm sticky roleplay; see the table below.
 
 ### What a signalled message becomes
 
@@ -70,7 +70,6 @@ The table covers *ambient* messages: the bot addressed by nick, or a bare `vibeb
 |---------|--------|
 | `@rp <text>` | One in-character roleplay turn. Needs an avatar; without one it degrades to a canon-grounded chat reply |
 | Ambient, while `@rp on` is live | Roleplay turn, same as `@rp <text>` |
-| Ambient + canon signal, asking to *illustrate* (`illustrate`, `comic`, `storybook`, `with pictures`) | Illustrated storybook page, when `verseStorybookEnabled` is on and the `@story` cost gates pass (authenticated, `llm.draw`, not on cooldown). This applies to speakers without an avatar too. With the flag off (the default), or when a spend gate fails, this falls through to a canon-grounded chat reply |
 | Ambient + canon signal, asking to *draw* (`draw`, `sketch`, `paint`, `picture of`) | Canon-grounded chat turn that draws a single image |
 | Ambient + canon signal + avatar, anything else, questions included | Multi-paragraph prose tale in the avatar's voice. No image; like any reply longer than three IRC lines, it arrives as a teaser plus a link |
 | Ambient + canon signal, no avatar | Ordinary chat reply, grounded in the canon facts |
@@ -94,7 +93,7 @@ Users bypass the verse for a single message by wrapping it in double parentheses
 // what's the weather tomorrow?
 ```
 
-The message takes the normal chat path and never enters roleplay. On verse-enabled channels the marker is stripped before the chat model sees the text. With `verseChatRecordEnabled` on, that chat turn can still call `verse_record`. The marker also suppresses the ambient prose tale and the storybook, so `// illustrate the lads` spends no storybook.
+The message takes the normal chat path and never enters roleplay. On verse-enabled channels the marker is stripped before the chat model sees the text. With `verseChatRecordEnabled` on, that chat turn can still call `verse_record`. The marker also suppresses the ambient prose tale.
 
 ## User commands
 
@@ -193,18 +192,6 @@ Editors also get canon edits in-band: when a user holding `llm.verse.edit` trigg
 
 `verseStyleExemplars` holds a short list of curated lines that show the model what good verse output looks like in this channel. The injector enforces a hard budget: at most 5 lines and 600 characters in total, with sanitisation that drops lines mimicking prompt structure. Curate 3 or 4 short lines and set them as a JSON list on the channel key.
 
-## Storybook
-
-With `verseStorybookEnabled` on, verse turns gain a `verse_storybook` tool that renders an illustrated page and posts a link. An explicit request ("make a storybook of this", "illustrate that fight") forces the tool call, so explicit asks fire reliably.
-
-The `@story <brief>` command generates the same illustrated page on request, in two prompt-inferred modes: a story mode for in-character tales and an explainer mode for accurate illustrated explanations. `@story` requires the `llm.draw` capability and an authenticated account, and it works outside verse mode.
-
-The storybook is reserved for pictures people asked for. A plain canon mention produces a prose tale instead, so an illustrated page only comes from `@story`, the `verse_storybook` tool, or — where `verseStorybookEnabled` is on — an ambient mention that carries an explicit illustrate cue.
-
-Cost controls: `verseStorybookMaxImages` (default 5) and `verseStorybookCooldownSeconds` (300, per account, shared between the tool and `@story`). The body is capped at 6,000 characters, each illustration gets 45 seconds, and a verse turn makes at most one storybook. Illustrations render concurrently; the page is published through the bot's HTTP output.
-
-There is no daily image cap. What bounds image cost is `verseStorybookMaxImages` per page and the per-account cooldown between pages; the verse tool path adds the one-storybook-per-turn cap on top.
-
 ## GM operations
 
 All three commands require `llm.verse.gm`.
@@ -266,4 +253,4 @@ These run automatically; no configuration is required.
 
 ## Registry key reference
 
-See the verse and storybook tables in [Configuration](configuration.md) for every key, scope, and default in one place.
+See the verse table in [Configuration](configuration.md) for every key, scope, and default in one place.

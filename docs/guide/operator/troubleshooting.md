@@ -12,7 +12,7 @@ Find the symptom in the table, run the check, and follow the link for the fix. E
 | Every LLM command answers `no API key configured` | grep `no API key for` | [API key missing or wrong](#api-key) |
 | A reply starts with 🔁 | Nothing is wrong | [A reply starts with 🔁](#reworded-icon) |
 | The bot says a request was refused | grep `refusal_fallback_served`, `refused on content grounds` | [Refusals](#refusals) |
-| No link from `@draw` or `@story` | `httpRoot`, `httpUrlBase`, Limnoria's HTTP server | [No link from @draw or @story](#no-link) |
+| No link from `@draw` or a long answer | `httpRoot`, `httpUrlBase`, Limnoria's HTTP server | [No link from @draw or a long answer](#no-link) |
 | An image link 404s or shows the wrong picture | grep `op=image_generation` | [Image link 404s or shows the wrong picture](#fake-image-link) |
 | The bot repeats a stock failure line | grep `history_strip` | [Stuck stock failure line](#stuck-failure-line) |
 | The bot forgets earlier lines of a conversation | `contextTimeoutMinutes` | [Bot forgets the conversation](#forgets-conversation) |
@@ -100,7 +100,7 @@ Other failures name themselves in the reply: a timeout says it timed out, a miss
 
 ## Images and links
 
-### No link from @draw or @story { #no-link }
+### No link from @draw or a long answer { #no-link }
 
 - **Built-in server** (`httpRoot` empty): confirm Limnoria's HTTP server is enabled and its `publicUrl` is set. Without `publicUrl` the bot falls back to a `localhost` URL that nobody else can open.
 - **External server** (`httpRoot` set): confirm the bot can write to `httpRoot`, and that `httpUrlBase` matches what your web server serves at that path.

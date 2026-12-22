@@ -28,7 +28,7 @@ A test earns its place when it pins one effect that someone downstream depends o
 - **Spend.** The tokens and cost that get booked, including on failure, refusal and rewrite paths. A booked `$0` is usually a bug.
 - **Stored rows.** What is in SQLite after the call, especially before anything gets deleted. Compaction must write the summary before it drops the event.
 - **The provider request.** What is sent to the provider: which guidance block rides with which tool, `max_tokens`, `tool_choice`, and history trimming.
-- **Guards.** Delete the guard and some test must go red. Guards here are the SSRF/URL checks, account gates and caps. Test each setting's `0` against its own contract, because `0` means different things for different settings: the storybook image cap at `0` means none, while a rate-limit count at `0` means unlimited.
+- **Guards.** Delete the guard and some test must go red. Guards here are the SSRF/URL checks, account gates and caps. Test each setting's `0` against its own contract, because `0` means different things for different settings: the image rewrite cap at `0` means no rewrites, while a rate-limit count at `0` means unlimited.
 - **Boundaries and lifetimes.** `<` against `<=`, earliest across both tables, and "exactly one step" or "exactly once".
 - **Whole algorithms.** Text fitting, crops and warps: assert numeric results on a known input, not merely that the code runs.
 

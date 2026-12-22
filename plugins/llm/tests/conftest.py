@@ -612,7 +612,6 @@ def plugin_env(mocker: MockerFixture, tmp_path: Path):
     plugin.llm_service.sanitize_output.side_effect = lambda x: x
     # Draw is available unless a test says otherwise.
     plugin.llm_service.artist.unavailable_reason.return_value = None
-    plugin._storybooks.writer = mocker.MagicMock()
     stub_model_calls(plugin, mocker)
     # Subject research finds nobody real unless a test says otherwise: no
     # dossier block reaches the planner and no usage row is booked, so draw
@@ -737,7 +736,6 @@ def make_registry_side_effect(overrides: dict[str, Any] | None = None):
         # Verse subsystem
         "verseEnabled": False,
         "verseStyleExemplars": [],
-        "verseStorybookMaxImages": 5,  # mirrors config.py
         # Service status tool — a single configured source by default so
         # _status_sources() (bound below onto the plugin Mock) returns a real
         # list instead of an unconfigured Mock's auto-attribute.

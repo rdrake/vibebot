@@ -27,11 +27,11 @@ With the shipped defaults, trusted only loosens the image and meme limits: `ask`
 
 ### Setting pattern
 
-The rate-limited commands are `ask`, `draw`, `meme`, and `story`. Each has a setting pair per non-exempt tier:
+The rate-limited commands are `ask`, `draw` and `meme`. Each has a setting pair per non-exempt tier:
 
 - `{cmd}RateLimitCount` and `{cmd}RateLimitWindow`: registered users.
 - `{cmd}TrustedRateLimitCount` and `{cmd}TrustedRateLimitWindow`: trusted users.
-- `askUnregRateLimitCount` and `askUnregRateLimitWindow`: unregistered users. Only `ask` has this pair; `draw`, `meme`, and `story` refuse callers without an authenticated account before the rate limiter runs, so only the registered and Trusted tiers apply to them.
+- `askUnregRateLimitCount` and `askUnregRateLimitWindow`: unregistered users. Only `ask` has this pair; `draw` and `meme` refuse callers without an authenticated account before the rate limiter runs, so only the registered and Trusted tiers apply to them.
 
 A count of `0` blocks nothing; it disables the limit for that command and tier. All rate-limit settings are global, so changing one needs `owner`:
 
@@ -41,7 +41,7 @@ A count of `0` blocks nothing; it disables the limit for that command and tier. 
 @flush
 ```
 
-Buckets are keyed by account name for identified users and by nick for everyone else, so an unidentified user can reset an `ask` bucket by changing nick. `draw`, `meme`, and `story` are unaffected: they refuse to run without an account at all.
+Buckets are keyed by account name for identified users and by nick for everyone else, so an unidentified user can reset an `ask` bucket by changing nick. `draw` and `meme` are unaffected: they refuse to run without an account at all.
 
 ### Default limits
 
@@ -50,11 +50,8 @@ Buckets are keyed by account name for identified users and by nick for everyone 
 | `ask` | 15 per 60 s | 15 per 60 s | 15 per 60 s |
 | `draw` | 2 per 300 s | 5 per 60 s | refused |
 | `meme` | 6 per 60 s | 12 per 60 s | refused |
-| `story` | 2 per 300 s | 5 per 60 s | refused |
 
-On top of its bucket, `@story` has a per-account cooldown, `verseStorybookCooldownSeconds` (default 300 s, set per channel), that applies to every tier with no exemption for owners and admins. With the defaults that cooldown is the real limit: one page per account every five minutes.
-
-The `@draw`, `@meme`, and `@story` commands require an authenticated account. The chat `make_meme` tool, picture edits included, runs for any `llm.ask` caller under the `ask` bucket only.
+The `@draw` and `@meme` commands require an authenticated account. The chat `make_meme` tool, picture edits included, runs for any `llm.ask` caller under the `ask` bucket only.
 
 `@rp` has no keys of its own; it draws on the `ask` bucket.
 
@@ -67,7 +64,7 @@ The AI and verse command surfaces require a Limnoria capability:
 | Capability | Gates |
 |------------|-------|
 | `llm.ask` | `@ask`, `@forget`, `@remind`, and general assistant tool access |
-| `llm.draw` | `@draw`, `@meme`, `@story`, and the image-generation tool |
+| `llm.draw` | `@draw`, `@meme`, and the image-generation tool |
 | `llm.verse` | Verse participation: `@verseopt`, `@rp`, `@verse`, `@look`, `@who` |
 | `llm.verse.edit` | Canon editing: `@versedit`, `@canon`, the `verse_edit` tool |
 | `llm.verse.gm` | Game-moderator (GM) operations: `@versedump`, `@versepurge`, `@versecompact` |
@@ -103,7 +100,7 @@ Model output is sanitised before it reaches IRC, and incoming text before Limnor
 - **IRC command injection.** Lines starting with a configured command prefix get a leading space, so neither this bot nor another can be driven by model output. `commandPrefixes` defaults to VibeBot's own `@`; add any others the network uses. The bot may start a line with `.`, which is ChanServ's trigger on AfterNET, so it can play ChanServ's games; the [Rejoin plugin](../reference/rejoin.md) gets it back into its channels when one goes badly. Add `.` to `commandPrefixes` to stop that. A `bot.conf` that still holds the old `. @` default is moved to `@` when the plugin loads; any other value is left alone.
 - **Wire-structural bytes.** NUL and the CTCP delimiter `\x01` are deleted from every outbound model line, the `ACTION` path included, so model text cannot forge a CTCP. Leaked model sentinels such as `<|eos|>` are stripped in the same pass.
 - **API key scrubbing.** Error messages are scrubbed of API keys before display.
-- **HTML sanitisation.** Every page the bot publishes — long answers, storybooks, verse dumps — passes through `nh3`, an allowlist-based sanitiser restricted to `http`, `https`, and `mailto` URLs. A second pass drops any `<img>` whose source is neither a bare relative filename nor under `httpUrlBase` or the network's file host, so model output cannot embed a tracking pixel or fire a request when the page is opened.
+- **HTML sanitisation.** Every page the bot publishes — long answers, verse tales, verse dumps — passes through `nh3`, an allowlist-based sanitiser restricted to `http`, `https`, and `mailto` URLs. A second pass drops any `<img>` whose source is neither a bare relative filename nor under `httpUrlBase` or the network's file host, so model output cannot embed a tracking pixel or fire a request when the page is opened.
 - **Inbound control characters.** Incoming PRIVMSG text has its C0 control characters removed, ESC among them, and unbalanced `[` or `]` replaced with full-width equivalents, before Limnoria's tokenizer sees it.
 
 ### Prompt injection defences

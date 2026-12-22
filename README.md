@@ -9,7 +9,6 @@ The full guide lives at **[rdrake.github.io/vibebot](https://rdrake.github.io/vi
 - **Two providers**: Anthropic and xAI, called over plain HTTP, with per-channel chat model overrides
 - **Assistant with tools**: `@ask` answers with conversation context, vision for image URLs, web search, and a bounded tool loop
 - **Image generation**: `@draw` renders images with xAI's `xai/grok-imagine-image`
-- **Illustrated pages**: `@story` builds an illustrated story or explainer and posts the link
 - **Memes**: `@meme` captions a meme template
 - **Two memory layers**: volatile conversation context that expires on its own, plus durable per-user facts — picked up automatically once they recur, or saved at once when you say "remember this"
 - **Reminders and scheduled tasks**: `@remind` parses natural language and handles recurrence; letting the model create them from `@ask` is opt-in per channel via `pendingTasksEnabled`
@@ -42,7 +41,6 @@ export XAI_API_KEY=...
 |---------|-------------|
 | `@ask <question>` | Ask the assistant; supports context, vision, and tools |
 | `@draw <prompt>` | Generate an image (authenticated account required) |
-| `@story <brief>` | Generate an illustrated story or explainer page |
 | `@forget [channel]` | Clear your conversation context; in a channel, also clears that channel's shared recent history |
 | `@memories [subcommand]` | List, edit, or delete your stored facts |
 | `@instruct [text \| clear]` | Set a persistent instruction for `@ask` |

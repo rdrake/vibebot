@@ -46,18 +46,9 @@ MAX_ACTORS_PER_CALL = 8
 # Sliding inactivity timeout for sticky `@rp on` roleplay.
 ROLEPLAY_TTL_SECONDS = 900
 
-# Explicit image-intent cues: an ambient verse-mention asking for a single
-# PICTURE, so it draws an image instead of a story. ("illustrate" is deliberately
-# excluded here — that reads as an illustrated STORY, see _ILLUSTRATE_INTENT_RE.)
+# An ambient mention that asks for a picture gets one, instead of a story.
 _DRAW_INTENT_RE = re.compile(
     r"\b(draw|sketch|paint|render|picture of|image of|a pic of|drawing of)\b",
-    re.IGNORECASE,
-)
-
-# Explicit request for an ILLUSTRATED tale — opens the generous multi-image
-# storybook rather than the prose-first ambient default.
-_ILLUSTRATE_INTENT_RE = re.compile(
-    r"\b(illustrat\w*|comic|storybook|picture\s*book|with\s+(?:pictures|pics|art|illustrations))\b",
     re.IGNORECASE,
 )
 
@@ -91,31 +82,6 @@ class VerseRoute(NamedTuple):
     store: VerseStore
 
 
-def ambient_intent(text: str) -> str:
-    """Classify an ambient verse-mention by requested OUTPUT.
-
-    A canon mention is ALWAYS a story cue — the trigger word exists to get a
-    tale, so we never try to guess that some phrasing "only" wants a short
-    answer. There are exactly two exceptions, both of which are the user
-    explicitly asking for pictures:
-    - "illustrate" — an explicit request for an illustrated tale → the full
-                     multi-image storybook, told from the same canon.
-    - "draw"       — an explicit single-picture request → canon-grounded
-                     image, no tale.
-    - "story"      — EVERYTHING else, including questions ("who is X",
-                     "what have the lads done today") → a full prose tale.
-
-    Illustrate is checked first so "draw the story with pictures" opens the
-    storybook rather than being read as a single-picture request.
-    """
-    t = (text or "").strip()
-    if _ILLUSTRATE_INTENT_RE.search(t):
-        return "illustrate"
-    if _DRAW_INTENT_RE.search(t):
-        return "draw"
-    return "story"
-
-
 class EngineHost(Protocol):
     """What this module uses from the plugin."""
 
@@ -141,11 +107,8 @@ class VerseEngine:
         key = who.personal_key
         return (self._host.db.get_avatar_persona(key) or "") if key else ""
 
-    def tool_specs(self, channel: str) -> list[dict]:
-        return make_verse_tool_specs(
-            max_actors=MAX_ACTORS_PER_CALL,
-            storybook=bool(self._host.registryValue("verseStorybookEnabled", channel)),
-        )
+    def tool_specs(self) -> list[dict]:
+        return make_verse_tool_specs(max_actors=MAX_ACTORS_PER_CALL)
 
     def mentions_canon(
         self,
@@ -229,7 +192,7 @@ class VerseEngine:
             message_text=message_text,
             style_exemplars=self._host.registryValue("verseStyleExemplars", channel),
         )
-        return VerseRoute(avatar_id, system_prompt, self.tool_specs(channel), store)
+        return VerseRoute(avatar_id, system_prompt, self.tool_specs(), store)
 
     def context_for(self, caller: Caller, text: str, *, for_chat: bool = False) -> str | None:
         """Facts-only canon block to inject into a NORMAL chat turn, or None.
@@ -291,9 +254,7 @@ class VerseEngine:
         multi-paragraph tale posted straight in the channel (the verse
         completion) — no image, no pastebin page. Questions included: we do not
         try to guess that some phrasing wants a short answer instead. The only
-        exceptions are the two explicit picture asks — "illustrate" (opens the
-        image storybook) and "draw" (single canon-grounded picture) — which keep
-        their own paths.
+        exception is a request to draw, which gets a canon-grounded picture.
 
         The caller uses this to promote the turn to a one-shot verse-prose route
         (``force_roleplay`` for this call only — it does NOT arm sticky @rp).
@@ -304,7 +265,7 @@ class VerseEngine:
         channel = caller.channel
         if channel is None or not self._host.registryValue("verseEnabled", channel):
             return False
-        if ambient_intent(text) != "story":
+        if _DRAW_INTENT_RE.search(text):
             return False
         try:
             store = self.store(channel)

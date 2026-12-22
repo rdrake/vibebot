@@ -20,7 +20,6 @@ Boundaries to respect:
 |---------|------------|-------|
 | `@ask` | `llm.ask` | Context, vision, tool loop |
 | `@draw` | `llm.draw` | Requires an authenticated account |
-| `@story` | `llm.draw` | Illustrated story or explainer page; has its own `story` rate limits and a per-account cooldown (`verseStorybookCooldownSeconds`) |
 | `@meme` | `llm.draw` | Requires an authenticated account; `meme` rate limits |
 | `@forget`, `@remind` | `llm.ask` | Owner-only subcommands enforced in-body |
 | `@memories`, `@instruct`, `@usage`, `@avatar` | none | Owner-only subcommands enforced in-body |
@@ -29,7 +28,7 @@ Boundaries to respect:
 | `@canon`, `@versedit` | `llm.verse.edit` | Canon editing |
 | `@versedump`, `@versepurge`, `@versecompact` | `llm.verse.gm` | GM operations; see `verse/operator.py` |
 
-Rate limiting covers four command families (`ask`, `draw`, `meme`, `story`), each with registered and trusted tiers; `ask` also has an unregistered tier, while `draw`, `meme` and `story` require an authenticated account. The [operator guide](https://rdrake.github.io/vibebot/operator/rate-limiting-security/) documents the matrix and defaults.
+Rate limiting covers three command families (`ask`, `draw`, `meme`), each with registered and trusted tiers; `ask` also has an unregistered tier, while `draw` and `meme` require an authenticated account. The [operator guide](https://rdrake.github.io/vibebot/operator/rate-limiting-security/) documents the matrix and defaults.
 
 ## Security patterns
 

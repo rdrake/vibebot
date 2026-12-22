@@ -1,7 +1,6 @@
 from llm.verse.avatar import (
     CANON_PRECEDENCE_NOTE,
     VERSE_SCENE_MARKER,
-    build_story_world_context,
     build_verse_context_block,
     build_verse_system_prompt,
 )
@@ -35,27 +34,6 @@ def test_verse_context_block_empty_when_no_canon_and_no_match(tmp_path):
     store.add_entity("avatar", "Hero")
     store.add_entity("npc", "Ghost", "unpinned, unmentioned")
     assert build_verse_context_block(store, "hello there") == ""
-
-
-def test_story_world_context_lists_canon(tmp_path):
-    store = VerseStore(tmp_path, "#chan")
-    archie = store.add_entity("npc", "Assgas Archie", "Y11 windbag")
-    store.add_entity("npc", "Nobody", "not pinned")
-    store.apply_direct(
-        op="set_pinned",
-        payload={"entity_id": archie, "pinned": True},
-        source="operator",
-        provenance="t",
-    )
-    ctx = build_story_world_context(store)
-    assert "- Assgas Archie: Y11 windbag" in ctx
-    assert "Nobody" not in ctx  # unpinned → not canon
-
-
-def test_story_world_context_empty_when_no_canon(tmp_path):
-    store = VerseStore(tmp_path, "#chan")
-    store.add_entity("npc", "Ghost", "unpinned")
-    assert build_story_world_context(store) == ""
 
 
 def test_pinned_entities_appear_in_prompt(tmp_path):
@@ -160,17 +138,6 @@ def test_roster_line_without_summary_still_carries_id(tmp_path):
     _pin(store, bare)
     block = build_verse_context_block(store, "tell me about Nameless", avatar_id=me)
     assert f"- #{bare} Nameless" in block
-
-
-def test_story_world_context_has_no_ids(tmp_path):
-    """The storybook generator only needs names to stay true to canon; it never
-    edits, so ids would be prose noise."""
-    store = VerseStore(tmp_path, "#chan")
-    archie = store.add_entity("npc", "Assgas Archie", "Y11 windbag")
-    _pin(store, archie)
-    out = build_story_world_context(store)
-    assert "- Assgas Archie: Y11 windbag" in out
-    assert f"#{archie}" not in out
 
 
 def test_verse_context_block_states_canon_precedence(tmp_path):

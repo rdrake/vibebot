@@ -130,22 +130,6 @@ Every pick and picture shows up in `@usage` as a `meme` row at what it cost; a n
 
 The same works in conversation: "vibebot make a drake meme: left on unread / left on read" uses the name and captions you gave, and "vibebot make a meme about waiting for CI" goes to the picker. If a name matches nothing and the picker declines, the bot lists the closest templates and asks which one you meant.
 
-## `story`
-
-Generate an illustrated page from a short brief and post a link when it's ready. The bot picks one of two modes from your brief:
-
-- **Story:** an illustrated tale.
-- **Explainer:** a concept explained with labelled diagrams, as a learning aid.
-
-**Usage:** `@story <brief>`
-
-```
-@story an illustrated tale of the lads winning the pub quiz
-@story explain how photosynthesis works, with diagrams
-```
-
-The page renders in the background; the bot posts the link when it finishes. `@story` needs an authenticated account, uses the same permission as `@draw`, and allows one page per account every five minutes. That limit covers everyone, admins and owners included, and it is shared with illustrated pages in [the verse](verse.md).
-
 ## `forget`
 
 Clear your conversation context for the current channel, or a named one:
@@ -223,7 +207,7 @@ Secret and private channels come back empty, exactly as they would for `/names`.
 
 ## Rate limits
 
-Each command family carries its own rate limit. Your tier is unregistered or registered depending on whether you are authenticated, or trusted if your operator has granted you the `trusted` capability. Media commands have the tightest limits: `@draw` and `@story` for images. If you reach a limit, the bot tells you; wait and retry. Admins and owners are exempt from these limits, but not from `@story`'s one page every five minutes. The numbers are in [Getting started](getting-started.md#rate-limits).
+Each command family carries its own rate limit. Your tier is unregistered or registered depending on whether you are authenticated, or trusted if your operator has granted you the `trusted` capability. `@draw` has the tightest limit. If you reach a limit, the bot tells you; wait and retry. Admins and owners are exempt from these limits. The numbers are in [Getting started](getting-started.md#rate-limits).
 
 ## The verse
 

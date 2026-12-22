@@ -85,7 +85,7 @@ class VerseDispatchResult:
     error: str | None = None
 
 
-def make_verse_tool_specs(*, max_actors: int = 8, storybook: bool = False) -> list[dict]:
+def make_verse_tool_specs(*, max_actors: int = 8) -> list[dict]:
     """Return OpenAI-format tool specs for the five verse tools.
 
     The tools are model-callable but only meaningful when the @ask path
@@ -95,7 +95,7 @@ def make_verse_tool_specs(*, max_actors: int = 8, storybook: bool = False) -> li
     ``verse_record.actors`` so the model is told the per-call cap up
     front (the dispatch branch also enforces it server-side).
     """
-    specs: list[dict] = [
+    return [
         {
             "type": "function",
             "function": {
@@ -249,36 +249,6 @@ def make_verse_tool_specs(*, max_actors: int = 8, storybook: bool = False) -> li
             },
         },
     ]
-    if storybook:
-        specs.append(
-            {
-                "type": "function",
-                "function": {
-                    "name": "verse_storybook",
-                    "description": (
-                        "Create a short ILLUSTRATED story page (prose plus AI-drawn "
-                        "pictures) and return a link to share in character. Reach for "
-                        "this liberally — any time someone wants a story, tale, saga, "
-                        "myth, legend, recap, or 'tell me about...', or whenever a "
-                        "scene could be richer with pictures. When in doubt, use it: a "
-                        "linked illustrated page beats a wall of inline text, and only "
-                        "this tool can draw the pictures (it illustrates generously, "
-                        "several per story)."
-                    ),
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "brief": {
-                                "type": "string",
-                                "description": "What the story should be about.",
-                            },
-                        },
-                        "required": ["brief"],
-                    },
-                },
-            }
-        )
-    return specs
 
 
 class VerbEffect(Enum):
@@ -542,10 +512,6 @@ def _entity_line(entity: Any) -> str:
     (15 clones of one #afternet cast, 2026-09-02) or simply answer that it
     needed to "look up the existing IDs first". The id is stable, so this stays
     inside the cacheable prefix of ``build_verse_system_prompt``.
-
-    ``build_story_world_context`` deliberately does NOT use this: the storybook
-    generator only needs names to stay true to canon, never edits it, and ids
-    would be noise in prose.
     """
     return (
         f"- #{entity.id} {entity.name}: {entity.summary}"
@@ -658,35 +624,6 @@ def build_verse_system_prompt(
         parts.extend([f"- {ev.summary}" for ev in scene_events])
 
     return "\n".join(parts)
-
-
-def build_story_world_context(store: VerseStore, roster_max_chars: int = 2000) -> str:
-    """Compact canon-roster block for the standalone storybook generator.
-
-    The storybook model runs OUTSIDE the verse completion (see
-    ``StoryWriter._compose``), so it never sees
-    ``build_verse_system_prompt``'s roster. Without grounding it invents fresh
-    names for characters that already exist in canon (e.g. spinning wholly new
-    people for "the stinky lads"). This returns the durable CANON roster
-    (pinned OR author_locked entities) as ``- name: summary`` lines, char-capped,
-    mirroring the roster section of the verse prompt.
-
-    Returns "" when there is no canon so non-verse callers (a bare @story in a
-    non-verse channel or PM) are entirely unaffected.
-    """
-    canon = store.list_canon_entities()
-    if not canon:
-        return ""
-    lines: list[str] = []
-    used = 0
-    for e in canon:
-        line = f"- {e.name}: {e.summary}" if e.summary else f"- {e.name}"
-        if used + len(line) + 1 > roster_max_chars:
-            lines.append("- (roster truncated)")
-            break
-        lines.append(line)
-        used += len(line) + 1
-    return "\n".join(lines)
 
 
 def build_verse_context_block(

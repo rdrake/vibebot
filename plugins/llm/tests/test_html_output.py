@@ -131,7 +131,7 @@ class TestXssPrevention:
 
 
 class TestPageThemes:
-    """The storybook theme is reserved for story pages; answers and code
+    """The storybook theme is reserved for verse scenes; answers and code
     pastes get the plain theme, and KaTeX only ships on answer pages."""
 
     @pytest.fixture

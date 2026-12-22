@@ -60,7 +60,7 @@ For `plugins/llm/src/llm/`:
 - `memories.py`: `Memories` — learns facts from conversations, promotes, prunes and tidies them
 - `reminder_parser.py`: turns a reminder request into a time and a task
 - `subject_research.py`: looks up what the real people in a picture request look like
-- `artist.py`: `Artist` — every picture: `@draw` with its rewording loop, one-shot draws for storybooks, meme edits and slots
+- `artist.py`: `Artist` — every picture: `@draw` with its rewording loop, meme edits and slots
 - `webroot.py`: `WebRoot` — stores the pages and images the bot links to, locally or on the network's file host; `pages.py` renders the HTML and `pictures.py` handles image bytes
 - `turn.py`: `AssistantTurn` — one assistant turn: the prompt, the tool loop, the reply checks and the ways a turn ends
 - `provider.py`: the only code that talks to model providers: stdlib HTTP to Anthropic (`anthropic/`) and xAI (`xai/`), wire formats, prices, error mapping
@@ -99,7 +99,7 @@ For `plugins/llm/src/llm/`:
 - `polling.py`: `Poller`, the self-re-arming background poll that the status page and the storm announcer run on
 - `redirects.py`: the one urllib opener that refuses redirects; every outbound fetch that carries a key or a checked URL uses it
 - `tracing.py`: per-request trace ids (`request_id` ContextVar, `generate_request_id`, and `TraceFilter`, which prefixes log lines with the id)
-- `verse/`: the shared-story subsystem. `engine.py` decides what a message means in a verse channel; `stores.py` opens each channel's `store.py` database; `avatar.py` writes the prompts and tools; `storybooks.py` runs storybook jobs and `story_writer.py` makes the page; `upkeep.py` runs `aging.py` and `compaction.py` daily; `operator.py` is `@versedit`, `@versedump` and `@versepurge`; `commands.py` has all the verse commands, mixed into the plugin
+- `verse/`: the shared-story subsystem. `engine.py` decides what a message means in a verse channel; `stores.py` opens each channel's `store.py` database; `avatar.py` writes the prompts and tools; `upkeep.py` runs `aging.py` and `compaction.py` daily; `operator.py` is `@versedit`, `@versedump` and `@versepurge`; `commands.py` has all the verse commands, mixed into the plugin
 
 Keep those boundaries intact:
 

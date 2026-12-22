@@ -567,8 +567,6 @@ class TestInvalidCommand:
         plugin._verse.chat_record_handler.return_value = None
         plugin._verse.roleplay_active.return_value = False
         plugin._verse.wants_inline_story.return_value = False
-        plugin._storybooks = mocker.MagicMock()
-        plugin._storybooks.ambient_brief.return_value = None
         # The no-op __init__ skips the dedup guard.
         plugin._recent_dispatches = addressing.RecentLines()
 
@@ -791,42 +789,6 @@ class TestInvalidCommand:
         plugin.answers._answer.assert_called_once()
         assert plugin.answers._answer.call_args.args[2] == "what model are you running?"
 
-    def test_ooc_message_does_not_fire_ambient_storybook(
-        self, plugin_with_mocks: tuple, mocker: MockerFixture
-    ) -> None:
-        """GIVEN an OOC-marked illustrate request on a verse channel WHEN
-        dispatched THEN no storybook is submitted — the // marker means "skip
-        the verse engine", so it must suppress the image path too, not just
-        roleplay.
-
-        Regression: the caller stripped the marker and then handed the cleaned
-        text to _ambient_storybook_brief, so `// illustrate the lads` spent a
-        whole illustrated storybook despite the opt-out."""
-        plugin, mock_irc, mock_msg = plugin_with_mocks
-
-        plugin.registryValue = mocker.MagicMock(
-            side_effect=lambda key, *a: True if key == "verseEnabled" else 8
-        )
-        plugin._verse.route_for = mocker.MagicMock(return_value=None)
-        plugin.answers._answer = mocker.MagicMock()
-        plugin._storybooks.ambient_brief = mocker.MagicMock(return_value="brief")
-        plugin._storybooks.submit = mocker.MagicMock()
-        caller = Caller(Identity("forest", "forest"), "#afternet")
-
-        plugin.answers.ask(
-            mock_irc,
-            mock_msg,
-            "// illustrate the stinky lads",
-            caller,
-            entry_route="addressed",
-        )
-
-        plugin._storybooks.submit.assert_not_called()
-        plugin._storybooks.ambient_brief.assert_not_called()
-        # Still answered, with the marker stripped.
-        plugin.answers._answer.assert_called_once()
-        assert plugin.answers._answer.call_args.args[2] == "illustrate the stinky lads"
-
     def test_ooc_message_does_not_fire_ambient_inline_story(
         self, plugin_with_mocks: tuple, mocker: MockerFixture
     ) -> None:
@@ -896,7 +858,7 @@ class TestRouteAddressedGates:
         self, plugin_env, mocker: MockerFixture, entry: str
     ) -> None:
         """Addressed chat needs llm.ask, like @ask; only commands such as
-        @draw and @story need an account."""
+        @draw and @meme need an account."""
         plugin, irc, msg = plugin_env
         dispatch = mocker.patch.object(plugin, "_dispatch_addressed_async")
 
@@ -932,7 +894,6 @@ class TestPluginHelp:
                 "names",
                 "remind",
                 "rp",
-                "story",
                 "tz",
                 "usage",
                 "verse",

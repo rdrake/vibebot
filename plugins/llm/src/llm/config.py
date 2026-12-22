@@ -210,23 +210,6 @@ conf.registerChannelValue(
     ),
 )
 
-# ============================================================================
-# Storybook (illustrated story tool) — despite the verse* prefix these keys
-# also govern the standalone @story command, which needs no verse. The
-# prefix is kept because renaming registry keys silently orphans prod
-# bot.conf values.
-# ============================================================================
-
-conf.registerChannelValue(
-    LLM,
-    "verseStorybookEnabled",
-    registry.Boolean(
-        False,
-        _("""Expose the verse_storybook tool in this channel. (@story is
-        independent of this flag — it is gated like @draw.)"""),
-    ),
-)
-
 conf.registerChannelValue(
     LLM,
     "verseChatRecordEnabled",
@@ -239,25 +222,6 @@ conf.registerChannelValue(
         denied, so canon only grows during explicit roleplay. Guards
         canon-pollution risk behind an opt-in per the cautious verse-write
         rollout pattern."""),
-    ),
-)
-
-conf.registerChannelValue(
-    LLM,
-    "verseStorybookMaxImages",
-    registry.NonNegativeInteger(
-        5,
-        _("""Max illustrations drawn per story (verse_storybook and @story)."""),
-    ),
-)
-
-conf.registerChannelValue(
-    LLM,
-    "verseStorybookCooldownSeconds",
-    registry.NonNegativeInteger(
-        300,
-        _("""Per-account cooldown between stories (shared by verse_storybook
-        and @story)."""),
     ),
 )
 
@@ -394,9 +358,9 @@ conf.registerGlobalValue(
 #   owner/admin  — always exempt (no config needed)
 #   trusted      — relaxed limits (Trusted prefix)
 #   registered   — standard limits (no prefix)
-#   unregistered — strictest limits (Unreg prefix), ask only: draw, meme and
-#                  story refuse an unauthenticated caller before the rate
-#                  limiter runs, so that tier never reaches them
+#   unregistered — strictest limits (Unreg prefix), ask only: draw and meme
+#                  refuse an unauthenticated caller before the rate limiter
+#                  runs, so that tier never reaches them
 #
 # Setting any count to 0 disables rate limiting for that command+tier.
 # ============================================================================
@@ -455,12 +419,6 @@ _register_rate_limit_block(
 _register_rate_limit_block(
     "meme",
     limits={"": (6, 60), "Trusted": (12, 60)},
-)
-
-# --- story (expensive, illustrated storybook) ---
-_register_rate_limit_block(
-    "story",
-    limits={"": (2, 300), "Trusted": (5, 60)},
 )
 
 # ============================================================================

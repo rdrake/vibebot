@@ -307,9 +307,6 @@ class TestHostCountsAsOurs:
         service.plugin.file_host.endpoint = lambda: None
         assert LINK not in self._page(service, tmp_path, f"![a]({LINK})")
 
-    def test_pages_embed_its_links_absolutely(self, service) -> None:
-        assert service.web.image_ref(LINK) == LINK
-
 
 class TestGuardsAcceptItsLinks:
     """A file host link has no img_ filename. Delivered is still delivered."""

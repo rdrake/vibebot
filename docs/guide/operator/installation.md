@@ -31,7 +31,7 @@ docker run --rm --name vibebot \
     ghcr.io/rdrake/vibebot:latest
 ```
 
-The `/config` volume holds your `bot.conf` and its `conf/`, `data/`, and `logs/` directories. In a hand-typed `docker run` the `/var/www/llm` mount is optional: add it only when you point `httpRoot` there for an external web server to serve. The shipped systemd unit always mounts it (see below). `httpRoot` is empty by default, which keeps the `@draw` and `@story` output inside `/config` under `data/web/llm/` — see [Configuration → Web and HTTP output](configuration.md#web-and-http-output).
+The `/config` volume holds your `bot.conf` and its `conf/`, `data/`, and `logs/` directories. In a hand-typed `docker run` the `/var/www/llm` mount is optional: add it only when you point `httpRoot` there for an external web server to serve. The shipped systemd unit always mounts it (see below). `httpRoot` is empty by default, which keeps pictures and pages inside `/config` under `data/web/llm/` — see [Configuration → Web and HTTP output](configuration.md#web-and-http-output).
 
 `--env-file` is not optional. Provider API keys are read from the environment at call time and have no `bot.conf` equivalent, so without it the bot connects to IRC and every LLM command answers `no API key configured for provider`. Start from `.env.example` in the repository — it lists the two provider keys (`ANTHROPIC_API_KEY` and `XAI_API_KEY`) and the format rules Docker's `--env-file` parser enforces. See [Configuration → API keys](configuration.md#api-keys).
 
@@ -90,7 +90,7 @@ journalctl --user -u vibebot -f
     ```
 
     It confirms the filter that scrubs key values out of every log line is installed. A key you set but that is missing from the list did not reach the container (or is shorter than 16 characters), and `none` means no key did. The list proves a variable is present, not that its key works: a leftover placeholder is listed too. The line is logged at `INFO` while the plugin loads, so it appears only when `supybot.log.level` and `supybot.log.stdout.level` are both `INFO` or lower, as they are by default, and not again on a `@reload`. Credentials also sit in the container's environment; see [Operations → Credentials in the environment](operations.md#credentials-in-the-environment).
-- `@list LLM` in a channel lists `ask`, `draw`, `story` and the rest.
+- `@list LLM` in a channel lists `ask`, `draw`, `meme` and the rest.
 - `@ask hi` gets an answer. Chat runs on `anthropic/claude-haiku-5-5` by default, so this exercises `ANTHROPIC_API_KEY`.
 - `@draw a lighthouse` returns a link. Images run on xAI, so this exercises `XAI_API_KEY`. `@draw` needs a logged-in network account, and changing settings later needs the owner login described in [Who can change what](limnoria.md#who-can-change-what).
 
@@ -164,7 +164,7 @@ Once the bot connects to IRC, verify the plugin loaded:
 @list LLM
 ```
 
-This lists the available commands (`ask`, `draw`, `story`, and so on). If the plugin is not loaded, load it from IRC:
+This lists the available commands (`ask`, `draw`, `meme`, and so on). If the plugin is not loaded, load it from IRC:
 
 ```
 @load LLM

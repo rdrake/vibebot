@@ -1,8 +1,8 @@
 # Internals
 
 The LLM plugin is VibeBot's main AI surface. It provides
-natural-language chat, image generation, illustrated stories,
-persistent memory, and reminders. It also runs scheduled agentic
+natural-language chat, image generation, persistent memory, and
+reminders. It also runs scheduled agentic
 tasks, hosts a persistent roleplay world (the verse), and carries a
 curated bridge that lets the model call other Limnoria plugins as
 tools.
@@ -11,7 +11,7 @@ tools.
 
 | Family | Commands | Notes |
 |--------|----------|-------|
-| Core AI | `@ask`, `@draw`, `@meme`, `@story` | Chat with vision, images, captioned memes, illustrated pages. |
+| Core AI | `@ask`, `@draw`, `@meme` | Chat with vision, images, captioned memes. |
 | Memory | `@forget`, `@memories`, `@instruct` | Volatile context, durable facts, persistent instructions. |
 | Reminders | `@remind`, `@tz` | Natural-language reminders with recurring support, read in your time zone. |
 | Accounting | `@usage` | Per-account and per-channel API usage. |
@@ -26,9 +26,7 @@ and capability requirements, and the
 key.
 
 `@ask`, `@draw` and `@meme` also work through plain language: mention
-the bot by name or send it a PM. `@story` does not — an illustrated page
-comes from the command, or from an explicit illustrate cue in a verse
-channel with `verseStorybookEnabled` on. Memory, Reminders and Accounting are
+the bot by name or send it a PM. Memory, Reminders and Accounting are
 command-only, with two exceptions — the model can save a memory, and
 where `pendingTasksEnabled` is on it can set, list and cancel reminders
 and scheduled tasks. `@remind list`, `del` and `clear` cover both kinds
@@ -39,7 +37,7 @@ route sees.
 ## Capabilities
 
 Limnoria capabilities gate the AI and verse commands: `llm.ask` (`@ask`,
-`@forget`), `llm.draw` (`@draw`, `@meme`, `@story`), `llm.verse`
+`@forget`), `llm.draw` (`@draw`, `@meme`), `llm.verse`
 (`@rp`, `@verseopt`, `@verse`, `@look`, `@who`), `llm.verse.edit`
 (`@canon`, `@versedit`), and `llm.verse.gm` (`@versedump`,
 `@versepurge`, `@versecompact`).

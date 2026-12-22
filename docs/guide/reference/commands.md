@@ -36,7 +36,6 @@ Use the commands below when you want direct, predictable behaviour.
 | `@ask` | `<question>` | Ask the AI a question. Supports follow-ups and image URLs. Requires `llm.ask`. |
 | `@draw` | `<prompt>` | Generate an image from text. Requires `llm.draw` and an authenticated account. |
 | `@meme` | `[--font <name>] [--top] <template or image URL> \| <caption> [\| <caption>...]` or `list [<word>]` | Caption a meme template, or name no template and the bot picks one and writes the captions. Requires `llm.draw` and an authenticated account (`list` needs only `llm.draw`). |
-| `@story` | `<brief>` | Generate an illustrated page (tale or explainer) and post a link when ready. Same gate as `@draw`. |
 
 ### ask
 
@@ -61,20 +60,6 @@ xAI key set, `@draw` refuses.
 ```
 @draw A sunset over mountains in watercolour style
 @draw A cyberpunk cityscape at night
-```
-
-### story
-
-Generate an illustrated page from your brief and post a link when the
-page is ready. The bot picks one of two modes from your wording: an
-in-character illustrated tale, or a concept explainer with labelled
-diagrams. No verse mode required. One page per account every five
-minutes by default (`verseStorybookCooldownSeconds`), a cooldown shared
-with the verse storybook tool.
-
-```
-@story an illustrated tale of the crew winning the pub quiz
-@story explain how photosynthesis works, with diagrams
 ```
 
 ## Memory commands
