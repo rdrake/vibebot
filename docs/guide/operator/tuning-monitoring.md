@@ -63,9 +63,9 @@ A `@draw` request writes a `dossier` row alongside the command's own row. That i
 
 One draw can write more than one `draw:image` row. Each row is one call to the image provider, so a prompt the filter refused and a rewording of it that succeeded are two rows: the refusal carries `status='content_blocked'` and the exact prompt the filter rejected, the delivered image carries `status='success'`. Counting rows therefore counts calls, not pictures. The bill is split rather than duplicated, so `SUM(cost)` is still the true total.
 
-Every chat turn writes a row, even when its reply never reached the channel. A turn that spent tokens and then delivered nothing, such as an echo of the prompt or an empty reply, carries `status='error'`. A turn that timed out carries `status='timeout'`, including one the bot queued for a retry; the retry writes its own row when it delivers. `@usage` totals count every status.
+Every chat turn writes a row, even when its reply never reached the channel. A turn that spent tokens and then delivered nothing, such as an echo of the prompt or an empty reply, carries `status='error'`. A turn that timed out carries `status='timeout'`. `@usage` totals count every status.
 
-To read costs straight from the table, open `~/.config/vibebot/data/LLM.db` with `sqlite3` on the host. `timestamp` is Unix seconds and `cost` is in US dollars; `unixepoch()` needs SQLite 3.38 or newer. Cost per model per day over the last week:
+To read costs straight from the table, open `/srv/vibebot/config/data/LLM.db` with `sqlite3` on the host. `timestamp` is Unix seconds and `cost` is in US dollars; `unixepoch()` needs SQLite 3.38 or newer. Cost per model per day over the last week:
 
 ```sql
 SELECT date(timestamp, 'unixepoch') AS day, model,

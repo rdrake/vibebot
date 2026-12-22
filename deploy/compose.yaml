@@ -1,0 +1,19 @@
+# Production container. Installed as /srv/vibebot/compose.yaml.
+services:
+  vibebot:
+    image: ghcr.io/rdrake/vibebot:latest
+    container_name: vibebot
+    restart: unless-stopped
+    # The account that owns ./config: `id -u vibebot` and `id -g vibebot`.
+    user: "UID:GID"
+    working_dir: /config
+    env_file: ./config/env
+    volumes:
+      - ./config:/config
+      # Only for httpRoot. Remove it if the bot serves its own pages.
+      - /var/www/llm:/var/www/llm
+    logging:
+      driver: json-file
+      options:
+        max-size: 10m
+        max-file: "3"

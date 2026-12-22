@@ -5,7 +5,7 @@ without importing the plugin:
 
     scp plugins/llm/src/llm/{provider,apikeys}.py host:/tmp/smoke/llm/
     touch /tmp/smoke/llm/__init__.py
-    python3 provider_smoke.py /tmp/smoke /home/vibebot/.config/vibebot/env [EDIT_IMAGE_URL]
+    python3 provider_smoke.py /tmp/smoke /srv/vibebot/config/env [EDIT_IMAGE_URL]
 
 Prints status, usage and cost per call, never a key. Checks what the unit
 tests cannot: the providers accept the requests (User-Agent included),

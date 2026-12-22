@@ -43,7 +43,7 @@ API keys are **not** part of the Limnoria registry. They come from environment v
 
 These are the only two providers the bot can call. With the defaults, chat and the `@meme` template picker need `ANTHROPIC_API_KEY` (a named template with captions renders locally and calls no model), and `@draw`, meme picture edits and the refusal fallback need `XAI_API_KEY`, because they run on fixed xAI models (see [Model selection](#model-selection)). Search and subject research use the key of whichever provider runs them: `ANTHROPIC_API_KEY` while `assistantModel` is an `anthropic/` model, `XAI_API_KEY` otherwise.
 
-Copy `.env.example` to `~/.config/vibebot/env` and set the variables there; the systemd unit passes that file to the container with `--env-file` (see [Installation](installation.md)). A model whose provider has no key configured fails with an error naming the missing variable, for example `no API key configured for provider 'xai' (set XAI_API_KEY)`.
+Copy `.env.example` to `/srv/vibebot/config/env` and set the variables there; Docker Compose passes them to the container (see [Installation](installation.md)). A model whose provider has no key configured fails with an error naming the missing variable, for example `no API key configured for provider 'xai' (set XAI_API_KEY)`.
 
 ## Model selection
 

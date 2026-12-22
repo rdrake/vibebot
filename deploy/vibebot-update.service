@@ -1,0 +1,12 @@
+[Unit]
+Description=Update VibeBot to the published image
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/srv/vibebot
+ExecStart=/usr/bin/docker compose pull --quiet
+# Recreates the container only when the image, compose.yaml or env changed.
+ExecStart=/usr/bin/docker compose up -d --remove-orphans --renew-anon-volumes
+ExecStartPost=/usr/bin/docker image prune -f

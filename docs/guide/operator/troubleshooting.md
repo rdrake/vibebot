@@ -1,13 +1,12 @@
 # Troubleshooting
 
-Find the symptom in the table, run the check, and follow the link for the fix. Every check reads the same container output: `journalctl --user -u vibebot` and `docker logs vibebot` show the bot's own lines identically, and the journal adds the unit's `docker pull` and `docker image prune` steps around them.
+Find the symptom in the table, run the check, and follow the link for the fix. `docker logs vibebot` starts again whenever an update recreates the container; `/srv/vibebot/config/logs/messages.log` keeps the bot's own lines for longer.
 
 | Symptom | Check | Fix |
 |---------|-------|-----|
-| Service won't start | `journalctl --user -u vibebot -n 50 --no-pager` | [Service fails to start](#service-fails-to-start) |
-| Updates are not applying | `journalctl --user -u vibebot-updater -n 20 --no-pager` | [Updates are not applying](#updates-not-applying) |
-| Timer is not running | `systemctl --user list-timers` | [Timer is not running](#timer-not-running) |
-| Bot stops after you log out | `loginctl show-user $USER -p Linger` | [Service stops after logout](#stops-after-logout) |
+| The bot won't start | `sudo docker logs --tail 50 vibebot` | [The bot fails to start](#service-fails-to-start) |
+| Updates are not applying | `sudo journalctl -u vibebot-update -n 20 --no-pager` | [Updates are not applying](#updates-not-applying) |
+| A stopped bot comes back by itself | `systemctl list-timers vibebot-update.timer` | [Stopping the bot](operations.md#stopping-the-bot) |
 | A `bot.conf` edit or `@config` change was lost | Was the bot running when you edited? | [Configuration change lost](#config-change-lost) |
 | Every LLM command answers `no API key configured` | grep `no API key for` | [API key missing or wrong](#api-key) |
 | A reply starts with 🔁 | Nothing is wrong | [A reply starts with 🔁](#reworded-icon) |
@@ -19,50 +18,36 @@ Find the symptom in the table, run the check, and follow the link for the fix. E
 | The bot never remembers a fact about a user | grep `extract_memories failed`; is the user logged in? | [Bot doesn't remember facts](#no-memories) |
 | The bot keeps answering another bot | `botLoopHostSuffixes`, the other bot's `+B` mode | [Bot talks to another bot](#bot-loop) |
 
-## Service and updates
+## Starting and updates
 
-### Service fails to start { #service-fails-to-start }
-
-Check that Docker runs and your user can reach it, then read the service log:
+### The bot fails to start { #service-fails-to-start }
 
 ```bash
-docker info
-journalctl --user -u vibebot -n 50 --no-pager
-docker images | grep vibebot
+cd /srv/vibebot
+sudo docker compose ps -a
+sudo docker compose up -d
+sudo docker logs --tail 50 vibebot
 ```
 
 The usual causes:
 
-- **A malformed `env` file.** Docker's `--env-file` parser rejects the line and the container exits at once; `Restart=always` retries it every 10 seconds, so `systemctl --user status vibebot` flips between `activating (auto-restart)` and a brief `active`. Fix the file against the rules in [Installation → systemd service](installation.md#systemd-service).
-- **No `bot.conf`** in `~/.config/vibebot/`. The container runs `limnoria bot.conf` in that directory and exits without it.
-- **Docker is not at `/usr/bin/docker`.** The unit calls that path directly.
+- **A malformed or missing `env` file.** `docker compose` names the file and line and does nothing else, so a bot that was already running keeps running on the old keys. Fix the file against the rules in `.env.example`.
+- **No `bot.conf`** in `/srv/vibebot/config/`. The container runs `limnoria bot.conf` in that directory and exits without it, and Docker keeps restarting it.
+- **Wrong owner.** `config/` and everything in it must belong to the account in the `user:` line of `compose.yaml`.
 
 ### Updates are not applying { #updates-not-applying }
 
-Force a check and read the updater log:
+Run an update by hand and read its log:
 
 ```bash
-systemctl --user start vibebot-updater
-journalctl --user -u vibebot-updater -n 20 --no-pager
-docker pull ghcr.io/rdrake/vibebot:latest
+sudo systemctl start vibebot-update.service
+sudo journalctl -u vibebot-update -n 20 --no-pager
+systemctl list-timers vibebot-update.timer
 ```
 
-The updater prints `Update found: restarting vibebot...`, `No update available`, or `vibebot is not running; nothing to update`: it never updates or starts a stopped bot, which pulls the new image itself when you start it. If the pull fails, the host cannot reach `ghcr.io`. If no new image exists, check that the `Build and Push Docker Image` run for your commit succeeded; a docs-only push builds nothing (see [How updates reach production](operations.md#how-updates-reach-production)). A rollback drop-in left in `~/.config/systemd/user/vibebot.service.d/` also pins the bot to an old image; see [Rolling back a deploy](operations.md#rolling-back-a-deploy).
+The first command waits for the update and fails if the pull or the restart fails. If the pull fails, the host cannot reach `ghcr.io`. If nothing new arrives, check that the `Build and Push Docker Image` run for your commit succeeded; a docs-only push builds nothing (see [How updates reach production](operations.md#how-updates-reach-production)). A `sha-` tag left in `compose.yaml` after a rollback also holds the bot on an old image; see [Rolling back a deploy](operations.md#rolling-back-a-deploy).
 
-### Timer is not running { #timer-not-running }
-
-```bash
-systemctl --user list-timers
-systemctl --user enable --now vibebot-updater.timer
-```
-
-### Service stops after logout { #stops-after-logout }
-
-User units stop when your last session ends unless lingering is on:
-
-```bash
-loginctl enable-linger $USER
-```
+If the timer is missing from the list, turn it on with `sudo systemctl enable --now vibebot-update.timer`.
 
 ### Configuration change lost { #config-change-lost }
 
@@ -79,12 +64,12 @@ The reply names the missing variable: `Error: no API key configured for provider
 Confirm the key reached the container without printing it, by comparing a hash:
 
 ```bash
-docker exec vibebot python3 -c "import hashlib,os;k=os.environ.get('XAI_API_KEY','');print(len(k), hashlib.sha256(k.encode()).hexdigest()[:12])"
+sudo docker exec vibebot python3 -c "import hashlib,os;k=os.environ.get('XAI_API_KEY','');print(len(k), hashlib.sha256(k.encode()).hexdigest()[:12])"
 ```
 
 A length of `0` means the variable is unset or empty. Compare the hash against one computed the same way from the key you expect.
 
-Check the key matches the model's provider: `anthropic/` models use `ANTHROPIC_API_KEY` and `xai/` models use `XAI_API_KEY`. A placeholder such as `your-xai-key-here` left in `env` counts as a key and fails at the provider. The container reads `env` only when it starts, so restart after changing it. See [Configuration → API keys](configuration.md#api-keys).
+Check the key matches the model's provider: `anthropic/` models use `ANTHROPIC_API_KEY` and `xai/` models use `XAI_API_KEY`. A placeholder such as `your-xai-key-here` left in `env` counts as a key and fails at the provider. The container gets `env` when it is created, so run `sudo docker compose up -d` in `/srv/vibebot` after changing it; `docker compose restart` keeps the old keys. See [Configuration → API keys](configuration.md#api-keys).
 
 ### A reply starts with 🔁 { #reworded-icon }
 
@@ -115,7 +100,7 @@ The image was never generated. A model sometimes answers a draw request by writi
 A real image takes roughly 15–20 seconds and always leaves a line:
 
 ```bash
-docker logs vibebot 2>&1 | grep "op=image_generation"
+sudo docker logs vibebot 2>&1 | grep "op=image_generation"
 ```
 
 A reply that came back in two or three seconds with no matching line was made up. The bot catches most of these itself. It treats an image URL that the turn did not generate as made up when the link is on a host only the bot publishes to (`httpUrlBase` or the network's file host), or when the model was never given it: no user, other bot or tool result in the turn mentioned it. Links on image-only hosts such as `files.oaiusercontent.com` and `cdn.discordapp.com` count even without a file extension. A made-up link makes the bot force the tool and retry once, logging:
@@ -140,7 +125,7 @@ If a phrase still sticks, run `@forget` **in the affected channel**. That clears
 To measure how often the guards fire:
 
 ```bash
-docker logs vibebot 2>&1 | grep history_strip
+sudo docker logs vibebot 2>&1 | grep history_strip
 ```
 
 ```
