@@ -13,9 +13,9 @@ image generation looked broken when only the first prompt ever was.
 
 None of the sibling guards catch it, each for its own structural reason, so the
 regression tests below pin that gap as much as they pin the new guard:
-``_is_safety_refusal`` deliberately excludes image refusals,
-``_strip_repeated_replies`` never judges a reply under its distinct-word floor,
-and ``_strip_degraded`` needs a long passage.
+``is_safety_refusal`` deliberately excludes image refusals,
+``strip_repeated_replies`` never judges a reply under its distinct-word floor,
+and ``strip_degraded`` needs a long passage.
 """
 
 from __future__ import annotations
@@ -23,13 +23,13 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import pytest
-from llm.service import (
-    LLMService,
-    _is_image_failure,
-    _is_safety_refusal,
-    _strip_image_failures,
-    _strip_repeated_replies,
+from llm.reply_guards import (
+    is_image_failure,
+    is_safety_refusal,
+    strip_image_failures,
+    strip_repeated_replies,
 )
+from llm.service import LLMService
 
 from .conftest import make_completion_response
 
@@ -48,19 +48,19 @@ class TestIsImageFailure:
 
     def test_flags_the_observed_line(self) -> None:
         """The exact sentence that poisoned #afternet is flagged."""
-        assert _is_image_failure(OBSERVED_FAILURE)
+        assert is_image_failure(OBSERVED_FAILURE)
 
     def test_flags_moderation_wording(self) -> None:
         """A provider-filter report is a failure report."""
-        assert _is_image_failure("The image was rejected by content moderation.")
+        assert is_image_failure("The image was rejected by content moderation.")
 
     def test_flags_inverted_wording(self) -> None:
         """The verb may lead the noun: "failed to generate the image"."""
-        assert _is_image_failure("Failed to generate the image, sorry.")
+        assert is_image_failure("Failed to generate the image, sorry.")
 
     def test_flags_picture_synonym(self) -> None:
         """Wording varies across turns; the noun set covers the synonyms."""
-        assert _is_image_failure("Couldn't render that picture.")
+        assert is_image_failure("Couldn't render that picture.")
 
     def test_keeps_reply_that_delivered_an_image(self) -> None:
         """A turn carrying an image URL delivered, however it is worded.
@@ -69,28 +69,28 @@ class TestIsImageFailure:
         mention a failure ("the first attempt failed, here's the second") must
         stay in history, or the thread loses the image it actually produced.
         """
-        assert not _is_image_failure(f"First attempt failed, here you go: {MINTED_URL}")
+        assert not is_image_failure(f"First attempt failed, here you go: {MINTED_URL}")
         # Worded exactly like a failure report, and still a delivery.
-        assert not _is_image_failure(
+        assert not is_image_failure(
             f"Image generation failed at first, but here it is: {MINTED_URL}"
         )
 
     def test_keeps_ordinary_prose_mentioning_a_picture(self) -> None:
         """A reply about a picture is not a report that one failed."""
-        assert not _is_image_failure("That picture of the lads is still the best one.")
+        assert not is_image_failure("That picture of the lads is still the best one.")
 
     def test_keeps_unrelated_failure_report(self) -> None:
         """Non-image failures belong to other guards, not this one."""
-        assert not _is_image_failure("The search API failed, try again in a minute.")
+        assert not is_image_failure("The search API failed, try again in a minute.")
 
     def test_ignores_a_late_mention(self) -> None:
         """Failure reports lead with the failure; a late mention is prose."""
         content = "x" * 200 + " the image generation failed"
-        assert not _is_image_failure(content)
+        assert not is_image_failure(content)
 
     def test_empty_content_is_not_a_failure(self) -> None:
         """Empty content is never flagged, matching the sibling predicates."""
-        assert not _is_image_failure("")
+        assert not is_image_failure("")
 
 
 class TestSiblingGuardsMissIt:
@@ -98,7 +98,7 @@ class TestSiblingGuardsMissIt:
 
     def test_safety_refusal_guard_excludes_it(self) -> None:
         """Image refusals are excluded from the safety guard on purpose."""
-        assert not _is_safety_refusal(OBSERVED_FAILURE)
+        assert not is_safety_refusal(OBSERVED_FAILURE)
 
     def test_repeat_guard_only_sees_it_once_it_repeats(self) -> None:
         """The repeat guard needs two copies; this one poisons from the first.
@@ -114,10 +114,10 @@ class TestSiblingGuardsMissIt:
             {"role": "assistant", "content": OBSERVED_FAILURE},
             {"role": "assistant", "content": OBSERVED_FAILURE},
         ]
-        assert _strip_repeated_replies(pair) == []
+        assert strip_repeated_replies(pair) == []
 
         lone = [{"role": "assistant", "content": OBSERVED_FAILURE}]
-        assert _strip_repeated_replies(lone) == lone
+        assert strip_repeated_replies(lone) == lone
 
 
 class TestStripImageFailures:
@@ -130,7 +130,7 @@ class TestStripImageFailures:
             {"role": "assistant", "content": OBSERVED_FAILURE},
             {"role": "user", "content": "draw a cat"},
         ]
-        assert _strip_image_failures(history) == [
+        assert strip_image_failures(history) == [
             {"role": "user", "content": "draw a tit"},
             {"role": "user", "content": "draw a cat"},
         ]
@@ -138,21 +138,21 @@ class TestStripImageFailures:
     def test_keeps_user_turns_that_look_like_reports(self) -> None:
         """A user complaining about a failure is a premise, not the bot's output."""
         history = [{"role": "user", "content": "image generation failed again, fix it"}]
-        assert _strip_image_failures(history) == history
+        assert strip_image_failures(history) == history
 
     def test_keeps_the_turn_that_delivered_an_image(self) -> None:
         """A successful image turn survives even when it mentions a retry."""
         history = [{"role": "assistant", "content": f"Second try worked: {MINTED_URL}"}]
-        assert _strip_image_failures(history) == history
+        assert strip_image_failures(history) == history
 
     def test_keeps_clean_assistant_turns(self) -> None:
         """Unrelated replies still anchor the thread."""
         history = [{"role": "assistant", "content": "The lads did it again."}]
-        assert _strip_image_failures(history) == history
+        assert strip_image_failures(history) == history
 
     def test_none_history_passes_through(self) -> None:
         """None is returned unchanged, matching the sibling strips."""
-        assert _strip_image_failures(None) is None
+        assert strip_image_failures(None) is None
 
 
 class TestGuardIsWiredIntoTheChatPath:

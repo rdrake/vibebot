@@ -36,6 +36,8 @@ src/llm/
 ├── agenda_runner.py    # The one scheduler wakeup: fires whatever is due
 ├── scheduled_tasks.py  # An @ask that runs later, once or on a repeat
 ├── unattended.py       # Model turns nobody is waiting on
+├── reply_guards.py     # Spots bad replies: nudges a retry, keeps them out of history
+├── safe_fetch.py       # Fetches a supplied URL, never a private address
 ├── client_clock.py     # A user's time zone, stored or asked of their client
 ├── github.py           # Reads GitHub links through GitHub's public API
 ├── spaceweather.py     # Space-weather feeds, parsing and astronomy

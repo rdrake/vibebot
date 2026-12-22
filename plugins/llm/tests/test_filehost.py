@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, ClassVar
 
 import pytest
 from llm.assistant import ToolCallbackResult
-from llm.service import _is_image_failure
+from llm.reply_guards import is_image_failure
 from supybot import ircmsgs
 
 from .conftest import make_completion_response, make_tool_call
@@ -307,7 +307,7 @@ class TestGuardsAcceptItsLinks:
     """A file host link has no img_ filename. Delivered is still delivered."""
 
     def test_a_delivered_link_is_not_a_failure_report(self) -> None:
-        assert not _is_image_failure(f"First attempt failed, here you go: {LINK}")
+        assert not is_image_failure(f"First attempt failed, here you go: {LINK}")
 
     def test_a_draw_that_returned_its_link_reaches_the_channel(
         self, make_service, mocker: MockerFixture

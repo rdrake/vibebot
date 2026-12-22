@@ -87,7 +87,7 @@ def is_http_url(text: str) -> bool:
 
 
 def _safe_background(url: str) -> bool:
-    from .service import validate_external_url
+    from .safe_fetch import validate_external_url
 
     return is_http_url(url) and validate_external_url(url)
 

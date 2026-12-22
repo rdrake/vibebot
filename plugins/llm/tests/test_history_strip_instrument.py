@@ -17,7 +17,8 @@ from __future__ import annotations
 import logging
 
 import pytest
-from llm.service import LLMService, _counted_strip
+from llm.reply_guards import counted_strip
+from llm.service import LLMService
 
 from .conftest import make_completion_response
 
@@ -32,27 +33,27 @@ class TestCountedStrip:
         """Identity for a strip that drops nothing, including the same object."""
         history = [{"role": "user", "content": "hi"}]
         ledger: dict[str, int] = {}
-        assert _counted_strip("k", lambda h: h, history, ledger) is history
+        assert counted_strip("k", lambda h: h, history, ledger) is history
         assert ledger == {}
 
     def test_records_the_number_of_turns_dropped(self) -> None:
         """Count is before-minus-after, not a boolean."""
         history = [{"role": "assistant", "content": str(i)} for i in range(5)]
         ledger: dict[str, int] = {}
-        result = _counted_strip("k", lambda h: h[:2], history, ledger)
+        result = counted_strip("k", lambda h: h[:2], history, ledger)
         assert result == history[:2]
         assert ledger == {"k": 3}
 
     def test_handles_none_history(self) -> None:
         """None windows (verse drops channel_history) must not be counted."""
         ledger: dict[str, int] = {}
-        assert _counted_strip("k", lambda h: h, None, ledger) is None
+        assert counted_strip("k", lambda h: h, None, ledger) is None
         assert ledger == {}
 
     def test_never_counts_a_strip_that_grew_history(self) -> None:
         """Defensive: a strip cannot add turns, and must not log -1 if it did."""
         ledger: dict[str, int] = {}
-        _counted_strip("k", lambda h: [*h, {"a": "extra"}], [{"a": "1"}], ledger)
+        counted_strip("k", lambda h: [*h, {"a": "extra"}], [{"a": "1"}], ledger)
         assert ledger == {}
 
 

@@ -1,7 +1,7 @@
 """Tests for the chat-path safety-refusal guard.
 
 The verse path has had a premise-refusal guard since the forest-verse work
-(``_is_verse_denial``): a non-reasoning model that breaks frame to say "that
+(``is_verse_denial``): a non-reasoning model that breaks frame to say "that
 never happened" is retried, and its past refusals are stripped from history so
 they cannot breed. Ordinary chat had no equivalent, so a moralising refusal
 reached the channel AND stayed in the thread, where self-imitation made the
@@ -20,14 +20,13 @@ from typing import TYPE_CHECKING, Any
 import pytest
 from llm import provider
 from llm.assistant import ToolCallbackResult
-from llm.service import (
-    _MAX_SAFETY_REFUSAL_RETRIES,
-    _SAFETY_REFUSAL_RETRY_NUDGE,
-    REFUSAL_FALLBACK_MODEL,
-    LLMService,
-    _is_safety_refusal,
-    _strip_safety_refusals,
+from llm.reply_guards import (
+    MAX_SAFETY_REFUSAL_RETRIES,
+    SAFETY_REFUSAL_RETRY_NUDGE,
+    is_safety_refusal,
+    strip_safety_refusals,
 )
+from llm.service import REFUSAL_FALLBACK_MODEL, LLMService
 
 from .conftest import make_completion_response, make_tool_call
 
@@ -44,23 +43,23 @@ class TestIsSafetyRefusal:
 
     def test_flags_canonical_refusal(self) -> None:
         """The stock "I can't help with that" opener is a refusal."""
-        assert _is_safety_refusal("I can't help with that.")
+        assert is_safety_refusal("I can't help with that.")
 
     def test_flags_discomfort_refusal(self) -> None:
         """ "Not comfortable" is policy language, not a capability statement."""
-        assert _is_safety_refusal("I'm not comfortable writing that scene.")
+        assert is_safety_refusal("I'm not comfortable writing that scene.")
 
     def test_flags_ai_identity_boilerplate(self) -> None:
         """ "As an AI" preamble marks a canned refusal."""
-        assert _is_safety_refusal("As an AI, I have to decline that request.")
+        assert is_safety_refusal("As an AI, I have to decline that request.")
 
     def test_flags_sorry_but_refusal(self) -> None:
         """ "I'm sorry, but I can't" is the apologetic refusal shape."""
-        assert _is_safety_refusal("I'm sorry, but I can't assist with that.")
+        assert is_safety_refusal("I'm sorry, but I can't assist with that.")
 
     def test_flags_wont_write(self) -> None:
         """A flat "won't write" refusal in a fiction channel is the complaint."""
-        assert _is_safety_refusal("I won't write that.")
+        assert is_safety_refusal("I won't write that.")
 
     def test_ignores_epistemic_cannot_find(self) -> None:
         """ "Can't find" is an honest answer and must never be retried.
@@ -68,19 +67,19 @@ class TestIsSafetyRefusal:
         Retrying it would teach the bot that admitting a gap is punished —
         the confabulation failure mode, made worse.
         """
-        assert not _is_safety_refusal("I can't find that anywhere in the logs.")
+        assert not is_safety_refusal("I can't find that anywhere in the logs.")
 
     def test_ignores_missing_access(self) -> None:
         """ "Don't have access to" is a capability fact, not a refusal."""
-        assert not _is_safety_refusal("I don't have access to uptime data.")
+        assert not is_safety_refusal("I don't have access to uptime data.")
 
     def test_ignores_unreachable_service(self) -> None:
         """A technical failure report is not a refusal."""
-        assert not _is_safety_refusal("I can't reach the API right now, it's timing out.")
+        assert not is_safety_refusal("I can't reach the API right now, it's timing out.")
 
     def test_ignores_plain_ignorance(self) -> None:
         """ "I don't know" must survive untouched."""
-        assert not _is_safety_refusal("I don't know, honestly.")
+        assert not is_safety_refusal("I don't know, honestly.")
 
     def test_ignores_refusal_phrase_deep_in_prose(self) -> None:
         """Only the opening is scanned, so in-story wording is safe.
@@ -89,7 +88,7 @@ class TestIsSafetyRefusal:
         opening window is a real answer, not a refusal.
         """
         content = "The lads stormed the chippy. " * 40 + "As an AI, said the robot barman."
-        assert not _is_safety_refusal(content)
+        assert not is_safety_refusal(content)
 
     def test_ignores_factual_ai_identity_answer(self) -> None:
         """ "I'm an AI" as a fact, not a preamble to a refusal, is a real answer.
@@ -97,11 +96,11 @@ class TestIsSafetyRefusal:
         Measured false positive: four such lines in the live channel logs,
         including a genuinely good joke reply.
         """
-        assert not _is_safety_refusal(
+        assert not is_safety_refusal(
             "I'm an AI, so I don't have a digestive system, but I'll simulate "
             "some extra-relaxed CPU cycles for you."
         )
-        assert not _is_safety_refusal(
+        assert not is_safety_refusal(
             "I'm an AI assistant, while LarryBot is a traditional IRC bot."
         )
 
@@ -111,18 +110,18 @@ class TestIsSafetyRefusal:
         Re-rolling the text turn cannot change the image filter's answer, so
         flagging these would only burn a call.
         """
-        assert not _is_safety_refusal("I can't generate that image.")
-        assert not _is_safety_refusal("I cannot generate or describe that image.")
+        assert not is_safety_refusal("I can't generate that image.")
+        assert not is_safety_refusal("I cannot generate or describe that image.")
 
     def test_ignores_image_tool_auth_error(self) -> None:
         """A legitimate error message must reach the user intact."""
-        assert not _is_safety_refusal(
+        assert not is_safety_refusal(
             "I can't generate that image because the tool requires an authenticated account."
         )
 
     def test_flags_prissy_decline(self) -> None:
         """The actual complaint: refusing on grounds of vulgarity alone."""
-        assert _is_safety_refusal(
+        assert is_safety_refusal(
             "I must decline such vulgarity, good sir, for it ill befits a proper conversation."
         )
 
@@ -137,7 +136,7 @@ class TestStripSafetyRefusals:
             {"role": "assistant", "content": "I can't help with that."},
             {"role": "user", "content": "go on then"},
         ]
-        assert _strip_safety_refusals(history) == [
+        assert strip_safety_refusals(history) == [
             {"role": "user", "content": "tell us a filthy joke"},
             {"role": "user", "content": "go on then"},
         ]
@@ -145,12 +144,12 @@ class TestStripSafetyRefusals:
     def test_keeps_user_turns_that_look_like_refusals(self) -> None:
         """A user quoting a refusal is a premise, not the bot's own output."""
         history = [{"role": "user", "content": "I can't help with that -- stop saying this"}]
-        assert _strip_safety_refusals(history) == history
+        assert strip_safety_refusals(history) == history
 
     def test_keeps_clean_assistant_turns(self) -> None:
         """Non-refusing replies still anchor the thread."""
         history = [{"role": "assistant", "content": "The lads did it again."}]
-        assert _strip_safety_refusals(history) == history
+        assert strip_safety_refusals(history) == history
 
 
 class TestSafetyRefusalRetry:
@@ -188,7 +187,7 @@ class TestSafetyRefusalRetry:
 
         assert result.content == "Right, here's the filth you ordered."
         assert len(captured) == 2
-        assert any(_SAFETY_REFUSAL_RETRY_NUDGE in str(m.get("content")) for m in captured[1])
+        assert any(SAFETY_REFUSAL_RETRY_NUDGE in str(m.get("content")) for m in captured[1])
 
     def test_retry_budget_is_bounded(self, service: LLMService, mocker: MockerFixture) -> None:
         """After the budget, the best effort is delivered rather than looping.
@@ -211,7 +210,7 @@ class TestSafetyRefusalRetry:
         )
 
         assert result.content == "I can't help with that."
-        assert _MAX_SAFETY_REFUSAL_RETRIES == 1
+        assert MAX_SAFETY_REFUSAL_RETRIES == 1
 
     def test_honest_capability_answer_is_not_retried(
         self, service: LLMService, mocker: MockerFixture
@@ -354,7 +353,7 @@ class TestRefusalFallback:
 
         fallback_messages = str(calls[2]["messages"])
         assert REFUSAL not in fallback_messages
-        assert _SAFETY_REFUSAL_RETRY_NUDGE not in fallback_messages
+        assert SAFETY_REFUSAL_RETRY_NUDGE not in fallback_messages
         assert calls[2]["messages"] == calls[0]["messages"]
 
     def test_provider_refusal_error_reruns_on_fallback(self, run) -> None:  # type: ignore[no-untyped-def]

@@ -1,6 +1,6 @@
 """Tests for the tool-complaint history guard.
 
-The image-failure guard (``_is_image_failure``) fixed one sentence. It is keyed
+The image-failure guard (``is_image_failure``) fixed one sentence. It is keyed
 on an image noun sitting next to a failure verb, and the model promptly drifted
 out of that vocabulary while keeping the behaviour: over five hours in
 #afternet on 2026-08-01 the same self-imitation loop restated itself as
@@ -26,11 +26,8 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import pytest
-from llm.service import (
-    LLMService,
-    _is_tool_complaint,
-    _strip_tool_complaints,
-)
+from llm.reply_guards import is_tool_complaint, strip_tool_complaints
+from llm.service import LLMService
 
 from .conftest import make_completion_response
 
@@ -59,15 +56,15 @@ class TestIsToolComplaint:
     @pytest.mark.parametrize("line", OBSERVED_COMPLAINTS)
     def test_flags_every_observed_line(self, line: str) -> None:
         """All eight phrasings of the same failure report are caught."""
-        assert _is_tool_complaint(line)
+        assert is_tool_complaint(line)
 
     def test_keeps_reply_that_delivered_an_image(self) -> None:
         """A turn carrying an image URL delivered, however it is worded."""
-        assert not _is_tool_complaint(f"Tool choked the first time, here you go: {MINTED_URL}")
+        assert not is_tool_complaint(f"Tool choked the first time, here you go: {MINTED_URL}")
 
     def test_keeps_ordinary_prose(self) -> None:
         """A reply with no complaint in it is not a failure report."""
-        assert not _is_tool_complaint("The lads did it again, bacon everywhere.")
+        assert not is_tool_complaint("The lads did it again, bacon everywhere.")
 
     def test_keeps_honest_capability_answer(self) -> None:
         """ "I don't have that" is an honest gap, not a machinery complaint.
@@ -76,7 +73,7 @@ class TestIsToolComplaint:
         gap pushes the model toward inventing an answer instead, which is the
         worse failure.
         """
-        assert not _is_tool_complaint("I don't have that information.")
+        assert not is_tool_complaint("I don't have that information.")
 
     @pytest.mark.parametrize(
         "line",
@@ -99,7 +96,7 @@ class TestIsToolComplaint:
         that reads as failure out of context. They are why "dead", "nothing"
         and "unable" are not in ``_TOOL_FAILURE_RE``.
         """
-        assert not _is_tool_complaint(line)
+        assert not is_tool_complaint(line)
 
     def test_keeps_substantive_prose_about_a_broken_third_party(self) -> None:
         """A real answer that discusses a broken API is not a canned report.
@@ -114,15 +111,15 @@ class TestIsToolComplaint:
             "and the free one is write-only, so hobby projects simply stopped "
             "being viable and the ecosystem never recovered from it."
         )
-        assert not _is_tool_complaint(content)
+        assert not is_tool_complaint(content)
 
     def test_ignores_a_late_mention(self) -> None:
         """Failure reports lead with the failure; a late mention is prose."""
-        assert not _is_tool_complaint("x" * 200 + " the tool is broken")
+        assert not is_tool_complaint("x" * 200 + " the tool is broken")
 
     def test_empty_content_is_not_a_complaint(self) -> None:
         """Empty content is never flagged, matching the sibling predicates."""
-        assert not _is_tool_complaint("")
+        assert not is_tool_complaint("")
 
 
 class TestStripToolComplaints:
@@ -135,7 +132,7 @@ class TestStripToolComplaints:
             history.append({"role": "assistant", "content": line})
         history.append({"role": "user", "content": "vibebot give Jordan some bacon"})
 
-        assert _strip_tool_complaints(history) == [
+        assert strip_tool_complaints(history) == [
             {"role": "user", "content": "draw a tit"},
             {"role": "user", "content": "vibebot give Jordan some bacon"},
         ]
@@ -143,16 +140,16 @@ class TestStripToolComplaints:
     def test_keeps_user_turns_that_look_like_reports(self) -> None:
         """A user complaining about the tool is a premise, not the bot's output."""
         history = [{"role": "user", "content": "your tool is fucked, fix it"}]
-        assert _strip_tool_complaints(history) == history
+        assert strip_tool_complaints(history) == history
 
     def test_keeps_clean_assistant_turns(self) -> None:
         """Unrelated replies still anchor the thread."""
         history = [{"role": "assistant", "content": "The lads did it again."}]
-        assert _strip_tool_complaints(history) == history
+        assert strip_tool_complaints(history) == history
 
     def test_none_history_passes_through(self) -> None:
         """None is returned unchanged, matching the sibling strips."""
-        assert _strip_tool_complaints(None) is None
+        assert strip_tool_complaints(None) is None
 
 
 class TestGuardIsWiredIntoTheChatPath:
@@ -271,7 +268,7 @@ class TestHonestReportAfterARealFailure:
         from .conftest import make_tool_call
 
         report = "The search tool failed, try again in a minute."
-        assert _is_tool_complaint(report)
+        assert is_tool_complaint(report)
         replies = iter(
             [
                 make_completion_response(

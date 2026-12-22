@@ -8,13 +8,9 @@ from typing import TYPE_CHECKING
 import pytest
 from hypothesis import given
 from hypothesis.strategies import characters, ip_addresses, lists, sampled_from, text, tuples
-from llm.service import (
-    LLMService,
-    _has_tool,
-    _is_job_marker_reply,
-    _strip_job_markers,
-    validate_external_url,
-)
+from llm.reply_guards import is_job_marker_reply, strip_job_markers
+from llm.safe_fetch import validate_external_url
+from llm.service import LLMService, _has_tool
 
 from .conftest import FAKE_PROVIDER_KEYS
 
@@ -1269,11 +1265,11 @@ class TestJobMarkerReply:
         ],
     )
     def test_marker_only_reply_is_caught(self, content: str) -> None:
-        assert _is_job_marker_reply(content) is True
+        assert is_job_marker_reply(content) is True
 
     @pytest.mark.parametrize("content", ["", "here you go [Generated image: x]"])
     def test_a_reply_that_says_something_is_left_alone(self, content: str) -> None:
-        assert _is_job_marker_reply(content) is False
+        assert is_job_marker_reply(content) is False
 
     def test_marker_only_turns_leave_history(self) -> None:
         history = [
@@ -1281,7 +1277,7 @@ class TestJobMarkerReply:
             {"role": "assistant", "content": "[Video job: abc123]"},
             {"role": "assistant", "content": "a real reply"},
         ]
-        assert _strip_job_markers(history) == [
+        assert strip_job_markers(history) == [
             {"role": "user", "content": "draw a cat"},
             {"role": "assistant", "content": "a real reply"},
         ]
