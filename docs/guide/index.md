@@ -81,7 +81,7 @@ hide:
 <dd markdown>Questions and follow-ups. It keeps the thread per person and channel, and reads images you link. `@usage` shows what it has spent. [AI commands](user/ai-commands.md)</dd>
 
 <dt>@draw a lighthouse in a storm, woodcut</dt>
-<dd markdown>A picture from a description. `@meme` captions a template, and `@story` builds a whole illustrated page. [Drawing](user/ai-commands.md#draw)</dd>
+<dd markdown>A picture from a description. `@meme` captions a template. [Drawing](user/ai-commands.md#draw)</dd>
 
 <dt>@remind tomorrow at 9am standup</dt>
 <dd markdown>One-off and recurring reminders in your own time zone, and scheduled tasks that run a query for you. [Reminders](user/reminders.md)</dd>

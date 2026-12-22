@@ -38,9 +38,8 @@ _NICK_PUNCTUATION = "?.!"
 
 # Drop a second identical addressed message to the same channel within this many
 # seconds. Kills relay echoes (LarryBot re-injecting a "vibebot …" line) and any
-# double entry-point that would otherwise spawn a duplicate answer — or, worse, a
-# duplicate illustrated story. Short enough that a user genuinely re-asking after
-# a beat is not blocked.
+# double entry-point that would otherwise spawn a duplicate answer. Short enough
+# that a user genuinely re-asking after a beat is not blocked.
 DEDUP_WINDOW = 12.0
 
 
@@ -154,8 +153,8 @@ class RecentLines:
     def seen(self, channel: str, text: str) -> bool:
         """True if identical addressed text hit ``channel`` within the dedup
         window — a relay echo (LarryBot re-injecting a "vibebot …" line) or a
-        double entry-point that would otherwise spawn a second answer, or a
-        second illustrated story. Records the sighting and prunes stale keys.
+        double entry-point that would otherwise spawn a second answer.
+        Records the sighting and prunes stale keys.
         """
         key = (channel or "", " ".join((text or "").split()).lower())
         now = time.time()

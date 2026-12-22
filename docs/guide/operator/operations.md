@@ -190,7 +190,7 @@ Everything the bot keeps lives under `~/.config/vibebot/`:
 | `conf/` | Limnoria's users, channels, networks and ignores |
 | `data/LLM.db` | Conversations, memories, custom instructions, reminders, scheduled tasks, usage |
 | `data/verse/` | One `.db` file per verse-enabled channel |
-| `data/web/llm/` | `@draw` and `@story` output, while `httpRoot` is empty |
+| `data/web/llm/` | Pictures and long-answer pages, while `httpRoot` is empty |
 | `data/` (the rest) | Other Limnoria plugins' data |
 
 The SQLite databases run in WAL mode, so recent writes can sit in the `-wal` file beside each database. A plain `cp` of `LLM.db` from a running bot can miss them or catch a half-written page. Take the copy one of two ways:
@@ -248,7 +248,7 @@ rm -r ~/.config/systemd/user/vibebot.service.d
 systemctl --user daemon-reload
 ```
 
-Both targets leave `~/.config/vibebot/` alone: `bot.conf`, the `env` file, and the `conf/`, `data/`, `logs/`, and `backup/` subdirectories are preserved. `data/` holds `LLM.db` (conversations, memories, usage), the per-channel verse databases under `data/verse/`, and, while `httpRoot` is empty, the `@draw` and `@story` output under `data/web/llm/`. Delete that directory only when you are sure you no longer want any of it; [Backup and restore](#backup-and-restore) covers taking a copy first.
+Both targets leave `~/.config/vibebot/` alone: `bot.conf`, the `env` file, and the `conf/`, `data/`, `logs/`, and `backup/` subdirectories are preserved. `data/` holds `LLM.db` (conversations, memories, usage), the per-channel verse databases under `data/verse/`, and, while `httpRoot` is empty, the pictures and pages under `data/web/llm/`. Delete that directory only when you are sure you no longer want any of it; [Backup and restore](#backup-and-restore) covers taking a copy first.
 
 If you set `httpRoot`, that output lands there instead, outside `~/.config/vibebot/`; the shipped unit mounts `/var/www/llm` for that case, and removing the config directory leaves it behind.
 

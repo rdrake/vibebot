@@ -35,7 +35,7 @@ Act with `@rp`, not `@ask`: `@ask` always takes the ordinary chat path and never
 <div class="vb-steps" markdown>
 
 1. **Join.** `@verseopt in`, in the channel. You get an avatar and a starting place.
-2. **Give it a voice.** `@avatar <persona>` describes who your avatar is. It is optional, and it needs a logged-in network account. The same persona voices your avatar in every verse channel and colours your [`@story`](ai-commands.md#story) pages. See [Avatar persona](memory.md#avatar-persona).
+2. **Give it a voice.** `@avatar <persona>` describes who your avatar is. It is optional, and it needs a logged-in network account. The same persona voices your avatar in every verse channel. See [Avatar persona](memory.md#avatar-persona).
 3. **Look around.** `@verse` says where your avatar is, `@look <name>` describes any person, place, faction or item in the world, and `@who` lists everyone playing and where they are.
 
 </div>
@@ -51,7 +51,6 @@ If the bot says you lack a capability, the operator has limited who can play. As
 | `@rp <text>` | One turn as your avatar. The bot answers in character |
 | `@rp on` | Every message you address to the bot is an in-character turn, until `@rp off` |
 | Address the bot and name someone or something in the world | A tale: six or more paragraphs in your avatar's voice. The channel sees a one-line teaser and a link to the full text |
-| The same, asking it to *illustrate* (or "comic", "storybook", "with pictures") | An illustrated page, where the operator has turned storybooks on |
 | The same, asking it to *draw*, *sketch* or *paint* | A single picture, drawn from what the world says about its subject |
 | A question that has nothing to do with the world | A straight answer, not a tall tale |
 
@@ -59,13 +58,11 @@ If the bot says you lack a capability, the operator has limited who can play. As
 
 Naming something the world knows, or the channel's trigger word, is what turns a message into a tale. The trigger word is "verse" unless the operator picked another. A tale needs an avatar: without one, naming a character just gets you an ordinary answer that keeps to the world's facts.
 
-An illustrated page needs a logged-in account and the right to draw, and it shares `@story`'s limit of one page every five minutes per account. With storybooks off, an illustrate request gets an ordinary answer instead.
-
 `@rp` counts against your `@ask` rate limit.
 
 ### Out of character
 
-Start a message with `//`, or wrap the whole thing in `((...))`, and the bot answers it as ordinary chat. That works mid-`@rp on`, and it never starts a tale or an illustrated page:
+Start a message with `//`, or wrap the whole thing in `((...))`, and the bot answers it as ordinary chat. That works mid-`@rp on`, and it never starts a tale:
 
 ```irc
 <you>     VibeBot, // is the bot lagging for anyone else?

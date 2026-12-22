@@ -265,9 +265,8 @@ tool set, advertised to every speaker whether or not they have opted in,
 so the channel's cacheable prompt prefix stays byte-identical across
 users; calls from a speaker with no avatar land on denial handlers. The
 set is `verse_act`, `verse_move`, `verse_look`, `verse_recall`,
-`verse_record`, `verse_edit` (refused unless the caller holds
-`llm.verse.edit`), and `verse_storybook` (present only when
-`verseStorybookEnabled` is on). See
+`verse_record` and `verse_edit` (refused unless the caller holds
+`llm.verse.edit`). See
 [verse operations](../operator/verse.md).
 
 ## Operator config

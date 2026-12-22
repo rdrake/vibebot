@@ -50,7 +50,6 @@ if TYPE_CHECKING:
     from .sign_on_watch import SignOnWatches
     from .turn_log import TurnLog
     from .verse.engine import VerseEngine, VerseRoute
-    from .verse.storybooks import Storybooks
     from .weather import Weather
 
 _ = PluginInternationalization("LLM")
@@ -141,7 +140,6 @@ class Host(Protocol):
     _memes: MemeMaker
     _memories: Memories
     _sign_on_watches: SignOnWatches
-    _storybooks: Storybooks
     _verse: VerseEngine
     _weather: Weather
 
@@ -221,12 +219,6 @@ class Answers:
             else:
                 if aside:
                     text = strip_ooc(text)
-                elif (
-                    in_story_channel
-                    and just_talking
-                    and self._starts_a_storybook(msg, caller, text)
-                ):
-                    return
                 plan = self._chat_beside_a_story(caller, text) if in_story_channel else Plan()
             self._answer(irc, msg, text, caller, plan, entry_route=entry_route)
         finally:
@@ -240,21 +232,6 @@ class Answers:
             not aside and verse.wants_inline_story(caller, text)
         )
 
-    def _starts_a_storybook(self, msg: ircmsgs.IrcMsg, caller: Caller, text: str) -> bool:
-        """Whether this asked for an illustrated tale, which is now being made."""
-        brief = self._host._storybooks.ambient_brief(msg, caller, text)
-        if brief is None:
-            return False
-        self._host._storybooks.submit(
-            caller=caller,
-            persona=self._host._verse.persona(caller.identity),
-            brief=brief,
-            max_images=int(
-                self._host.registryValue("verseStorybookMaxImages", caller.reply_target) or 3
-            ),
-        )
-        return True
-
     def _scene(self, route: VerseRoute, msg: ircmsgs.IrcMsg, caller: Caller) -> Plan:
         """A turn in the story, spoken by the caller's avatar."""
         verse, channel = self._host._verse, caller.reply_target
@@ -264,10 +241,6 @@ class Answers:
         handlers["verse_edit"] = verse.edit_handler(
             msg=msg, store=route.store, account=caller.identity.account
         )
-        if self._host.registryValue("verseStorybookEnabled", channel):
-            handlers["verse_storybook"] = self._host._storybooks.tool_handler(
-                msg=msg, caller=caller, persona=verse.persona(caller.identity)
-            )
         model = self._host.registryValue("verseModel", channel) or None
         if model is None and channel not in self._warned_no_verse_model:
             self._warned_no_verse_model.add(channel)
@@ -294,7 +267,7 @@ class Answers:
         ``verseChatRecordEnabled``, ordinary talk can add to the story.
         """
         verse = self._host._verse
-        tools = verse.tool_specs(caller.reply_target)
+        tools = verse.tool_specs()
         handlers = dict(make_verse_denial_handlers(tools))
         if record := verse.chat_record_handler(caller):
             handlers["verse_record"] = record
@@ -617,9 +590,6 @@ class Answers:
             # one model narrated its silence instead.
             label = REMINDER_MUTATION_CONTEXT_NOTES[tool]
             return f"[{label}: {detail}]" if detail else f"[{label}]"
-        if tool == "verse_storybook" and not (result.final_text_after_tools or "").strip():
-            # The page's link follows from a background job.
-            return response
         if tool in SILENT_TOOLS and not (response or "").strip():
             return f"[{detail}]" if detail else "[reacted]"
         return None

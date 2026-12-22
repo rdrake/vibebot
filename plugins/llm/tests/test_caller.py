@@ -15,8 +15,6 @@ from typing import TYPE_CHECKING
 import pytest
 from llm.identity import Caller, Identity
 from llm.turn import AssistantResult, Spend
-from llm.verse.engine import VerseRoute
-from llm.verse.story_writer import StorybookResult
 
 from .conftest import assistant_result, make_caller, make_registry_side_effect
 
@@ -106,25 +104,6 @@ class TestDeliveryGoesToTheNick:
 
         targets = {call.args[1].args[0] for call in plugin.delivery.queue.call_args_list}
         assert targets == {NICK}
-
-    def test_pm_story_reaches_the_nick_and_books_the_account(
-        self, plugin_env, mocker: MockerFixture
-    ) -> None:
-        """GIVEN @story from a PM WHEN the page is ready THEN the link is PM'd
-        to alice and the spend is booked under her storage key."""
-        plugin, irc, msg = plugin_env
-        caller = make_caller(irc, msg, NICK, account=ACCOUNT)
-        plugin._storybooks.writer.write.return_value = StorybookResult(
-            url="http://h/llm/story_x.html", title="A Tale", image_count=0, dropped=0
-        )
-        mocker.patch.object(plugin._llm_executor, "submit", side_effect=lambda _l, fn, *a: fn(*a))
-        mocker.patch("llm.plugin.world.ircs", [irc])
-        queue = mocker.patch.object(plugin.delivery, "queue", return_value=True)
-
-        plugin._storybooks.submit(caller=caller, persona="", brief="a tale")
-
-        assert queue.call_args.args[1].args[0] == NICK
-        assert plugin.db.log_usage.call_args.kwargs["nick"] == ACCOUNT
 
     def test_pm_reaction_tools_target_the_nick(self, plugin_env) -> None:
         """The react/redact/notify tools are built for the reply target."""
@@ -218,27 +197,15 @@ class TestPersonalDataNeedsAPersonalKey:
         get_store.assert_not_called()
 
     @pytest.mark.parametrize(("account", "reads"), [(None, False), (ACCOUNT, True)])
-    def test_storybook_persona_needs_a_personal_key(
-        self, plugin_env, mocker: MockerFixture, account: str | None, reads: bool
+    def test_avatar_persona_needs_a_personal_key(
+        self, plugin_env, account: str | None, reads: bool
     ) -> None:
-        """GIVEN a verse turn with the storybook tool WHEN the caller is not
-        authenticated THEN their nick does not read the persona stored under
-        a matching account name."""
-        plugin, irc, msg = plugin_env
-        plugin.registryValue.side_effect = make_registry_side_effect(
-            {"verseStorybookEnabled": True}
-        )
-        caller = make_caller(irc, msg, NICK, account=account, channel="#test")
-        mocker.patch.object(plugin._verse, "handlers_for", return_value={})
-        mocker.patch.object(plugin._verse, "edit_handler")
-        mocker.patch.object(plugin._storybooks, "tool_handler")
-        mocker.patch.object(plugin.answers, "_send", return_value=("", False))
+        """GIVEN a caller who is not authenticated THEN their nick does not read
+        the persona stored under a matching account name."""
+        plugin, _irc, _msg = plugin_env
         plugin.db.get_avatar_persona.return_value = "someone's persona"
-        plugin.db.get_memories.return_value = []
-        plugin.db.get_instruction.return_value = None
-        scene = VerseRoute(avatar_id=1, system_prompt="", tools=[], store=mocker.MagicMock())
-        mocker.patch.object(plugin._verse, "route_for", return_value=scene)
 
-        plugin.answers.ask(irc, msg, "hello", caller, entry_route="ask")
+        persona = plugin._verse.persona(Identity(NICK, account))
 
+        assert persona == ("someone's persona" if reads else "")
         assert plugin.db.get_avatar_persona.called is reads

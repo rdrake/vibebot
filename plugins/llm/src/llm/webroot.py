@@ -90,12 +90,6 @@ class WebRoot:
             image_bytes, extension = png_to_jpeg(image_bytes)
         return self._upload(image_bytes, extension) or self._write("img", extension, image_bytes)
 
-    def image_ref(self, url: str) -> str:
-        """Reference to embed in a generated page: a bare filename for images we
-        host next to the page, the absolute URL for externally-hosted ones."""
-        _, url_base = self.paths()
-        return url.rsplit("/", 1)[-1] if url.startswith(url_base.rstrip("/") + "/") else url
-
     def image_hosts(self) -> frozenset[str]:
         """Hosts that only this bot can legitimately publish images to.
 

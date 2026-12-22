@@ -635,8 +635,8 @@ def _anthropic_tool(tool: dict[str, Any]) -> dict[str, Any]:
 
 # Models that answer a forced tool_choice ("any" or "tool") with a 400. Haiku
 # 5.5 still accepts it. Every forcing caller fires on a message that asks for
-# the tool (an explicit search, reminder or storybook request, or the image
-# retry nudge), so "auto" leaves the call to the model instead of failing.
+# the tool (an explicit search or reminder request, or the image retry nudge),
+# so "auto" leaves the call to the model instead of failing.
 _NO_FORCED_TOOL_CHOICE = frozenset(
     {
         "claude-opus-5-5",

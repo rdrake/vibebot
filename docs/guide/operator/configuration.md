@@ -61,7 +61,7 @@ The other roles run on fixed models:
 | Role | Model | Notes |
 |------|-------|-------|
 | Refusal fallback | `xai/grok-4-1-fast-non-reasoning` | Re-runs a chat turn once when its model refuses: an Anthropic `stop_reason` refusal (at once, with no retry), a policy refusal that survives its one retry, or a provider refusal error. The fallback gets the original request without the refusal. Skipped when the turn already runs on this model, when `XAI_API_KEY` is unset, or when a tool that changes something (a reminder, an image, a memory) already worked this turn, since the re-run would repeat it. Its cost books at `xai/grok-4.3` rates, the model behind the alias |
-| Images | `xai/grok-imagine-image` | `@draw`, `@story` and the `generate_image` tool |
+| Images | `xai/grok-imagine-image` | `@draw` and the `generate_image` tool |
 | Search | `assistantModel` when it is an `anthropic/` model, else `xai/grok-4.3` | Web search, URL fetch and [subject research](#subject-research). On an Anthropic model these use Anthropic's `web_search` and `web_fetch` server tools ($10 per 1,000 searches on top of tokens); on xAI, the Responses API's `web_search`. GitHub links skip it: they are read through GitHub's API, as are questions about a GitHub project, through the `github` tool. A request can run at most three searches |
 | Meme picker | `anthropic/claude-haiku-5-5` | Picks a template and writes captions when `@meme` (or `make_meme`'s `brief`) names no template the catalog knows. It opens on a short list (the 40 most popular templates plus up to 20 sharing a word with the request, about 5K prompt tokens) and can call a `search_templates` tool up to twice to reach the rest of the catalog. No search: one call, about 5K tokens, 2 s. Each search is another round trip: about 12K tokens and 4 s with one, 19K and 6 s with two. Under $0.003 either way. [Subject research](#subject-research) runs first, adding one search-model call and a few seconds to every picker request |
 | Meme picture edits | `xai/grok-imagine-image` | The picker's `draw` (and `make_meme`'s). Templates with picture slots get one generated picture per slot (`/v1/images/generations`), masked into the blank; other templates send the captioned meme to `/v1/images/edits`. About $0.02 per picture, refusals billed too |
@@ -139,20 +139,6 @@ The verse is the per-channel world model. See [The verse](verse.md) for concepts
 
 Fixed behaviour: sticky `@rp on` roleplay lapses after 15 minutes without an in-character turn, and each such turn restarts the clock. Compaction runs daily at 03:00 local time, compacts events older than 30 days, and skips verses with fewer than 20 events in total. Auto-created non-player characters (NPCs) retire after 14 days without a mention; pinned entities are exempt. One `verse_record` call names at most 8 actors. IRCv3 emoji reactions to verse lines are captured as an offline approval signal.
 
-### Storybook
-
-These caps cover both illustrated-page paths: the `verse_storybook` tool on verse turns, and the standalone `@story` command. `@story` needs no verse — it is gated like `@draw`, on `llm.draw` plus an authenticated account — so these limits still bind in a channel where `verseEnabled` is `False`. The `verse` prefix is historical; renaming the keys would orphan existing `bot.conf` values.
-
-| Setting | Scope | Default | Description |
-|---------|-------|---------|-------------|
-| `verseStorybookEnabled` | channel | `False` | Expose the `verse_storybook` tool on verse turns. It does **not** gate `@story` |
-| `verseStorybookMaxImages` | channel | `5` | Cap on illustrations per storybook |
-| `verseStorybookCooldownSeconds` | channel | `300` | Per-account cooldown between storybooks |
-
-A storybook body is capped at 6,000 characters, each illustration gets 45 seconds, and a verse turn makes at most one storybook.
-
-Turning `verseStorybookEnabled` off does not stop image costs on its own, because `@story` still runs. What bounds them is `verseStorybookMaxImages` per page and the per-account cooldown between pages; there is no daily image cap.
-
 ## Memory
 
 Memory extraction runs after a stored `@ask` or chat reply to an authenticated user, and stops once that user holds 50 durable memories; `memoryModel` (under [Model selection](#model-selection)) picks its model. A candidate fact needs 2 mentions before it is promoted, an unreinforced candidate is pruned after 14 days, durable memories are capped at 50 per user, and cleanup runs every 3 extraction passes that promote something.
@@ -175,7 +161,7 @@ Per-user history keeps the last 20 messages; the shared channel context keeps 10
 
 ## Rate limiting
 
-Rate limits follow the pattern `{command}{tier}RateLimitCount` and `{command}{tier}RateLimitWindow` for the commands `ask`, `draw`, `meme`, and `story`. All rate-limit settings are global. `ask` has unregistered, registered and Trusted tiers; `draw`, `meme` and `story` require an authenticated account, so only the registered and Trusted tiers apply to them. See [Rate limiting and security](rate-limiting-security.md) for tiers and defaults.
+Rate limits follow the pattern `{command}{tier}RateLimitCount` and `{command}{tier}RateLimitWindow` for the commands `ask`, `draw` and `meme`. All rate-limit settings are global. `ask` has unregistered, registered and Trusted tiers; `draw` and `meme` require an authenticated account, so only the registered and Trusted tiers apply to them. See [Rate limiting and security](rate-limiting-security.md) for tiers and defaults.
 
 ## Bot-to-bot loops
 
@@ -203,11 +189,11 @@ Replies that wrap to at most 3 IRC lines go inline as one IRCv3 `draft/multiline
 
 ### Generated images and the network's file host
 
-When the server advertises IRCv3 `draft/FILEHOST` and grants `draft/authtoken`, generated images go to the network's file host and storybook pages embed the absolute URL. There is nothing to configure and no key to hold: the bot asks the server for a single-use token (`TOKEN GENERATE FILEHOST`) for each image. Pages themselves (long answers, stories) still come from your own HTTP server.
+When the server advertises IRCv3 `draft/FILEHOST` and grants `draft/authtoken`, generated images go to the network's file host. There is nothing to configure and no key to hold: the bot asks the server for a single-use token (`TOKEN GENERATE FILEHOST`) for each image. Pages (long answers, verse tales) still come from your own HTTP server.
 
 It needs `supybot.protocols.irc.experimentalExtensions` on, a server that advertises a host, and the bot logged in to an account. On AfterNET, FractalRealities advertises `paste.boxlabs.uk`, and not every server advertises a host.
 
-Every failure stores the image locally under `httpRoot` instead, at the cost of a slower draw. Look for log lines starting `filehost:` or `Filehost upload`. A bot that is not logged in logs `server refused a token: ACCOUNT_REQUIRED`. The host sets its own retention and limits: `paste.boxlabs.uk` keeps uploads for 30 days, so an old storybook page loses its pictures, and the software behind it defaults to 30 uploads an hour per account, so a large storybook can finish on local storage.
+Every failure stores the image locally under `httpRoot` instead, at the cost of a slower draw. Look for log lines starting `filehost:` or `Filehost upload`. A bot that is not logged in logs `server refused a token: ACCOUNT_REQUIRED`. The host sets its own retention and limits: `paste.boxlabs.uk` keeps uploads for 30 days, and the software behind it defaults to 30 uploads an hour per account.
 
 ## Limnoria tool bridge
 

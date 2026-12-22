@@ -22,7 +22,7 @@ if TYPE_CHECKING:
 _PYGMENTS_CSS = HtmlFormatter(style="friendly").get_style_defs(".highlight")
 
 # Head/CSS blocks for generated HTML pages. Two themes: the storybook parchment
-# for @story pages and a plain readable default for answers and code pastes.
+# for verse scenes and a plain readable default for answers and code pastes.
 # Saved pages are baked static files — a theme change only affects future pages.
 
 _STORYBOOK_FONTS_HEAD = """\
@@ -202,7 +202,7 @@ def render_page(content: str, *, title: str, style: str, image_bases: Sequence[s
     rendered = sanitize_html(rendered)
     rendered = keep_own_images(rendered, image_bases)
 
-    # Theme selection: storybook parchment for @story pages, plain readable
+    # Theme selection: storybook parchment for verse scenes, plain readable
     # theme elsewhere. KaTeX only on answer pages (math never appears in
     # stories); Google Fonts only on story pages.
     if style == "story":
@@ -312,9 +312,8 @@ def sanitize_html(html: str) -> str:
 def keep_own_images(html: str, bases: Sequence[str]) -> str:
     """Drop every <img> that is neither a bare filename nor under ``bases``.
 
-    An image hosted elsewhere is a tracking pixel waiting for a reader. A
-    storybook's own pictures are bare filenames beside the page, or absolute
-    links to the network's file host.
+    An image hosted elsewhere is a tracking pixel waiting for a reader. The
+    bot's own pictures sit beside the page, or on the network's file host.
     """
 
     def _ok(src: str) -> bool:
@@ -331,32 +330,3 @@ def keep_own_images(html: str, bases: Sequence[str]) -> str:
         return tag if (src_m and _ok(src_m.group(1))) else ""
 
     return re.sub(r"<img\b[^>]*>", _sub, html)
-
-
-def strip_images(story_markdown: str) -> str:
-    """Remove model-echoed raw image syntax so only server-placed markers
-    (re-inserted from validated structured fields) are honored."""
-    return re.sub(r"!\[[^\]]*\]\([^)]*\)", "", story_markdown)
-
-
-def embed_illustrations(
-    story_markdown: str, illos: dict[int, tuple[str, str]]
-) -> tuple[str, set[int]]:
-    """Replace [[illustration:N]] with ![caption](url) + emphasised caption.
-
-    Single regex pass (no 1-vs-11 substring collision). First marker per id
-    wins; later duplicates and orphan markers are removed. Returns
-    (markdown, used_ids).
-    """
-    used: set[int] = set()
-
-    def repl(m: re.Match[str]) -> str:
-        n = int(m.group(1))
-        if n in illos and n not in used:
-            used.add(n)
-            caption, url = illos[n]
-            return f"![{caption}]({url})\n\n*{caption}*"
-        return ""
-
-    out = re.sub(r"\[\[illustration:(\d+)\]\]", repl, story_markdown)
-    return out, used

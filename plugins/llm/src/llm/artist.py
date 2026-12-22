@@ -1,4 +1,4 @@
-"""Everything drawn: ``@draw``, storybook illustrations and meme pictures."""
+"""Everything drawn: ``@draw`` and meme pictures."""
 
 from __future__ import annotations
 

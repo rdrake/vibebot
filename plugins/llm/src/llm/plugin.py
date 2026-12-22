@@ -67,7 +67,6 @@ from .verse import operator
 from .verse.commands import VerseCommands
 from .verse.engine import VerseEngine
 from .verse.stores import VerseStores
-from .verse.storybooks import Storybooks
 from .verse.upkeep import VerseUpkeep
 
 if TYPE_CHECKING:
@@ -179,7 +178,6 @@ class LLM(VerseCommands, PersonalCommands, ServerReplies, callbacks.Plugin):
 
         stores = VerseStores(Path(conf.supybot.directories.data()) / "verse")
         self._verse = VerseEngine(self, stores)
-        self._storybooks = Storybooks(self, self._verse)
         self._verse_upkeep = VerseUpkeep(self, self._verse)
         self._purge_tokens = operator.PurgeTokens()
 
@@ -1028,52 +1026,6 @@ class LLM(VerseCommands, PersonalCommands, ServerReplies, callbacks.Plugin):
         self.delivery.reply(irc, ircquery.format_names(target, result.nicks))
 
     names = wrap(names, [optional("something")])
-
-    def story(
-        self,
-        irc: callbacks.Irc,
-        msg: IrcMsg,
-        args: list,
-        text: str,
-    ) -> None:
-        """<brief>
-
-        Generate an illustrated page from your description and post a link when
-        it's ready. Either tells an illustrated tale OR explains a concept with
-        diagrams as a learning aid — picks the mode from your brief. Draws a few
-        AI illustrations, no verse mode required. Same image-spend gate as @draw
-        (authenticated + llm.draw).
-
-        Examples:
-          @story an illustrated tale of stinky lads winning the pub quiz
-          @story explain how photosynthesis works, with diagrams
-        """
-        # Skip ZNC playback messages
-        if self._is_old_message(msg):
-            return
-
-        caller = self._admit(irc, msg, text, "story", require_account=True)
-        if caller is None:
-            return
-        channel = caller.reply_target
-
-        brief = (text or "").strip()
-        if not brief:
-            self.delivery.error(irc, _("Tell me what the story should be about."))
-            return
-
-        # Per-account cooldown (shared with verse_storybook), reserve-at-start.
-        if not self._storybooks.reserve(caller.identity.account, channel):
-            self.delivery.error(irc, _("Storybook cooldown is active — try again in a bit."))
-            return
-
-        # Fire-and-return: the page is rendered + posted asynchronously, so the
-        # user gets the link when it's ready with no interim chatter (mirrors
-        # the verse_storybook UX). Persona is the caller's avatar voice if set.
-        persona = self._verse.persona(caller.identity)
-        self._storybooks.submit(caller=caller, persona=persona, brief=brief)
-
-    story = wrap(story, [("checkCapability", "llm.draw"), "text"])
 
     def usage(
         self,

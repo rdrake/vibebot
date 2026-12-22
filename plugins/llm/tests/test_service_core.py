@@ -273,7 +273,7 @@ class TestXssSanitization:
     def test_sanitize_html_strips_onerror(self) -> None:
         """GIVEN HTML with onerror attribute WHEN sanitized THEN onerror removed.
 
-        img is now an allowed tag (for storybook illustrations), but only the
+        img is an allowed tag, but only the
         safe attributes (src, alt, title) are kept; event handlers are stripped.
         """
         malicious = '<img src="x" onerror="alert(\'xss\')">'

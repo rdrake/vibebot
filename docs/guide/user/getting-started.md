@@ -59,7 +59,7 @@ The two paths do not overlap completely. Chat handles questions, images, code, w
 
 ## Accounts and permissions
 
-`@draw`, `@meme`, `@story`, `@memories`, `@instruct`, `@avatar`, `@tz` and scheduled tasks need you logged in to your AfterNET network account, because the bot files your data under that account, not your nick. Log in the way your client normally does, such as SASL, before using them. Plain chat and `@ask` work without an account.
+`@draw`, `@meme`, `@memories`, `@instruct`, `@avatar`, `@tz` and scheduled tasks need you logged in to your AfterNET network account, because the bot files your data under that account, not your nick. Log in the way your client normally does, such as SASL, before using them. Plain chat and `@ask` work without an account.
 
 ## When the bot says no { #rate-limits }
 
@@ -67,7 +67,6 @@ The two paths do not overlap completely. Chat handles questions, images, code, w
 |--------------|---------------|------------|
 | `You must be identified to use this command.` | You aren't logged in to your network account | Log in, then try again |
 | `Rate limit exceeded for draw. Try again in 300s.` | You hit that command's limit. The number is the length of the window, not the time left | Wait up to that long |
-| `Storybook cooldown is active — try again in a bit.` | One `@story` page per person every five minutes, for everyone | Wait five minutes |
 | `You don't have the llm.draw capability…` | Your operator hasn't given you that command | Ask your operator |
 | `Blocked by the image filter. Try a different subject.` (or similar) | The image provider refused the picture, and the bot already tried rewording it | Pick a different subject; rewording it yourself rarely helps |
 | `The model refused that one outright. Try rewording it.` (or similar) | The chat model declined the request | Rephrase it, or ask something else |
@@ -79,9 +78,8 @@ The limits, per person:
 | `@ask` and chat | 15 a minute | the same |
 | `@draw` | 2 per 5 minutes | 5 a minute |
 | `@meme` | 6 a minute | 12 a minute |
-| `@story` | 1 per 5 minutes | the same |
 
-Trusted is a status your operator can give you. Bot admins and owners skip every limit except `@story`'s. Scheduled reminders and tasks check your `@ask` limit when they fire but never use it up.
+Trusted is a status your operator can give you. Bot admins and owners skip every limit. Scheduled reminders and tasks check your `@ask` limit when they fire but never use it up.
 
 ## The verse
 
@@ -94,7 +92,6 @@ Some channels host a shared story world where you play an avatar: join with `@ve
 | `@ask` | Ask the AI a question (supports vision and follow-ups) | [AI commands](ai-commands.md#ask) |
 | `@draw` | Generate an image from a text description | [AI commands](ai-commands.md#draw) |
 | `@meme` | Caption a meme template, or let the bot pick one | [AI commands](ai-commands.md#meme) |
-| `@story` | Generate an illustrated story or explainer page | [AI commands](ai-commands.md#story) |
 | `@forget` | Clear your conversation context, plus the channel's shared recent history when run in that channel | [Memory](memory.md#conversation-context) |
 | `@memories` | Manage stored facts about you | [Memory](memory.md#saved-memories) |
 | `@instruct` | Set persistent instructions for `@ask` and mentions | [Memory](memory.md#custom-instructions) |

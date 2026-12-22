@@ -102,18 +102,6 @@ WEATHER_QUESTION_RE = re.compile(
 # from whatever page the search found instead.
 GITHUB_QUESTION_RE = re.compile(r"\bgithub\b", re.IGNORECASE)
 
-# Explicit "I want pictures" cues. grok is flaky about calling verse_storybook
-# from prompt guidance alone, and every inline-narrated story already in the
-# channel history reinforces narrating the next one — so when the user clearly
-# asks for an ILLUSTRATED telling we force the tool (see force_initial_storybook).
-# Deliberately tight: a bare "tell me a story" must NOT match (plain stories
-# narrate inline); only an explicit illustration cue does.
-EXPLICIT_STORYBOOK_RE = re.compile(
-    r"\b(illustrat\w*|storybook|story\s*book|picture\s*book|comic|diagram\w*|"
-    r"with\s+pictures)\b",
-    re.IGNORECASE,
-)
-
 # Any chat mention of a reminder. Unlike the regexes above this forces "some
 # tool", not a named one, so a false positive costs one list call. On
 # 2026-09-25 gemini answered "cancel my reminder" and then "list my reminders"
@@ -468,7 +456,6 @@ def _forced(tool: str) -> dict[str, Any]:
 class _StepOutcome:
     """What one step's tool calls achieved, for the short-circuits after it."""
 
-    storybook: bool = False
     silent: bool = False
     # In call order, and this step's only: the short-circuit delivers these
     # and nothing else.
@@ -689,10 +676,6 @@ class AssistantTurn:
     def _first_tool_choice(self) -> dict[str, Any] | str | None:
         """The tool the first step must call, when the prompt asks for one by name."""
         prompt = self._request.prompt
-        # verse_storybook is offered only on a verse route with the channel
-        # flag on, so having the tool is the gate.
-        if self._has_tool("verse_storybook") and EXPLICIT_STORYBOOK_RE.search(prompt):
-            return _forced("verse_storybook")
         if (
             self._profile.force_search_on_explicit
             and self._request.search_fn is not None
@@ -970,8 +953,6 @@ class AssistantTurn:
         self._last_tool_message = message
         if name in LIVE_DATA_TOOLS:
             self._executor.live_data_used = True
-        if name == "verse_storybook" and parsed.get("status") == "ok":
-            outcome.storybook = True
         if name in SILENT_TOOLS:
             outcome.silent = True
         if makes_image:
@@ -986,14 +967,6 @@ class AssistantTurn:
     ) -> AssistantResult | None:
         """End the turn when the tools were the answer and prose would only narrate."""
         called = {call.name for call in reply.tool_calls}
-        if outcome.storybook:
-            # The page link arrives from a background job. A sentence now and
-            # a surprise link 30 s later read as two unrelated things.
-            self._log.info(
-                "assistant_completion: short-circuit after verse_storybook, skipping step_%i",
-                next_step,
-            )
-            return self._result("", last_successful_tool="verse_storybook")
         if outcome.silent and called <= SILENT_TOOLS:
             # The emoji, or the deleted line, is the reply.
             self._log.info(

@@ -37,7 +37,7 @@ One fact's life, from the first time a user says it:
 
 Two paths write memories, and only the first goes through the candidate stage:
 
-- **Automatic extraction** after a successful, delivered `@ask` reply to an authenticated user, on that user. Nick-addressed chat and verse turns share the `@ask` path and count; `@draw` and `@story` never extract, and unauthenticated callers never do.
+- **Automatic extraction** after a successful, delivered `@ask` reply to an authenticated user, on that user. Nick-addressed chat and verse turns share the `@ask` path and count; `@draw` never extracts, and unauthenticated callers never do.
 - **`save_memory`**, the tool the model calls when a user says "remember this". It writes straight to the durable table so an explicit preference sticks at once, and it does not check the cap, so it can carry a user past 50.
 
 ## What users see
