@@ -120,16 +120,18 @@ def db_path_for_channel(base_dir: Path, channel: str) -> Path:
 
 
 class VerseStore:
-    """Per-channel verse SQLite store. Thread-local connection + WAL +
-    per-store write lock. Mirrors plugins/llm/src/llm/persistence.py:160-229,
-    with an added threading.Lock to serialise writers across IRC commands."""
+    """One channel's verse, in its own SQLite file.
+
+    Each thread has its own connection, and a lock lets one of them write at
+    a time.
+    """
 
     def __init__(self, base_dir: Path, channel: str) -> None:
         self.path = db_path_for_channel(base_dir, channel)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._local = threading.local()
         self._lock = threading.Lock()
-        self._migrate()
+        self._create_schema()
 
     def _connect(self) -> sqlite3.Connection:
         conn: sqlite3.Connection | None = getattr(self._local, "conn", None)
@@ -160,113 +162,26 @@ class VerseStore:
                 conn.rollback()
                 raise
 
-    def _migrate(self) -> None:
-        # NOTE: executescript() implicitly commits before running; do NOT wrap
-        # in write_transaction. Mirrors persistence.py:225-229.
-        conn = self._connect()
-        conn.executescript(_SCHEMA_SQL)
-        existing = conn.execute("SELECT MAX(version) FROM schema_version").fetchone()
-        current = existing[0] if existing and existing[0] is not None else None
-        if current is None:
-            # No schema_version row. Two cases:
-            #  * brand-new DB — executescript just created every table at the
-            #    latest schema, so there is nothing to migrate; stamp and return.
-            #  * legacy pre-versioning DB — it predates the schema_version table
-            #    and still holds data under the OLD schema. `CREATE ... IF NOT
-            #    EXISTS` left its events/proposals tables untouched and only
-            #    created event_actor/entity_alias (empty), so we MUST run the
-            #    upgrade chain from v1 or the event_actor backfill never runs and
-            #    every historical entity's event history vanishes from prompts.
-            # Distinguish by whether any pre-existing data is present.
-            has_data = bool(
-                conn.execute("SELECT 1 FROM events LIMIT 1").fetchone()
-                or conn.execute("SELECT 1 FROM entities LIMIT 1").fetchone()
-            )
-            if not has_data:
-                with self.write_transaction() as wconn:
-                    wconn.execute(
-                        "INSERT INTO schema_version (version, applied_at) VALUES (?, ?)",
-                        (SCHEMA_VERSION, time.time()),
-                    )
-                return
-            current = 1
-        if current < 2:
-            self._upgrade_v1_to_v2()
-        if current < 3:
-            self._upgrade_v2_to_v3()
+    def _create_schema(self) -> None:
+        """Create the tables that are missing.
 
-    def _upgrade_v1_to_v2(self) -> None:
-        """Rebuild events + proposals with widened CHECK constraints.
-
-        SQLite cannot ALTER ... DROP CONSTRAINT, so use the 12-step
-        table-rebuild: create _new with the v2 CHECK, copy rows, drop old,
-        rename. Gated on schema_version < 2 by the caller; stamps version 2.
+        Raises:
+            RuntimeError: The database is older than the code can read.
         """
-        with self.write_transaction() as conn:
-            conn.execute(
-                "CREATE TABLE events_new ("
-                " id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL NOT NULL, summary TEXT NOT NULL,"
-                " entity_ids TEXT NOT NULL DEFAULT '[]',"
-                " source TEXT NOT NULL CHECK (source IN ('avatar','loom','crosspoll','operator','llm')))"
-            )
-            conn.execute(
-                "INSERT INTO events_new (id, ts, summary, entity_ids, source) "
-                "SELECT id, ts, summary, entity_ids, source FROM events"
-            )
-            conn.execute("DROP TABLE events")
-            conn.execute("ALTER TABLE events_new RENAME TO events")
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_events_ts ON events(ts)")
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_events_source ON events(source)")
-
-            conn.execute(
-                "CREATE TABLE proposals_new ("
-                " id TEXT PRIMARY KEY, created_at REAL NOT NULL, cycle_id TEXT NOT NULL,"
-                " op TEXT NOT NULL CHECK (op IN ('add_event','set_attribute','add_relation',"
-                "  'add_entity','crosspoll_seed','update_entity','set_status','edit_event',"
-                "  'delete_event','delete_relation','set_pinned')),"
-                " payload TEXT NOT NULL, confidence REAL NOT NULL, provenance TEXT NOT NULL DEFAULT '',"
-                " status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending','approved','rejected')),"
-                " reviewer TEXT, reviewed_at REAL)"
-            )
-            conn.execute(
-                "INSERT INTO proposals_new SELECT id, created_at, cycle_id, op, payload, "
-                "confidence, provenance, status, reviewer, reviewed_at FROM proposals"
-            )
-            conn.execute("DROP TABLE proposals")
-            conn.execute("ALTER TABLE proposals_new RENAME TO proposals")
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_proposals_status ON proposals(status, created_at)"
-            )
-            conn.execute(
-                "INSERT INTO schema_version (version, applied_at) VALUES (2, ?)", (time.time(),)
-            )
-
-    def _upgrade_v2_to_v3(self) -> None:
-        """Additive: entity_alias + event_actor (created via schema.sql executescript
-        on open). Backfill event_actor from the legacy events.entity_ids JSON blob,
-        ELEMENT-WISE tolerant (keep valid existing ids, drop bad elements — never the
-        all-or-nothing _parse_entity_ids). Idempotent via INSERT OR IGNORE on the PK.
-        NOTE: the v1->v2 rebuild DROP TABLE events cascade-empties event_actor under
-        foreign_keys=ON, but this backfill runs LAST so v1->v3 ends correct."""
-        with self.write_transaction() as conn:
-            existing = {r[0] for r in conn.execute("SELECT id FROM entities")}
-            for ev_id, raw in conn.execute("SELECT id, entity_ids FROM events"):
-                try:
-                    decoded = json.loads(raw)
-                except json.JSONDecodeError, TypeError:
-                    decoded = []
-                for x in decoded if isinstance(decoded, list) else []:
-                    try:
-                        eid = int(x)
-                    except TypeError, ValueError:
-                        continue
-                    if eid in existing:
-                        conn.execute(
-                            "INSERT OR IGNORE INTO event_actor (event_id, entity_id) VALUES (?, ?)",
-                            (ev_id, eid),
-                        )
-            conn.execute(
-                "INSERT INTO schema_version (version, applied_at) VALUES (3, ?)", (time.time(),)
+        conn = self._connect()
+        # Commits on its own, so it stays outside write_transaction.
+        conn.executescript(_SCHEMA_SQL)
+        version = conn.execute("SELECT MAX(version) FROM schema_version").fetchone()[0]
+        if version is None:
+            with self.write_transaction() as wconn:
+                wconn.execute(
+                    "INSERT INTO schema_version (version, applied_at) VALUES (?, ?)",
+                    (SCHEMA_VERSION, time.time()),
+                )
+        elif version < SCHEMA_VERSION:
+            raise RuntimeError(
+                f"{self.path} has schema version {version}; this version of the "
+                f"plugin needs {SCHEMA_VERSION} and cannot upgrade it"
             )
 
     # ------------------------------------------------------------------

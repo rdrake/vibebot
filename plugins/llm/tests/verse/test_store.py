@@ -62,44 +62,17 @@ class TestVerseStoreInit:
             count = conn.execute("SELECT COUNT(*) FROM schema_version").fetchone()[0]
             assert count == 1
 
-    def test_migrate_backfills_event_actor_for_legacy_unversioned_db(
-        self, verse_db_dir: Path
-    ) -> None:
-        """A pre-versioning DB — events present, no schema_version row, empty
-        event_actor — must run the v2->v3 backfill on open, not skip straight to
-        stamping the latest version. Otherwise every historical entity's event
-        history silently vanishes from prompts."""
-        import sqlite3
-
+    def test_an_older_database_is_refused(self, verse_db_dir: Path) -> None:
+        """GIVEN a verse from an older schema WHEN opened THEN an error names
+        both versions."""
         from llm.verse.store import VerseStore
 
-        store = VerseStore(verse_db_dir, "#legacy")
-        eid = store.add_entity("npc", "Alice", "a traveller")
-        store.add_event(summary="Alice arrived", entity_ids=[eid], source="operator")
-        path = store.path
+        store = VerseStore(verse_db_dir, "#afnet")
+        with store.write_transaction() as conn:
+            conn.execute("UPDATE schema_version SET version = 2")
 
-        # add_event dual-writes event_actor; simulate a legacy DB by dropping the
-        # version row and clearing event_actor while leaving events (and their
-        # entity_ids JSON) intact.
-        raw = sqlite3.connect(path)
-        try:
-            assert raw.execute("SELECT COUNT(*) FROM event_actor").fetchone()[0] == 1
-            raw.execute("DELETE FROM schema_version")
-            raw.execute("DELETE FROM event_actor")
-            raw.commit()
-        finally:
-            raw.close()
-
-        # Re-open: _migrate must detect the data and run the upgrade chain,
-        # rebuilding event_actor from events.entity_ids.
-        VerseStore(verse_db_dir, "#legacy")
-
-        raw = sqlite3.connect(path)
-        try:
-            assert raw.execute("SELECT COUNT(*) FROM event_actor").fetchone()[0] == 1
-            assert raw.execute("SELECT entity_id FROM event_actor").fetchone()[0] == eid
-        finally:
-            raw.close()
+        with pytest.raises(RuntimeError, match=r"schema version 2; .* needs 3"):
+            VerseStore(verse_db_dir, "#afnet")
 
 
 class TestEntityCrud:

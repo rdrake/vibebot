@@ -14,10 +14,12 @@ import threading
 import time
 from collections.abc import Generator
 from contextlib import contextmanager
+from pathlib import Path
 from typing import NamedTuple
 
-# Schema version for future migrations
+# Stored in the database as ``PRAGMA user_version``.
 SCHEMA_VERSION = 24
+_SCHEMA_SQL = (Path(__file__).parent / "schema.sql").read_text(encoding="utf-8")
 
 # Reminders older than 24 hours past their fire_at are considered expired
 EXPIRY_THRESHOLD_SECONDS = 86400  # 24 hours
@@ -134,7 +136,7 @@ class LLMDatabase:
     """
 
     def __init__(self, db_path: str) -> None:
-        """Create or open the database and run schema migration.
+        """Create or open the database.
 
         Args:
             db_path: Path to the SQLite database file.
@@ -146,7 +148,7 @@ class LLMDatabase:
         # in _connect() instead of silently reopening a connection to a
         # database the process is finished with.
         self._closed = False
-        self._migrate()
+        self._create_schema()
 
     def _connect(self) -> sqlite3.Connection:
         """Return a thread-local connection, creating one if needed.
@@ -197,379 +199,27 @@ class LLMDatabase:
             conn.rollback()
             raise
 
-    @staticmethod
-    def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
-        return {row[1] for row in conn.execute(f"PRAGMA table_info({table})")}
+    def _create_schema(self) -> None:
+        """Create the tables that are missing.
 
-    @staticmethod
-    def _add_column_if_missing(
-        conn: sqlite3.Connection, table: str, column: str, coldef: str
-    ) -> None:
-        """Idempotent ``ALTER TABLE ... ADD COLUMN``.
+        To change a table: edit ``schema.sql``, raise ``SCHEMA_VERSION`` and add
+        the step from the version before it here. Once the bot has started with
+        it, the step can go.
 
-        ``user_version`` is stamped only once, at the very end of ``_migrate``,
-        and ``ALTER`` runs in DDL autocommit — so a crash between two ADD COLUMNs
-        in one block leaves columns added while the version stays unadvanced. On
-        restart the block re-runs from the top and a plain ``ADD COLUMN`` would
-        raise 'duplicate column name', aborting plugin construction on every
-        future boot. Skipping already-present columns makes each block safe to
-        re-run regardless of where a prior run died. ``table``/``column`` are
-        module-internal literals (no injection surface).
-        """
-        if column not in LLMDatabase._table_columns(conn, table):
-            conn.execute(f"ALTER TABLE {table} ADD COLUMN {coldef}")
-
-    @staticmethod
-    def _drop_column_if_present(conn: sqlite3.Connection, table: str, column: str) -> None:
-        """Idempotent ``ALTER TABLE ... DROP COLUMN`` — same re-run-safety
-        rationale as :meth:`_add_column_if_missing` (a re-run after the drop
-        committed would otherwise raise 'no such column')."""
-        if column in LLMDatabase._table_columns(conn, table):
-            conn.execute(f"ALTER TABLE {table} DROP COLUMN {column}")
-
-    def _migrate(self) -> None:
-        """Run schema migration to create tables and indexes.
-
-        Uses SQLite's ``PRAGMA user_version`` to track which migrations have
-        been applied.  New tables are created with ``CREATE TABLE IF NOT EXISTS``
-        so the initial DDL is always safe to re-run, and incremental column /
-        table additions go through ``_add_column_if_missing`` /
-        ``_drop_column_if_present`` so a block half-applied by a mid-migration
-        crash (before ``user_version`` is stamped) re-runs cleanly instead of
-        wedging startup with a 'duplicate column name' error.
+        Raises:
+            RuntimeError: The database is older than the code can read.
         """
         conn = self._connect()
-        # --- v1 baseline: create core tables ---------------------------
-        conn.executescript("""
-            CREATE TABLE IF NOT EXISTS reminders (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                event_name TEXT UNIQUE NOT NULL,
-                nick TEXT NOT NULL,
-                channel TEXT NOT NULL,
-                message TEXT NOT NULL,
-                fire_at REAL NOT NULL,
-                created_at REAL NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS idx_reminders_fire_at
-                ON reminders(fire_at);
-
-            CREATE TABLE IF NOT EXISTS usage (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                timestamp REAL NOT NULL,
-                nick TEXT NOT NULL,
-                channel TEXT NOT NULL,
-                command TEXT NOT NULL,
-                model TEXT NOT NULL,
-                prompt_tokens INTEGER NOT NULL DEFAULT 0,
-                completion_tokens INTEGER NOT NULL DEFAULT 0,
-                cost REAL NOT NULL DEFAULT 0.0
-            );
-            CREATE INDEX IF NOT EXISTS idx_usage_timestamp
-                ON usage(timestamp);
-            CREATE INDEX IF NOT EXISTS idx_usage_nick
-                ON usage(nick);
-            CREATE INDEX IF NOT EXISTS idx_usage_channel
-                ON usage(channel);
-        """)
-        conn.commit()
-
-        # --- version-gated migrations ----------------------------------
-        row = conn.execute("PRAGMA user_version").fetchone()
-        current_version = row[0] if row else 0
-
-        if current_version < 2:
-            self._add_column_if_missing(conn, "usage", "prompt", "prompt TEXT NOT NULL DEFAULT ''")
-            self._add_column_if_missing(
-                conn, "usage", "status", "status TEXT NOT NULL DEFAULT 'success'"
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+        if 0 < version < SCHEMA_VERSION:
+            raise RuntimeError(
+                f"{self.db_path} has schema version {version}; this version of the "
+                f"plugin needs {SCHEMA_VERSION} and cannot upgrade it"
             )
-            self._add_column_if_missing(
-                conn, "usage", "error_detail", "error_detail TEXT NOT NULL DEFAULT ''"
-            )
-            conn.execute("CREATE INDEX IF NOT EXISTS idx_usage_nick_status ON usage(nick, status)")
-            conn.commit()
-
-        if current_version < 4:
-            conn.executescript("""
-                CREATE TABLE IF NOT EXISTS conversations (
-                    nick TEXT NOT NULL,
-                    channel TEXT NOT NULL,
-                    messages TEXT NOT NULL,
-                    last_activity REAL NOT NULL,
-                    PRIMARY KEY (nick, channel)
-                );
-            """)
-            conn.commit()
-
-        if current_version < 5:
-            conn.executescript("""
-                CREATE TABLE IF NOT EXISTS memories (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    nick TEXT NOT NULL,
-                    fact TEXT NOT NULL,
-                    source_channel TEXT NOT NULL,
-                    created_at REAL NOT NULL
-                );
-                CREATE INDEX IF NOT EXISTS idx_memories_nick
-                    ON memories(nick);
-            """)
-            conn.commit()
-
-        if current_version < 6:
-            conn.executescript("""
-                CREATE TABLE IF NOT EXISTS memory_cleanup_state (
-                    nick TEXT PRIMARY KEY,
-                    saves_since_cleanup INTEGER NOT NULL DEFAULT 0
-                );
-            """)
-            conn.commit()
-
-        if current_version < 7:
-            conn.executescript("""
-                CREATE TABLE IF NOT EXISTS user_instructions (
-                    nick TEXT PRIMARY KEY,
-                    instruction TEXT NOT NULL,
-                    updated_at REAL NOT NULL
-                );
-            """)
-            conn.commit()
-
-        if current_version < 9:
-            self._add_column_if_missing(
-                conn, "reminders", "action_prompt", "action_prompt TEXT NOT NULL DEFAULT ''"
-            )
-            self._add_column_if_missing(conn, "reminders", "account", "account TEXT")
-            conn.commit()
-
-        if current_version < 10:
-            # Per-chain caps: each reminder belongs to a chain (started by
-            # a chat-level set, extended by action-fire reschedules). Old
-            # rows backfill chain_id = event_name (single-fire chain),
-            # chain_position = 1, chain_started_at = created_at.
-            self._add_column_if_missing(
-                conn, "reminders", "chain_id", "chain_id TEXT NOT NULL DEFAULT ''"
-            )
-            self._add_column_if_missing(
-                conn, "reminders", "chain_position", "chain_position INTEGER NOT NULL DEFAULT 1"
-            )
-            self._add_column_if_missing(
-                conn, "reminders", "chain_started_at", "chain_started_at REAL NOT NULL DEFAULT 0"
-            )
-            conn.execute("UPDATE reminders SET chain_id = event_name WHERE chain_id = ''")
-            conn.execute(
-                "UPDATE reminders SET chain_started_at = created_at WHERE chain_started_at = 0"
-            )
-            conn.commit()
-
-        if current_version < 11:
-            # chain_id was stored on every row but never used as a lookup
-            # key — chain_position and chain_started_at carry the cap and
-            # TTL semantics. Drop the unused column.
-            self._drop_column_if_present(conn, "reminders", "chain_id")
-            conn.commit()
-
-        if current_version < 12:
-            # Recurrence in columns of its own. Rows from before have NULL
-            # there and their recurrence written into action_prompt.
-            self._drop_column_if_present(conn, "reminders", "chain_started_at")
-            self._add_column_if_missing(
-                conn, "reminders", "recurrence_seconds", "recurrence_seconds INTEGER"
-            )
-            self._add_column_if_missing(
-                conn, "reminders", "recurrence_rrule", "recurrence_rrule TEXT"
-            )
-            self._add_column_if_missing(
-                conn, "reminders", "watch_mode", "watch_mode INTEGER NOT NULL DEFAULT 0"
-            )
-            conn.commit()
-
-        if current_version < 13:
-            # ``schedule_llm_task`` and friends. One row per active
-            # schedule. Persists wire-format msg so the fire closure can
-            # rebuild a fresh IrcMsg without relying on pickle (msg.tags
-            # would be lost over IrcMsg.__reduce__).
-            conn.executescript("""
-                CREATE TABLE IF NOT EXISTS scheduled_llm_tasks (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    event_name TEXT UNIQUE NOT NULL,
-                    creator_nick TEXT NOT NULL,
-                    account TEXT,
-                    channel TEXT NOT NULL,
-                    network TEXT NOT NULL,
-                    wire_msg TEXT NOT NULL,
-                    prompt TEXT NOT NULL,
-                    fire_at REAL NOT NULL,
-                    created_at REAL NOT NULL,
-                    recurrence_seconds INTEGER,
-                    recurrence_rrule TEXT,
-                    chain_position INTEGER NOT NULL DEFAULT 1,
-                    watch_mode INTEGER NOT NULL DEFAULT 0
-                );
-                CREATE INDEX IF NOT EXISTS idx_scheduled_llm_tasks_fire_at
-                    ON scheduled_llm_tasks(fire_at);
-                CREATE INDEX IF NOT EXISTS idx_scheduled_llm_tasks_account
-                    ON scheduled_llm_tasks(account);
-                CREATE INDEX IF NOT EXISTS idx_scheduled_llm_tasks_creator_nick
-                    ON scheduled_llm_tasks(creator_nick);
-                CREATE INDEX IF NOT EXISTS idx_scheduled_llm_tasks_owner_channel
-                    ON scheduled_llm_tasks(account, creator_nick, channel);
-            """)
-            conn.commit()
-
-        if current_version < 14:
-            # Where a scheduled task answers: a nick or channel, or NULL for
-            # the channel it was set in.
-            self._add_column_if_missing(
-                conn, "scheduled_llm_tasks", "reply_target", "reply_target TEXT"
-            )
-            conn.commit()
-
-        if current_version < 15:
-            # Multi-stage memory: facts pass through ``memory_candidates``
-            # and are promoted to ``memories`` once enough mentions
-            # accumulate. Untouched rows decay via TTL. See
-            # memories.py.
-            conn.executescript("""
-                CREATE TABLE IF NOT EXISTS memory_candidates (
-                    id INTEGER PRIMARY KEY AUTOINCREMENT,
-                    nick TEXT NOT NULL,
-                    fact TEXT NOT NULL,
-                    mentions INTEGER NOT NULL DEFAULT 1,
-                    first_seen REAL NOT NULL,
-                    last_seen REAL NOT NULL,
-                    source_channel TEXT NOT NULL
-                );
-                CREATE INDEX IF NOT EXISTS idx_memory_candidates_nick
-                    ON memory_candidates(nick);
-            """)
-            conn.commit()
-
-        if current_version < 16:
-            # Avatar persona is the verse-only counterpart to
-            # user_instructions, kept apart so that a user's @instruct,
-            # which shapes @ask everywhere, stays out of the verse prompt.
-            conn.executescript("""
-                CREATE TABLE IF NOT EXISTS user_avatar_personas (
-                    nick TEXT PRIMARY KEY,
-                    persona TEXT NOT NULL,
-                    updated_at REAL NOT NULL
-                );
-            """)
-            conn.commit()
-
-        if current_version < 17:
-            # Nick-casing repair: the memories family always lowercased nick at
-            # the DB layer, but user_instructions / user_avatar_personas
-            # matched exact-case — an account whose services-reported
-            # capitalization varied silently forked its rows. Dedupe keeping
-            # the newest updated_at per casefolded nick, then lowercase, and
-            # the accessors now lowercase on every call. Also drop
-            # idx_usage_nick_status: usage.status is audit-only (write-only in
-            # production queries), so the index was pure per-insert overhead.
-            for table in ("user_instructions", "user_avatar_personas"):
-                # Guard on existence: hand-rolled legacy DBs (and tests) may
-                # carry a user_version past the CREATE-gate without the table.
-                row = conn.execute(
-                    "SELECT 1 FROM sqlite_master WHERE type='table' AND name = ?",
-                    (table,),
-                ).fetchone()
-                if row is None:
-                    continue
-                conn.execute(
-                    f"DELETE FROM {table} WHERE rowid NOT IN ("  # noqa: S608
-                    f"  SELECT rowid FROM ("
-                    f"    SELECT rowid, MAX(updated_at) FROM {table} GROUP BY lower(nick)"
-                    f"  )"
-                    f")"
-                )
-                conn.execute(f"UPDATE {table} SET nick = lower(nick)")  # noqa: S608
-            conn.execute("DROP INDEX IF EXISTS idx_usage_nick_status")
-            conn.commit()
-
-        if current_version < 18:
-            # What a generator was asked for, beside what the user typed.
-            # Nothing writes it; every insert stores ''.
-            self._add_column_if_missing(
-                conn, "usage", "rendered_prompt", "rendered_prompt TEXT NOT NULL DEFAULT ''"
-            )
-            conn.commit()
-
-        if current_version < 19:
-            # msgid of the message that set the reminder, so the fire can be
-            # threaded under it with +draft/reply the way draw deliveries
-            # are. Old rows get "" and fall back to the labelled
-            # "Reminder (...)" text — a fire that cannot be threaded still has
-            # to say what it is answering.
-            self._add_column_if_missing(
-                conn, "reminders", "reply_msgid", "reply_msgid TEXT NOT NULL DEFAULT ''"
-            )
-            conn.commit()
-
-        if current_version < 20:
-            # IRC carries no time zone, so "tomorrow morning" parsed as UTC.
-            # Keyed like user_instructions: account when identified, nick
-            # otherwise.
-            conn.executescript("""
-                CREATE TABLE IF NOT EXISTS user_timezones (
-                    nick TEXT PRIMARY KEY,
-                    tz TEXT NOT NULL,
-                    updated_at REAL NOT NULL
-                );
-            """)
-            conn.commit()
-
-        if current_version < 21:
-            # The CTCP TIME fallback's answer, so a restart does not re-probe
-            # everyone and a recurring reminder keeps its owner's offset.
-            # offset_seconds NULL records a client that never answered.
-            conn.executescript("""
-                CREATE TABLE IF NOT EXISTS user_clock_offsets (
-                    nick TEXT PRIMARY KEY,
-                    offset_seconds INTEGER,
-                    probed_at REAL NOT NULL
-                );
-            """)
-            conn.commit()
-
-        if current_version < 22:
-            # Each speaker's latest msgid per channel, for the react tool, so
-            # a restart does not forget everyone who spoke before it.
-            conn.executescript("""
-                CREATE TABLE IF NOT EXISTS last_msgids (
-                    network TEXT NOT NULL,
-                    channel TEXT NOT NULL,
-                    nick TEXT NOT NULL,
-                    msgid TEXT NOT NULL,
-                    seen_at REAL NOT NULL,
-                    PRIMARY KEY (network, channel, nick)
-                );
-            """)
-            conn.commit()
-
-        if current_version < 23:
-            # notify_when_online: who asked to hear when a nick signs on, and
-            # where to say it. MONITOR lists die with the connection, so the
-            # plugin re-sends them from here on every connect.
-            conn.executescript("""
-                CREATE TABLE IF NOT EXISTS nick_watches (
-                    network TEXT NOT NULL,
-                    nick TEXT NOT NULL,
-                    requester TEXT NOT NULL,
-                    target TEXT NOT NULL,
-                    created_at REAL NOT NULL,
-                    PRIMARY KEY (network, nick, requester)
-                );
-            """)
-            conn.commit()
-
-        # Databases from before ADR 0012 still hold an unused ``pending_tasks``
-        # table. It stays because an older image, pinned for a rollback, reads
-        # it at startup and expects the columns it added.
-
-        # Stamp the schema version so future opens skip completed migrations.
-        # PRAGMA statements cannot be part of executescript, nor can their value
-        # be a bound parameter, so interpolate — but coerce to int so the value
-        # can never be anything but a number (no SQL injection surface).
-        conn.execute(f"PRAGMA user_version = {int(SCHEMA_VERSION)}")
+        conn.executescript(_SCHEMA_SQL)
+        if version == 0:
+            # A PRAGMA takes no bound parameter.
+            conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         conn.commit()
 
     def close(self) -> None:

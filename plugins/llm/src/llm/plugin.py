@@ -43,7 +43,6 @@ from . import (
 from .answers import Answers
 from .bot_avatar import BotAvatar
 from .bot_guard import BotGuard
-from .config import migrate_command_prefixes
 from .context import ContextConfig, ConversationContext
 from .executor import LLMExecutor
 from .file_host import FileHost
@@ -128,12 +127,6 @@ class LLM(VerseCommands, PersonalCommands, ServerReplies, callbacks.Plugin):
 
         self.log.setLevel(_LOG_LEVEL)
         self.llm_service.log.setLevel(_LOG_LEVEL)
-
-        if migrate_command_prefixes():
-            self.log.warning(
-                "commandPrefixes was the old default '. @'; now '@', so the bot "
-                "may start a line with '.'. Set it back to '. @' to undo."
-            )
 
         # Global concurrency cap for all LLM I/O. See
         # docs/adr/0001-threads-and-one-cap-on-model-calls.md

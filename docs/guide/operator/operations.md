@@ -121,6 +121,8 @@ Rollback is manual. A revert push through CI takes 10-20 minutes end to end, and
 
 Every build is pushed with a `sha-<short-sha>` tag alongside `:latest` (`type=sha` in `docker.yml`), and those tags stay pullable from GHCR after `:latest` moves on. The host does not keep the old image: on every start the unit runs `docker image prune -f` right after pulling, which deletes the previous, now untagged, image, so the rollback pulls it back from the registry.
 
+Images built before 2026-12-22 cannot open the current database, so do not go back past that date.
+
 <div class="vb-steps" markdown>
 
 1. **Find the last good tag.** The tag is `sha-` plus the first seven characters of the commit. Take the commit from the last good `Build and Push Docker Image` run in the repository's Actions tab, or list the published tags:

@@ -15,4 +15,4 @@ Remove the queue. The bot says at once that the request timed out, and the perso
 - A slow provider costs one request, not a series of retries the person may no longer want.
 - Nobody gets a late answer to a question the channel has moved past.
 - Reminders and scheduled tasks are unaffected. They have their own rows ([0007](0007-the-row-is-the-reminder.md)).
-- Databases created before this change keep an unused `pending_tasks` table. Dropping it would stop an older image, pinned for a rollback, from loading. It can go once no such rollback is wanted.
+- The queue's table, `pending_tasks`, is dropped at the next start. An image from before this change can no longer open the database.

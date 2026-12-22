@@ -118,6 +118,11 @@ Persistent state lives in a single SQLite database managed by
 snapshots, and per-account usage. Each verse-enabled channel gets its
 own SQLite store under `data/verse/`.
 
+The tables are in `schema.sql` and `verse/schema.sql`, each with a version
+number stored in the database. There is one deployment, so the code opens only
+the current version and refuses an older one. A change to a table brings its own
+upgrade step, which is deleted once that deployment has run it.
+
 ## See also
 
 - [Memory and instructions](../user/memory.md)
