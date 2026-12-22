@@ -1,0 +1,10 @@
+[Unit]
+Description=Back up VibeBot's databases every night
+
+[Timer]
+# After the bot's own 03:00 verse compaction.
+OnCalendar=*-*-* 04:30
+Persistent=true
+
+[Install]
+WantedBy=timers.target

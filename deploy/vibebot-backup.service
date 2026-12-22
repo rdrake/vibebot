@@ -1,0 +1,8 @@
+[Unit]
+Description=Back up VibeBot's databases
+
+[Service]
+Type=oneshot
+User=vibebot
+Nice=10
+ExecStart=/usr/bin/python3 /srv/vibebot/backup_databases.py /srv/vibebot/config/data /srv/vibebot/backups --keep 14 --min-free-mb 2048
