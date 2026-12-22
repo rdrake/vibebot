@@ -1034,10 +1034,10 @@ class TestUsageBooking:
         assert (kwargs["status"], kwargs["error_detail"]) == ("error", "not delivered")
         add_message.assert_not_called()
 
-    def test_stashed_timeout_is_booked_as_timeout_not_stored(self, plugin_env, mocker) -> None:
-        placeholder = "Timed out, but I'll keep trying and deliver the answer when ready."
+    def test_a_timeout_is_booked_as_timeout_not_stored(self, plugin_env, mocker) -> None:
+        reply = "Error: Chat timed out. Try again or simplify your request."
         result = AssistantResult(
-            content=placeholder, spend=self.SPEND, model="m", error=placeholder, timed_out=True
+            content=reply, spend=self.SPEND, model="m", error=reply, timed_out=True
         )
         kwargs, add_message = self._book(plugin_env, mocker, result, delivered=True)
         assert kwargs["status"] == "timeout"
@@ -1426,7 +1426,7 @@ class TestPluginInit:
     ) -> None:
         """The plugin logger passes INFO, so recovery paths reach messages.log.
 
-        Production ran the plugin at WARNING: timeout stashes, image rewrites
+        Production ran the plugin at WARNING: image rewrites
         and tool-call lines are all INFO, and 14 days of logs held none of
         them, so their absence proved nothing.
         """
@@ -1554,50 +1554,6 @@ class TestDoCapNewRequestsExperimentalCaps:
         irc, _ = cap_new("draft/multiline", state=irclib.IrcStateFsm.States.SHUTTING_DOWN)
 
         irc.requestCapabilities.assert_not_called()
-
-
-class TestPendingQueueRearm:
-    """Each poll re-arms the one-shot wakeup for the next due task, so a
-    reminder or deferred result is not left for the 5-minute safety poll."""
-
-    def _plugin(self, mock_irc, mocker):
-        from llm.plugin import LLM
-
-        from .conftest import plugin_init_patches
-
-        mocker.patch.object(LLM, "registryValue", side_effect=make_registry_side_effect())
-        plugin_init_patches(mocker)
-        add_event = mocker.patch("llm.plugin.schedule.addEvent")
-        plugin = LLM(mock_irc)
-        mocker.patch("llm.plugin.world.ircs", [])
-        plugin.llm_service.check_pending_tasks.return_value = []
-        plugin.db.get_next_due_time.return_value = time.time() + 120
-        add_event.reset_mock()
-        return plugin, add_event
-
-    @staticmethod
-    def _wakeups(add_event) -> list[float]:
-        return [
-            c.args[1]
-            for c in add_event.call_args_list
-            if c.kwargs.get("name") == "llm_queue_wakeup"
-        ]
-
-    def test_poll_arms_the_next_wakeup(self, mock_irc, mocker: MockerFixture) -> None:
-        plugin, add_event = self._plugin(mock_irc, mocker)
-        due = plugin.db.get_next_due_time.return_value
-
-        plugin._check_pending_tasks()
-
-        assert self._wakeups(add_event) == [due]
-
-    def test_closing_plugin_arms_nothing(self, mock_irc, mocker: MockerFixture) -> None:
-        plugin, add_event = self._plugin(mock_irc, mocker)
-        plugin._llm_executor.shutdown()
-
-        plugin._check_pending_tasks()
-
-        assert self._wakeups(add_event) == []
 
 
 class TestAgendaRestart:

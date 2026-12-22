@@ -1,3 +1,0 @@
----- MODULE PTSingle ----
-EXTENDS PendingTasks
-====

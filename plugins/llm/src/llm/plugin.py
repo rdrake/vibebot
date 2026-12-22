@@ -75,7 +75,6 @@ from .service import (
     ImageResult,
     LLMService,
     account_from_server_tags,
-    exponential_backoff,
     irc_has_caps,
     truncate_to_byte_budget,
     truncate_to_word_boundary,
@@ -277,8 +276,8 @@ _BOT_PROBE_INTERVAL = 3600.0
 _BOT_LOOP_REPLY_LIMIT = 3
 _BOT_LOOP_WINDOW = 300
 
-# INFO, not WARNING: the recovery paths (timeout stashes, image rewrites,
-# tool calls, guard short-circuits) log at INFO, and at WARNING none of them
+# INFO, not WARNING: the recovery paths (image rewrites, tool calls,
+# guard short-circuits) log at INFO, and at WARNING none of them
 # reached production's messages.log, so a zero count for any of them proved
 # nothing. The host's own handlers decide what is kept beyond that.
 _LOG_LEVEL = logging.INFO
@@ -945,7 +944,7 @@ def _submit_poll(
     name: str,
     poll: Callable[[], None],
     *,
-    rearm: Callable[[], None] | None = None,
+    rearm: Callable[[], None],
 ) -> None:
     """Run ``poll`` on the executor unless one is already in flight.
 
@@ -961,12 +960,10 @@ def _submit_poll(
     except Exception:
         # A synchronous submit failure must not leave the flag stuck set.
         inflight.clear()
-        if rearm:
-            rearm()
+        rearm()
         raise
     fut.add_done_callback(lambda _f: inflight.clear())
-    if rearm:
-        fut.add_done_callback(lambda _f: rearm())
+    fut.add_done_callback(lambda _f: rearm())
 
 
 def _format_ago(seconds: float) -> str:
@@ -1149,19 +1146,6 @@ class LLM(callbacks.Plugin):
             self._flush_last_msgids, 60, name="llm_last_msgids_flush", now=False
         )
 
-        # Safety poll for pending tasks (5-minute fallback for event-driven wakeups).
-        # Initialize the in-flight gate BEFORE scheduling — a synchronous fire
-        # during construction would NameError without the flag.
-        self._safety_poll_inflight = threading.Event()
-        _drop_event("llm_pending_tasks")
-
-        schedule.addPeriodicEvent(
-            self._enqueue_safety_poll,
-            self._SAFETY_POLL_INTERVAL,
-            name="llm_pending_tasks",
-            now=False,
-        )
-
         # Status page poller. Lifecycle state is advanced here and nowhere
         # else; the tool's inline fetch writes only _status_read_cache.
         self._status_poll_inflight = threading.Event()
@@ -1193,11 +1177,6 @@ class LLM(callbacks.Plugin):
         self._sw_poll_inflight = threading.Event()
         self._sw_place_warned: set[str] = set()
         self._schedule_spaceweather_poll()
-
-        # Event-driven queue wakeup state
-        self._next_wakeup_time: float | None = None
-        self._queue_wakeup_lock = threading.Lock()
-        self._schedule_queue_wakeup()  # rebuild from DB on startup
 
         # Daily verse compaction timer, fired at _VERSE_COMPACTION_DAILY_AT.
         self._compaction_timer_name = "llm_verse_compact"
@@ -1231,12 +1210,10 @@ class LLM(callbacks.Plugin):
 
         for name in (
             "llm_file_cleanup",
-            "llm_pending_tasks",
             "llm_last_msgids_flush",
             "llm_status_poll",
             "llm_spaceweather_poll",
             "llm_startup_check",
-            "llm_queue_wakeup",
             self._AGENDA_WAKEUP_EVENT,
         ):
             _drop_event(name)
@@ -1256,95 +1233,6 @@ class LLM(callbacks.Plugin):
             self.log.debug("Scheduled file cleanup completed")
         except Exception as e:
             self.log.error("Scheduled file cleanup failed: %s", e)
-
-    def _enqueue_safety_poll(self) -> None:
-        """Deliver due pending tasks on a worker, one poll at a time."""
-        _submit_poll(
-            self._llm_executor, self._safety_poll_inflight, "safety_poll", self._check_pending_tasks
-        )
-
-    def _schedule_queue_wakeup(self, at_time: float | None = None) -> None:
-        """Schedule a one-shot wakeup for the next due queue task.
-
-        If *at_time* is given it is used directly; otherwise the earliest
-        ``next_attempt_at`` is queried from the database.  A wakeup is only
-        scheduled when it would fire earlier than any existing one.
-
-        Args:
-            at_time: Optional explicit wakeup timestamp.  When provided the
-                database is not queried.
-        """
-        # Called from the safety-poll worker and from request threads; the
-        # check -> removeEvent -> addEvent sequence must not interleave.
-        with self._queue_wakeup_lock:
-            self._schedule_queue_wakeup_locked(at_time)
-
-    def _schedule_queue_wakeup_locked(self, at_time: float | None) -> None:
-        if at_time is None:
-            at_time = self.db.get_next_due_time()
-        if not isinstance(at_time, (int, float)):
-            return
-
-        now = time.time()
-
-        # Clamp past-due timestamps to now + 1 so Limnoria doesn't discard them
-        effective = max(at_time, now + 1)
-
-        # Skip if an existing wakeup is already earlier and still in the future
-        if (
-            self._next_wakeup_time is not None
-            and self._next_wakeup_time <= effective
-            and self._next_wakeup_time > now
-        ):
-            return
-
-        # Replace any existing wakeup
-        _drop_event("llm_queue_wakeup")
-
-        schedule.addEvent(
-            self._enqueue_safety_poll,
-            effective,
-            name="llm_queue_wakeup",
-        )
-        self._next_wakeup_time = effective
-
-    def _check_pending_tasks(self) -> None:
-        """Poll pending tasks and deliver completed/failed/expired results.
-
-        Each result is delivered independently so that one delivery failure
-        does not cascade to the rest of the batch.
-        """
-        try:
-            # The wakeup that triggered this call has fired; clear it so
-            # _schedule_queue_wakeup can schedule the next one.
-            self._next_wakeup_time = None
-
-            # Build set of channels the bot is currently in
-            deliverable_channels: set[str] = set()
-            for irc_conn in list(world.ircs):
-                # IrcDict.keys() is a Python-level loop a JOIN/PART on the
-                # driver thread can break; list() of items() is one C call.
-                # Not list(channels): that yields the lowercased keys.
-                deliverable_channels.update(k for k, _v in list(irc_conn.state.channels.items()))
-
-            results = self.llm_service.check_pending_tasks(deliverable_channels)
-
-            for r in results:
-                try:
-                    self._deliver_pending_result(r)
-                except Exception as e:
-                    self.log.error(
-                        "Delivery failed for task_id=%s nick=%s: %s",
-                        r.task_id,
-                        r.nick,
-                        e,
-                    )
-
-            # Schedule the next wakeup based on remaining queue state
-            if not self._llm_executor.closing:
-                self._schedule_queue_wakeup()
-        except Exception as e:
-            self.log.error("Pending task check failed: %s", e)
 
     def _status_now(self) -> float:
         """Indirection point so tests can pin the clock."""
@@ -1501,7 +1389,7 @@ class LLM(callbacks.Plugin):
         periodic wrapper re-adds itself under the same name after every
         firing, so a missing die() teardown makes the next plugin load trip
         ``assert name not in self.events`` (schedule.py:88). The one-shot also
-        re-reads its interval each tick. Same pattern as _schedule_queue_wakeup.
+        re-reads its interval each tick. Same pattern as _arm_agenda.
 
         Arms unconditionally even when ``statusPageUrl`` is empty:
         ``_run_status_poll`` already no-ops on an empty URL, and this is the
@@ -2486,9 +2374,6 @@ class LLM(callbacks.Plugin):
 
         return sent
 
-    # Safety poll interval (seconds) — fallback for event-driven wakeups
-    _SAFETY_POLL_INTERVAL = 300  # 5 minutes
-
     # Status page polling. Constants rather than registry keys, matching
     # _SAFETY_POLL_INTERVAL: one small endpoint, tuned by the developer.
     _STATUS_POLL_INTERVAL = 120
@@ -2534,149 +2419,6 @@ class LLM(callbacks.Plugin):
     # openings (max_opened) plus 3 all-clears (classify's max_resolved default),
     # so five sources could otherwise emit 30 unprompted lines at once.
     _STATUS_MAX_LINES_PER_POLL = 5
-
-    # Delivery retry constants: 15 * 2^attempt, capped at 120s, max 10 attempts
-    _DELIVERY_BASE_BACKOFF = 15
-    _DELIVERY_MAX_BACKOFF = 120
-    _DELIVERY_MAX_ATTEMPTS = 10
-
-    def _deliver_pending_result(self, r) -> None:
-        """Deliver a single pending task result to the correct target.
-
-        Sends the message to the original channel or PM nick.  For results
-        with a ``task_id`` (from the durable delivery queue), acknowledges
-        successful delivery by deleting the row, or retries with bounded
-        exponential backoff on failure.
-
-        Args:
-            r: PendingTaskResult from check_pending_tasks.
-        """
-        target = r.reply_target
-        nick = r.nick
-        prompt_preview = self.llm_service.sanitize_output(r.prompt_preview)
-
-        if r.status == "expired":
-            text = f'{nick}: sorry, your {r.task_type} request "{prompt_preview}" expired.'
-            self.log.warning(
-                "Deferred task expired: task_type=%s nick=%s target=%s prompt=%s",
-                r.task_type,
-                nick,
-                target,
-                prompt_preview[:50],
-            )
-        elif r.status == "failed_terminal":
-            reason = self.llm_service.sanitize_output(r.reason)[:200]
-            text = f'{nick}: sorry, your {r.task_type} request "{prompt_preview}" failed: {reason}'
-            self.log.warning(
-                "Deferred task failed_terminal: task_type=%s nick=%s target=%s reason=%s",
-                r.task_type,
-                nick,
-                target,
-                reason[:100],
-            )
-        elif r.status == "completed":
-            content = self.llm_service.sanitize_output(r.content)
-            if r.task_type == "draw":
-                text = f'{nick}: your image is ready! "{prompt_preview}" \u2192 {content}'
-            else:
-                # ask or fallback (incl. recovered verse, which is unbounded —
-                # verse timeouts recover under the "ask" task_type). Long content
-                # is saved to the HTTP server and replaced with a teaser + URL,
-                # mirroring the live _send_long_reply path; without this a
-                # multi-paragraph scene becomes one oversized PRIVMSG the server
-                # silently truncates. Short content stays inline (collapsed below).
-                text = self._format_pending_completed_reply(nick, content, target)
-        else:
-            return
-
-        # Pending-task delivery bypasses _send_long_reply, so collapse multi-line
-        # content. A raw \n on PRIVMSG triggers Excess Flood disconnects.
-        text = self._collapse_for_irc(text) or text
-
-        # Try to deliver via IRC. _safe_queue serializes workers and short-
-        # circuits cleanly when shutting down — a False return must not
-        # advance durable delivery state.
-        delivered = False
-        try:
-            for irc_conn in world.ircs:
-                # Thread the answer under the original request when the server
-                # negotiated message-tags and we kept the msgid. Degrades to a
-                # plain PRIVMSG otherwise — the tag is an improvement to how
-                # the line is displayed, never a precondition for sending it.
-                reply_to = (
-                    r.reply_msgid
-                    if r.reply_msgid and irc_has_caps(irc_conn, "message-tags")
-                    else None
-                )
-                if r.is_channel:
-                    if target in irc_conn.state.channels:
-                        if self._safe_queue(irc_conn, self._safe_privmsg(target, text, reply_to)):
-                            delivered = True
-                        break
-                else:
-                    # PM delivery — use first available connection
-                    if self._safe_queue(irc_conn, self._safe_privmsg(target, text, reply_to)):
-                        delivered = True
-                    break
-        except Exception as e:
-            self.log.warning(
-                "queueMsg failed for task_id=%s: %s",
-                r.task_id,
-                self.llm_service.sanitize_output(str(e)),
-            )
-            delivered = False
-
-        # Acknowledge or retry delivery for durable results.
-        #
-        # A successful send MUST be acked even if shutdown began after the
-        # message went out — otherwise the row survives and is re-delivered
-        # next process lifetime (duplicate IRC send). Only the not-delivered
-        # branch (retry-state writes + wakeup) and usage logging are skipped
-        # while closing, since nothing was sent and leaving the row for the
-        # next lifetime is the correct, mutation-free behavior.
-        if r.task_id is not None:
-            if delivered:
-                # Booked before the ack: if the delete below fails and the row
-                # re-delivers, the task's usage_booked flag stops a second row.
-                # A delivered failure still billed its retry (an empty answer).
-                self._book_pending_usage(
-                    r.task_id,
-                    status="success" if r.status == "completed" else "error",
-                    error_detail="" if r.status == "completed" else r.reason,
-                )
-                # Best-effort ack: a transient delete failure (e.g. DB lock)
-                # after a successful send must not bubble up as a misleading
-                # "delivery failed". The row simply re-delivers next tick
-                # (at-least-once), which beats losing a delivered result.
-                try:
-                    self.db.delete_pending_task(r.task_id)
-                except Exception as e:
-                    self.log.warning(
-                        "Delivered task_id=%s but ack(delete) failed; may re-deliver: %s",
-                        r.task_id,
-                        self.llm_service.sanitize_output(str(e)),
-                    )
-            elif not self._llm_executor.closing:
-                now = time.time()
-                attempt = max(r.delivery_attempt_count, 0) + 1
-                delay = exponential_backoff(
-                    attempt - 1, base=self._DELIVERY_BASE_BACKOFF, cap=self._DELIVERY_MAX_BACKOFF
-                )
-                state = "delivery_failed" if attempt >= self._DELIVERY_MAX_ATTEMPTS else "retrying"
-                retry_at = now + delay
-                self.db.update_delivery_attempt(
-                    task_id=r.task_id,
-                    delivery_state=state,
-                    last_delivery_error="IRC delivery failed",
-                    delivery_attempt_count=attempt,
-                    next_attempt_at=retry_at,
-                )
-                if state == "delivery_failed":
-                    self._book_pending_usage(
-                        r.task_id, status="error", error_detail="delivery failed"
-                    )
-                else:
-                    self._schedule_queue_wakeup(at_time=retry_at)
 
     def _remember_own_msgid(self, irc: callbacks.Irc, msg: IrcMsg) -> None:
         """Record the msgid of an echoed bot line (PRIVMSG, NOTICE, or the
@@ -3604,7 +3346,7 @@ class LLM(callbacks.Plugin):
         if not reply_to:
             text = f"Reminder ({label}): {text}" if label else f"Reminder: {text}"
         safe_text = self.llm_service.sanitize_output(text)
-        line = self._format_pending_completed_reply(nick, safe_text, target)
+        line = self._format_delivery_line(nick, safe_text, target)
         self._safe_queue(irc, self._safe_privmsg(target, line, reply_to))
 
     _AGENDA_WAKEUP_EVENT = "llm_agenda_wakeup"
@@ -3617,7 +3359,7 @@ class LLM(callbacks.Plugin):
         entry was cancelled) finds nothing due and re-arms. Serialised,
         because request threads and fire workers both arm it, and an
         interleaved remove/add can lose the earlier wakeup or trip
-        Limnoria's duplicate-name assert (the queue hit this, a5ea4a9).
+        Limnoria's duplicate-name assert.
         """
         try:
             with self._agenda_wakeup_lock:
@@ -4364,18 +4106,6 @@ class LLM(callbacks.Plugin):
         except KeyError, AttributeError:
             return nick
         return Identity(nick, account or None).key
-
-    def _book_pending_usage(self, task_id: int, *, status: str, error_detail: str = "") -> None:
-        """Book a pending task's billed retry at one of its end states.
-
-        Exactly once per task (``LLMDatabase.book_pending_task_usage``), so
-        it is safe to call on every path that ends a task. Never raises: an
-        accounting write must not sink a delivery or its ack.
-        """
-        try:
-            self.db.book_pending_task_usage(task_id, status=status, error_detail=error_detail)
-        except Exception:
-            self.log.exception("pending task usage booking failed: task_id=%s", task_id)
 
     def _extract_action(self, irc: callbacks.Irc, response: str) -> str | None:
         """Return action text if *response* looks like an IRC action, else ``None``.
@@ -5468,10 +5198,9 @@ class LLM(callbacks.Plugin):
         """Finish ``content`` as exactly one IRC wire-line string.
 
         The single inline-vs-pastebin policy shared by the live reply path
-        (``_send_long_reply``) and the pending-recovery path
-        (``_format_pending_completed_reply``): if ``inline`` fits one
-        wire-line it is returned as-is; otherwise ``content`` is saved via
-        ``save_fn`` and replaced with ``nick_prefix`` + teaser + URL suffix.
+        (``_send_long_reply``) and unattended delivery
+        (``_format_delivery_line``): if ``inline`` fits one wire-line it is
+        returned as-is; otherwise ``content`` is saved via ``save_fn`` and replaced with ``nick_prefix`` + teaser + URL suffix.
         Callers keep their own send mechanism and teaser strategy.
 
         Args:
@@ -5515,15 +5244,12 @@ class LLM(callbacks.Plugin):
             return label_line
         return f"{nick_prefix}{teaser}{suffix}"
 
-    def _format_pending_completed_reply(
-        self, nick: str, content: str, target: str | None = None
-    ) -> str:
-        """One-line delivery text for a completed ask/fallback pending result.
+    def _format_delivery_line(self, nick: str, content: str, target: str | None = None) -> str:
+        """One-line delivery text for a fired reminder or scheduled task.
 
-        Shares ``_finish_irc_line`` with ``_send_long_reply``. Pending
-        delivery runs on the poll thread with no ``irc``/``msg`` and is already
-        a deferred-recovery fallback, so a deterministic (non-LLM) teaser is
-        used. Falls back to the inline/collapsed line when the save fails, so we
+        Shares ``_finish_irc_line`` with ``_send_long_reply``. Nobody is
+        waiting on the reply, so a deterministic (non-LLM) teaser is used.
+        Falls back to the inline/collapsed line when the save fails, so we
         never emit a raw multi-line body (the outer ``_collapse_for_irc`` still
         guards flood); the only residual risk is server-side truncation when the
         HTTP save itself is unavailable.
@@ -5532,7 +5258,7 @@ class LLM(callbacks.Plugin):
         collapsed = self._collapse_for_irc(inline) or inline
         # Channel-scoped like _send_long_reply (no irc handle here, so no
         # network scope) — the global read gave channels with a custom mores
-        # length inconsistent inline-vs-pastebin decisions on recovery.
+        # length inconsistent inline-vs-pastebin decisions.
         allowed = self._reply_mores_length(target)
         return self._finish_irc_line(
             content,
@@ -5575,7 +5301,7 @@ class LLM(callbacks.Plugin):
         attaches the IRCv3 ``+draft/reply`` tag, which is what makes a client
         thread the line under the original request instead of dropping it into
         the channel unattached. The chat path gets this free from
-        ``irc.reply``; a deferred delivery has no ``msg`` to reply to, so the
+        ``irc.reply``; a reminder has no ``msg`` to reply to, so the
         msgid has to be carried from submission and re-attached here. Callers
         must check ``message-tags`` is ACKed before passing it — a tag the
         server never negotiated has no business on the wire.
@@ -6469,7 +6195,7 @@ class LLM(callbacks.Plugin):
         to the caller. Shared by the verse_storybook tool and the @story command.
 
         Delivery looks up the live IRC connection via ``world.ircs`` (not a
-        captured, possibly-stale ``irc``), mirroring ``_deliver_pending_result``.
+        captured, possibly-stale ``irc``), as reminder delivery does.
         """
         # Record a canon event so an illustrated turn isn't invisible to verse
         # retention (the tool/@story paths short-circuit before any verse record
@@ -7365,7 +7091,7 @@ class LLM(callbacks.Plugin):
     def _usage_status(self, result: AssistantResult, *, delivered: bool) -> tuple[str, str]:
         """``(status, error_detail)`` for an assistant turn's usage row.
 
-        ``timeout`` for a call that timed out (stashed for retry or not), then
+        ``timeout`` for a call that timed out, then
         ``content_blocked`` / ``error`` from ``result.error``. A turn with no
         error that still delivered nothing is an ``error`` too: it was billed
         and the user got nothing for it.

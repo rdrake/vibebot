@@ -1,3 +1,0 @@
----- MODULE PTZombieFixed ----
-EXTENDS PendingTasks
-====

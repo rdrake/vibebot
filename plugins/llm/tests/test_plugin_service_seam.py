@@ -4,7 +4,7 @@ Every other plugin test replaces LLMService (``plugin_env``) and every service
 test calls ``assistant_completion`` directly, so nothing checked that what the
 service returns is what the plugin books. Two leaks lived exactly there: an
 echo after the retry carried its spend in an empty reply the plugin then
-declined to book, and a stashed timeout's placeholder was booked as a success
+declined to book, and a timeout's error line was booked as a success
 and written to history as if it were an answer.
 
 These run ``@ask`` through a real ``LLMService`` and a real ``LLMDatabase``.
@@ -99,20 +99,18 @@ def test_echo_after_retry_is_booked_as_error_and_not_stored(
     assert _history(plugin) == []
 
 
-def test_stashed_timeout_is_booked_as_timeout_and_not_stored(
-    seam_env, mocker: MockerFixture
-) -> None:
-    """GIVEN the call times out and the retry is stashed THEN the user sees the
-    placeholder, the row says ``timeout``, and history stays empty."""
+def test_a_timeout_is_reported_once_and_not_stored(seam_env, mocker: MockerFixture) -> None:
+    """GIVEN the call times out THEN the user is told, the row says
+    ``timeout``, history stays empty and nothing calls the model again."""
     plugin, irc, msg = seam_env
-    mocker.patch(
+    chat = mocker.patch(
         "llm.service.provider.chat",
         side_effect=provider.RequestTimeoutError("timed out"),
     )
 
     plugin.ask(irc, msg, ["write me an epic"])
 
-    assert plugin.db._connect().execute("SELECT COUNT(*) FROM pending_tasks").fetchone()[0] == 1
+    chat.assert_called_once()
     [(_command, status, _cost, _tokens, _detail)] = _usage_rows(plugin)
     assert status == "timeout"
     assert _history(plugin) == []

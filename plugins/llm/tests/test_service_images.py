@@ -956,35 +956,20 @@ class TestImageGenerationPaths:
         assert result.cost == pytest.approx(0.07)
         assert result.model == "xai/grok-imagine-image"
 
-    def test_timeout_not_stashed(self) -> None:
-        """GIVEN image_generation times out and stashing fails WHEN called THEN returns error."""
-        self.mocker.patch(
+    def test_a_timeout_is_reported_and_not_retried(self) -> None:
+        """GIVEN the provider times out THEN one call was made and the user is
+        told to try again."""
+        draw = self.mocker.patch(
             "llm.service.provider.draw",
             side_effect=provider.RequestTimeoutError("Request timed out"),
         )
-        self.mocker.patch.object(self.service, "_stash_timeout", return_value=False)
 
         result = self.service.image_generation("a cat")
 
         assert result.error is not None
-        # Nothing will arrive later, so nothing is promised.
-        assert "keep trying" not in result.content
+        draw.assert_called_once()
         assert result.content == (
             "Error: Image generation timed out. Try again or simplify your request."
-        )
-
-    def test_a_stashed_timeout_promises_the_image(self) -> None:
-        """The background retry will deliver it, so the user is told to expect it."""
-        self.mocker.patch(
-            "llm.service.provider.draw",
-            side_effect=provider.RequestTimeoutError("Request timed out"),
-        )
-        self.mocker.patch.object(self.service, "_stash_timeout", return_value=True)
-
-        result = self.service.image_generation("a cat")
-
-        assert result.content == (
-            "Timed out, but I'll keep trying and deliver the image when ready."
         )
 
     def test_the_channel_rewrite_cap_applies(self) -> None:
@@ -1052,112 +1037,6 @@ class TestImageGenerationPaths:
         result = self.service.image_generation("a cat")
 
         assert result.error is not None
-
-
-class TestRetryImage:
-    """Tests for _retry_image error paths."""
-
-    @pytest.fixture(autouse=True)
-    def setup(self, make_service, mocker: MockerFixture) -> None:
-        """Set up service with mock plugin."""
-        self.mocker = mocker
-        self.service, self.mock_plugin = make_service()
-
-    def _make_task(self, **overrides):
-        """Create a PendingTaskRow with draw defaults."""
-        from llm.persistence import PendingTaskRow
-
-        defaults = {
-            "id": 1,
-            "task_type": "draw",
-            "nick": "user",
-            "reply_target": "#chan",
-            "is_channel": 1,
-            "prompt_preview": "test",
-            "model": "xai/grok-imagine-image",
-            "request_data": '{"prompt": "cat"}',
-            "submitted_at": 100.0,
-            "expires_at": 200.0,
-            "attempt_count": 0,
-            "next_attempt_at": 100.0,
-            "claimed_until": 0,
-            "last_error": "",
-            "delivery_state": "pending",
-            "result_payload": "",
-            "last_delivery_error": "",
-            "delivery_attempt_count": 0,
-            "origin_request_id": "",
-            "account": None,
-        }
-        defaults.update(overrides)
-        return PendingTaskRow(**defaults)
-
-    def test_retry_image_malformed_data(self) -> None:
-        """GIVEN request_data missing prompt key WHEN _retry_image called THEN returns failed_terminal with Malformed reason."""
-        task = self._make_task()
-
-        result = self.service._retry_image(task, {"not_prompt": "x"})
-
-        assert result.status == "failed_terminal"
-        assert "Malformed" in result.reason
-
-    def test_retry_image_no_api_key(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        """GIVEN no key for the stashed model's provider THEN failed_terminal.
-
-        The retry resolves from ``task.model`` ("xai/..." -> xai), not from
-        a per-command registry key that could name a different provider.
-        """
-        monkeypatch.delenv("XAI_API_KEY", raising=False)
-        task = self._make_task()
-
-        result = self.service._retry_image(task, {"prompt": "cat"})
-
-        assert result.status == "failed_terminal"
-        assert "XAI_API_KEY" in result.reason
-
-    def test_retry_image_carries_the_aspect(self) -> None:
-        """GIVEN a stashed draw with an aspect WHEN retried THEN the shape survives the stash."""
-        from llm.service import ImageResult
-
-        task = self._make_task(model="xai/grok-imagine-image")
-        attempt = self.mocker.patch.object(
-            self.service,
-            "_attempt_image_generation",
-            return_value=ImageResult(content="http://img.png"),
-        )
-
-        self.service._retry_image(task, {"prompt": "cat", "aspect": "portrait"})
-
-        assert attempt.call_args.kwargs["aspect"] == "portrait"
-
-    def test_a_recovered_draw_is_delivered(self) -> None:
-        """A paid, recovered draw completes and carries the image for delivery."""
-        from llm.service import ImageResult
-
-        task = self._make_task()
-        url = "https://example.com/llm/img_recovered.jpg"
-        self.mocker.patch.object(
-            self.service,
-            "_attempt_image_generation",
-            return_value=ImageResult(content=url, cost=0.07, model=task.model, url=url),
-        )
-
-        result = self.service._retry_image(task, {"prompt": "cat"})
-
-        assert result.status == "completed"
-        assert result.content == url
-        assert result.reply_target == "#chan"
-        assert result.cost == pytest.approx(0.07)
-
-    def test_retry_image_content_blocked(self) -> None:
-        """GIVEN _attempt_image_generation returns None WHEN _retry_image called THEN returns failed_terminal with blocked reason."""
-        task = self._make_task()
-        self.mocker.patch.object(self.service, "_attempt_image_generation", return_value=None)
-
-        result = self.service._retry_image(task, {"prompt": "cat"})
-
-        assert result.status == "failed_terminal"
-        assert "blocked" in result.reason
 
 
 class TestXaiModerationArmsTheRewrite:

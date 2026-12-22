@@ -792,7 +792,7 @@ def _bind_real_delivery(plugin) -> None:
     plugin._fallback_long_reply_teaser.side_effect = LLM._fallback_long_reply_teaser
     plugin._reply_mores_length.return_value = 400
     plugin._finish_irc_line = LLM._finish_irc_line.__get__(plugin)
-    plugin._format_pending_completed_reply = LLM._format_pending_completed_reply.__get__(plugin)
+    plugin._format_delivery_line = LLM._format_delivery_line.__get__(plugin)
 
 
 def _fire_with_answer(

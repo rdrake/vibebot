@@ -1767,9 +1767,8 @@ class TestMetaCompletion:
             pytest.param(RuntimeError("boom"), id="other"),
         ],
     )
-    @pytest.mark.parametrize("stashed", [True, False])
     def test_failed_turn_keeps_the_spend_before_the_failure(
-        self, service: LLMService, mocker: MockerFixture, error: Exception, stashed: bool
+        self, service: LLMService, mocker: MockerFixture, error: Exception
     ) -> None:
         """GIVEN a step and a tool already billed WHEN the next step fails
         THEN the result still carries that cost, tokens and model."""
@@ -1790,7 +1789,6 @@ class TestMetaCompletion:
         mock_executor.accumulated_cost = 0.05
         mock_executor.execute.return_value = ToolResult(content='{"results": []}')
         mocker.patch("llm.assistant.AssistantToolExecutor", return_value=mock_executor)
-        mocker.patch.object(service, "_stash_timeout", return_value=stashed)
 
         result = service.assistant_completion(
             prompt="search for test",
@@ -1806,30 +1804,16 @@ class TestMetaCompletion:
         assert result.completion_tokens == 105
         assert result.model
 
-    @pytest.mark.parametrize(
-        ("route_profile", "expected_task_type"),
-        [("chat", "ask"), ("verse", "ask")],
-    )
-    def test_timeout_stashes_for_chat_and_verse(
-        self,
-        service: LLMService,
-        mocker: MockerFixture,
-        route_profile: str,
-        expected_task_type: str,
+    @pytest.mark.parametrize("route_profile", ["chat", "verse", PROFILE_REMIND_ACTION])
+    def test_a_timeout_is_reported_and_not_retried(
+        self, service: LLMService, mocker: MockerFixture, route_profile: str
     ) -> None:
-        """Timeout in assistant_completion stashes via _stash_timeout.
-
-        Verse is the unbounded long-form profile and the most timeout-prone, so
-        it MUST recover too — it stashes under the "ask" task_type (its baked-in
-        verse system prompt and verseModel ride along in the stashed messages,
-        so the retry regenerates the scene text).
-        """
-
-        mocker.patch(
+        """GIVEN the model times out WHEN any profile runs THEN one call was
+        made and the user is told to try again."""
+        chat = mocker.patch(
             "llm.service.provider.chat",
             side_effect=provider.RequestTimeoutError("timed out"),
         )
-        stash_mock = mocker.patch.object(service, "_stash_timeout", return_value=True)
 
         result = service.assistant_completion(
             prompt="hello",
@@ -1841,62 +1825,7 @@ class TestMetaCompletion:
             route_profile=route_profile,
         )
 
-        stash_mock.assert_called_once()
-        call_kwargs = stash_mock.call_args.kwargs
-        assert call_kwargs["task_type"] == expected_task_type
-        assert call_kwargs["prompt"] == "hello"
-        assert "messages" in call_kwargs["request_data"]
-        # Shown to the channel, but an error so the placeholder never lands in
-        # history; timed_out books it as ``timeout``.
-        assert result.error == result.content
-        assert result.timed_out is True
-        assert "deliver the answer when ready" in result.content
-
-    def test_timeout_without_expiry_returns_error(
-        self, service: LLMService, mocker: MockerFixture
-    ) -> None:
-        """When _stash_timeout returns False (expiry disabled), assistant returns an error."""
-
-        mocker.patch(
-            "llm.service.provider.chat",
-            side_effect=provider.RequestTimeoutError("timed out"),
-        )
-        mocker.patch.object(service, "_stash_timeout", return_value=False)
-
-        result = service.assistant_completion(
-            prompt="hello",
-            nick="testuser",
-            channel="#test",
-            db=mocker.MagicMock(),
-            context=mocker.MagicMock(),
-            bot_nick="VibeBot",
-            route_profile="chat",
-        )
-
-        assert result.error is not None
-        assert "timed out" in result.content.lower()
-        # Nothing will be delivered later, so nothing is promised.
-        assert "keep trying" not in result.content
-
-    def test_timeout_on_a_profile_that_never_stashes_promises_nothing(
-        self, service: LLMService, mocker: MockerFixture
-    ) -> None:
-        """A reminder fire's timeout is not stashed, so it gets the plain error."""
-        mocker.patch(
-            "llm.service.provider.chat",
-            side_effect=provider.RequestTimeoutError("timed out"),
-        )
-
-        result = service.assistant_completion(
-            prompt="hello",
-            nick="testuser",
-            channel="#test",
-            db=mocker.MagicMock(),
-            context=mocker.MagicMock(),
-            bot_nick="VibeBot",
-            route_profile=PROFILE_REMIND_ACTION,
-        )
-
+        chat.assert_called_once()
         assert result.timed_out is True
         assert result.content == "Error: Chat timed out. Try again or simplify your request."
 
@@ -1924,45 +1853,6 @@ class TestMetaCompletion:
         assert result.error is not None
         assert result.content.startswith("Error: Unable to complete chat.")
         assert result.spend == Spend.ZERO
-
-    def test_timeout_stash_messages_unaffected_by_tool_loop(
-        self, service: LLMService, mocker: MockerFixture
-    ) -> None:
-        """Stashed request_data captures the initial messages, not the tool-loop-mutated list."""
-
-        # First call returns a tool_calls response (mutates `messages`),
-        # second call raises Timeout. The stash should still see the
-        # pre-loop messages list.
-        tool_call = make_tool_call("list_memories", call_id="call_1")
-        first_response = make_completion_response(None, tool_calls=[tool_call])
-
-        mocker.patch(
-            "llm.service.provider.chat",
-            side_effect=[
-                first_response,
-                provider.RequestTimeoutError("timed out"),
-            ],
-        )
-        stash_mock = mocker.patch.object(service, "_stash_timeout", return_value=True)
-
-        db = mocker.MagicMock()
-        db.get_memories.return_value = []
-
-        service.assistant_completion(
-            prompt="hello",
-            nick="testuser",
-            channel="#test",
-            db=db,
-            context=mocker.MagicMock(),
-            bot_nick="VibeBot",
-            route_profile="chat",
-        )
-
-        stashed_messages = stash_mock.call_args.kwargs["request_data"]["messages"]
-        # Pre-loop snapshot has system + user (no assistant tool_calls or tool result)
-        roles = [m["role"] for m in stashed_messages]
-        assert "tool" not in roles
-        assert not any(m.get("tool_calls") for m in stashed_messages)
 
     def test_extra_tools_appended_to_profile_tools(
         self, service: LLMService, mocker: MockerFixture

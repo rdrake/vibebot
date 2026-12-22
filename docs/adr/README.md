@@ -17,3 +17,4 @@ To reverse one, add a new record that says so and link the two.
 | [0009: Verse canon is separate from roleplay](0009-canon-is-separate-from-roleplay.md) | 2026-07-20 |
 | [0010: Draw memes in the plugin from a bundled catalogue](0010-draw-memes-in-the-plugin.md) | 2026-10-13 |
 | [0011: Stay on Python and Limnoria](0011-stay-on-python.md) | 2026-12-22 |
+| [0012: Report a timed-out request, don't retry it](0012-report-a-timeout.md) | 2026-12-22 |
