@@ -29,7 +29,9 @@ src/llm/
 ├── meme.py             # @meme request parsing and the bundled template catalogue
 ├── meme_render.py      # Draws captions onto a template with Pillow
 ├── meme_topics.py      # Topic tags for meme templates
+├── meme_maker.py       # Picks, illustrates and hosts a meme; the make_meme tool
 ├── ircquery.py         # LIST / NAMES / WHOIS reply correlation
+├── irc_lookup.py       # Sends those queries; the irc_lookup tool
 ├── github.py           # Reads GitHub links through GitHub's public API
 ├── spaceweather.py     # Space-weather feeds, parsing and astronomy
 ├── aurora.py           # The aurora tool and the storm announcer

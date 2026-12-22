@@ -14,6 +14,7 @@ from typing import Any
 
 import pytest
 from llm import meme, meme_render
+from llm.identity import Caller
 from llm.service import MemePick
 from PIL import Image, ImageFile
 
@@ -324,7 +325,7 @@ class TestMakeMemeTool:
 
     def test_handler_returns_the_hosted_url_as_message(self, meme_plugin) -> None:
         plugin, _, _ = meme_plugin
-        schemas, handlers = plugin._build_meme_tool(meme_plugin[2])
+        schemas, handlers = plugin._memes.build_tool(Caller.from_msg(meme_plugin[2]))
 
         payload = json.loads(
             handlers["make_meme"]({"template": "drake", "lines": ["a", "b"]}).content
@@ -335,7 +336,7 @@ class TestMakeMemeTool:
 
     def test_handler_error_carries_the_suggestions(self, meme_plugin) -> None:
         plugin, _, _ = meme_plugin
-        _, handlers = plugin._build_meme_tool(meme_plugin[2])
+        _, handlers = plugin._memes.build_tool(Caller.from_msg(meme_plugin[2]))
 
         payload = json.loads(
             handlers["make_meme"]({"template": "drake boyfriend", "lines": ["a"]}).content
@@ -346,7 +347,7 @@ class TestMakeMemeTool:
 
     def test_brief_goes_to_the_picker(self, meme_plugin) -> None:
         plugin, _, _ = meme_plugin
-        _, handlers = plugin._build_meme_tool(meme_plugin[2])
+        _, handlers = plugin._memes.build_tool(Caller.from_msg(meme_plugin[2]))
         plugin.llm_service.meme_pick.return_value = MemePick(
             '{"template": "drake", "lines": ["a", "b"]}', "test-model"
         )
@@ -358,7 +359,7 @@ class TestMakeMemeTool:
 
     def test_brief_miss_has_no_did_you_mean(self, meme_plugin) -> None:
         plugin, _, _ = meme_plugin
-        _, handlers = plugin._build_meme_tool(meme_plugin[2])
+        _, handlers = plugin._memes.build_tool(Caller.from_msg(meme_plugin[2]))
 
         payload = json.loads(handlers["make_meme"]({"brief": "a meme about ci"}).content)
 
@@ -366,7 +367,7 @@ class TestMakeMemeTool:
 
     def test_nothing_at_all_is_an_error(self, meme_plugin) -> None:
         plugin, _, _ = meme_plugin
-        _, handlers = plugin._build_meme_tool(meme_plugin[2])
+        _, handlers = plugin._memes.build_tool(Caller.from_msg(meme_plugin[2]))
 
         payload = json.loads(handlers["make_meme"]({}).content)
 
@@ -375,7 +376,7 @@ class TestMakeMemeTool:
 
     def test_handler_tolerates_junk_arguments(self, meme_plugin) -> None:
         plugin, _, _ = meme_plugin
-        _, handlers = plugin._build_meme_tool(meme_plugin[2])
+        _, handlers = plugin._memes.build_tool(Caller.from_msg(meme_plugin[2]))
 
         payload = json.loads(handlers["make_meme"]({"template": 7, "lines": "a|b"}).content)
 
@@ -484,7 +485,7 @@ class TestCustomAndAliases:
 
     def test_tool_accepts_an_image_url_as_template(self, meme_plugin) -> None:
         plugin, _, _ = meme_plugin
-        _, handlers = plugin._build_meme_tool(meme_plugin[2])
+        _, handlers = plugin._memes.build_tool(Caller.from_msg(meme_plugin[2]))
 
         payload = json.loads(handlers["make_meme"]({"template": _BG, "lines": ["a", "b"]}).content)
 
@@ -524,7 +525,7 @@ class TestMemeUsageRow:
 
     def test_tool_path_writes_the_same_row(self, meme_plugin) -> None:
         plugin, _, mock_msg = meme_plugin
-        _, handlers = plugin._build_meme_tool(mock_msg)
+        _, handlers = plugin._memes.build_tool(Caller.from_msg(mock_msg))
 
         handlers["make_meme"]({"template": "drake", "lines": ["a", "b"]})
 
@@ -546,7 +547,7 @@ class TestMemeOptions:
     def test_tool_made_meme_uses_the_template_boxes(self, meme_plugin, rendered) -> None:
         # Only --top asks for the white band; the chat tool has no such flag.
         plugin, _, _ = meme_plugin
-        _, handlers = plugin._build_meme_tool(meme_plugin[2])
+        _, handlers = plugin._memes.build_tool(Caller.from_msg(meme_plugin[2]))
 
         handlers["make_meme"]({"template": "drake", "lines": ["a", "b"]})
 

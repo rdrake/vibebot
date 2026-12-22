@@ -56,7 +56,7 @@ class TestTokenFromTheServer:
     def test_a_refusal_ends_the_wait_and_logs_the_reason(self, env, mocker: MockerFixture) -> None:
         plugin, irc = env
         log = mocker.patch.object(plugin, "log")
-        mocker.patch.object(plugin, "_IRC_QUERY_TIMEOUT", 30)
+        mocker.patch("llm.irc_lookup.QUERY_TIMEOUT", 30)
         irc.queueMsg.side_effect = lambda _m: plugin.doFail(
             irc, ircmsgs.IrcMsg(command="FAIL", args=("TOKEN", "ACCOUNT_REQUIRED", "Log in"))
         )
@@ -66,7 +66,7 @@ class TestTokenFromTheServer:
 
     def test_another_commands_failure_is_not_a_refusal(self, env, mocker: MockerFixture) -> None:
         plugin, irc = env
-        mocker.patch.object(plugin, "_IRC_QUERY_TIMEOUT", 0.05)
+        mocker.patch("llm.irc_lookup.QUERY_TIMEOUT", 0.05)
 
         def reply(_m) -> None:
             plugin.doFail(irc, ircmsgs.IrcMsg(command="FAIL", args=("REDACT", "NOPE", "no")))
@@ -77,7 +77,7 @@ class TestTokenFromTheServer:
 
     def test_a_token_for_another_service_is_not_ours(self, env, mocker: MockerFixture) -> None:
         plugin, irc = env
-        mocker.patch.object(plugin, "_IRC_QUERY_TIMEOUT", 0.01)
+        mocker.patch("llm.irc_lookup.QUERY_TIMEOUT", 0.01)
         irc.queueMsg.side_effect = lambda _m: plugin.doToken(
             irc, ircmsgs.IrcMsg(command="TOKEN", args=("GENERATE", "OTHER", "theirs"))
         )
@@ -85,7 +85,7 @@ class TestTokenFromTheServer:
 
     def test_a_reply_without_a_token_is_ignored(self, env, mocker: MockerFixture) -> None:
         plugin, irc = env
-        mocker.patch.object(plugin, "_IRC_QUERY_TIMEOUT", 0.01)
+        mocker.patch("llm.irc_lookup.QUERY_TIMEOUT", 0.01)
         irc.queueMsg.side_effect = lambda _m: plugin.doToken(
             irc, ircmsgs.IrcMsg(command="TOKEN", args=("GENERATE", "FILEHOST"))
         )
@@ -93,7 +93,7 @@ class TestTokenFromTheServer:
 
     def test_no_reply_gives_up(self, env, mocker: MockerFixture) -> None:
         plugin, _irc = env
-        mocker.patch.object(plugin, "_IRC_QUERY_TIMEOUT", 0.01)
+        mocker.patch("llm.irc_lookup.QUERY_TIMEOUT", 0.01)
         assert plugin.filehost_token(ENDPOINT) is None
 
     def test_concurrent_uploads_never_share_a_single_use_token(self, env) -> None:

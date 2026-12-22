@@ -11,6 +11,7 @@ import json
 import threading
 
 import pytest
+from llm import irc_lookup
 from supybot import ircmsgs
 from supybot.irclib import Batch
 
@@ -103,15 +104,15 @@ class TestBoundedWaits:
 
     def test_an_unanswered_whowas_gives_up_at_the_query_timeout(self, env, mocker) -> None:
         plugin, irc, _ = env
-        mocker.patch.object(type(plugin), "_IRC_QUERY_TIMEOUT", 0.05)
+        mocker.patch("llm.irc_lookup.QUERY_TIMEOUT", 0.05)
 
         payload = bounded(lambda: lookup(plugin, irc, kind="whowas", target="ghost"))
 
-        assert payload == {"error": plugin._IRC_QUERY_SILENT}
+        assert payload == {"error": irc_lookup.SILENT}
 
     def test_an_unanswered_ctcp_gives_up_at_its_own_timeout(self, env, mocker) -> None:
         plugin, irc, _ = env
-        mocker.patch.object(type(plugin), "_CTCP_TIMEOUT", 0.05)
+        mocker.patch("llm.irc_lookup.CTCP_TIMEOUT", 0.05)
 
         payload = bounded(lambda: lookup(plugin, irc, kind="ctcp_ping", target="larry"))
 
@@ -152,7 +153,7 @@ def test_unknown_kind_sends_nothing(env, mocker) -> None:
     """An unknown kind is an error and fetches nothing, chat history included."""
     plugin, irc, _ = env
     irc.state.capabilities_ack = {"draft/chathistory"}
-    mocker.patch.object(type(plugin), "_IRC_QUERY_TIMEOUT", 0.05)
+    mocker.patch("llm.irc_lookup.QUERY_TIMEOUT", 0.05)
 
     assert lookup(plugin, irc, kind="bogus") == {"error": "unknown kind"}
     irc.queueMsg.assert_not_called()
@@ -214,7 +215,7 @@ class TestTopic:
     def test_joined_channel_with_no_topic_says_so(self, env, mocker) -> None:
         """RPL_NOTOPIC answers the lookup at once: no topic, and why."""
         plugin, irc, _ = env
-        mocker.patch.object(type(plugin), "_IRC_QUERY_TIMEOUT", 0.05)
+        mocker.patch("llm.irc_lookup.QUERY_TIMEOUT", 0.05)
         serve(
             irc, "TOPIC", lambda _m: plugin.do331(irc, numeric("331", "#test", "No topic is set"))
         )
@@ -275,7 +276,9 @@ class TestNetwork:
             plugin.do257(irc, numeric("257", "Toronto, Canada"))
             plugin.do259(irc, numeric("259", "ibutsu"))
             # The ADMIN end closes the lookup at once, not at the timeout.
-            closed_on_admin_end.append(not plugin._irc_queries.pending("network", "afternet", "*"))
+            closed_on_admin_end.append(
+                not plugin._lookup.replies.pending("network", "afternet", "*")
+            )
 
         serve(irc, "ADMIN", replies)
 
@@ -290,7 +293,7 @@ class TestNetwork:
 
     def test_a_server_that_never_ends_admin_still_gives_what_arrived(self, env, mocker) -> None:
         plugin, irc, _ = env
-        mocker.patch.object(type(plugin), "_IRC_QUERY_TIMEOUT", 0.05)
+        mocker.patch("llm.irc_lookup.QUERY_TIMEOUT", 0.05)
 
         def replies(_m) -> None:
             plugin.do251(irc, numeric("251", "There are 237 users and 93 invisible on 9 servers"))
@@ -348,7 +351,7 @@ class TestCtcp:
 
     def test_silence_is_not_an_error(self, env, mocker) -> None:
         plugin, irc, _ = env
-        mocker.patch.object(type(plugin), "_CTCP_TIMEOUT", 0.05)
+        mocker.patch("llm.irc_lookup.CTCP_TIMEOUT", 0.05)
 
         payload = lookup(plugin, irc, kind="ctcp_version", target="larry")
 
@@ -358,7 +361,7 @@ class TestCtcp:
         plugin, irc, _ = env
         self._reply(plugin, irc, "larry", "\x01VERSION spoof\x01")
 
-        assert not plugin._irc_queries.pending("ctcp-VERSION", "afternet", "larry")
+        assert not plugin._lookup.replies.pending("ctcp-VERSION", "afternet", "larry")
 
 
 @pytest.fixture
@@ -452,7 +455,7 @@ class TestHistory:
         """count is 1-100, default 50, and is what CHATHISTORY is sent."""
         plugin, irc, _ = env
         irc.state.capabilities_ack = {"draft/chathistory"}
-        mocker.patch.object(type(plugin), "_IRC_QUERY_TIMEOUT", 0.05)
+        mocker.patch("llm.irc_lookup.QUERY_TIMEOUT", 0.05)
         args = {"count": count} if count is not None else {}
 
         lookup(plugin, irc, kind="history", **args)
@@ -466,7 +469,7 @@ class TestHistory:
         """A draft/multiline batch for #test ending mid-replay is not the history end."""
         plugin, irc, _ = env
         irc.state.capabilities_ack = {"draft/chathistory"}
-        mocker.patch.object(type(plugin), "_IRC_QUERY_TIMEOUT", 0.05)
+        mocker.patch("llm.irc_lookup.QUERY_TIMEOUT", 0.05)
         history = self._batch()
         multiline = Batch(
             name="ml", type="draft/multiline", arguments=("#test",), messages=[], parent_batch=None
