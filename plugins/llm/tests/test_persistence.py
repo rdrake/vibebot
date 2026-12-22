@@ -10,10 +10,8 @@ from pathlib import Path
 import pytest
 from llm.persistence import (
     LLMDatabase,
-    PendingTaskRow,
     ReminderRow,
     UsageRank,
-    lease_until,
 )
 
 
@@ -97,6 +95,12 @@ class TestDatabaseInit:
         db2.close()
 
 
+def _columns(conn: sqlite3.Connection) -> dict[str, set[str]]:
+    """Every table's column names."""
+    tables = [r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")]
+    return {t: {r[1] for r in conn.execute(f"PRAGMA table_info({t})")} for t in tables}
+
+
 class TestSchemaMigration:
     """Test schema version migration from v1 to v2."""
 
@@ -156,61 +160,61 @@ class TestSchemaMigration:
         db.close()
 
     def test_migrate_recovers_from_partial_alter_block(self, tmp_path: Path) -> None:
-        """GIVEN a DB whose v3 block crashed after its first ADD COLUMN committed
-        but before ``user_version`` advanced (delivery_state present, the rest
-        missing, user_version still 2) WHEN opened THEN migration completes
+        """GIVEN a DB whose v2 block crashed after its first ADD COLUMN committed
+        but before ``user_version`` advanced WHEN opened THEN migration completes
         instead of raising 'duplicate column name' and wedging startup.
 
         ``user_version`` is stamped only at the end of ``_migrate``, so a mid-
         block crash re-runs the whole block on restart; the ADD COLUMNs must be
-        idempotent. ``pending_tasks`` is the LIVE timeout-recovery queue, so this
-        is the highest-impact instance of the class.
+        idempotent.
         """
         from llm.persistence import SCHEMA_VERSION
 
         db_path = str(tmp_path / "partial.db")
         conn = sqlite3.connect(db_path)
-        conn.execute("PRAGMA journal_mode=WAL")
         conn.executescript("""
-            CREATE TABLE pending_tasks (
+            CREATE TABLE usage (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
-                task_type TEXT NOT NULL,
+                timestamp REAL NOT NULL,
                 nick TEXT NOT NULL,
-                reply_target TEXT NOT NULL,
-                is_channel INTEGER NOT NULL,
-                prompt_preview TEXT NOT NULL,
+                channel TEXT NOT NULL,
+                command TEXT NOT NULL,
                 model TEXT NOT NULL,
-                request_data TEXT NOT NULL DEFAULT '{}',
-                submitted_at REAL NOT NULL,
-                expires_at REAL NOT NULL,
-                attempt_count INTEGER NOT NULL DEFAULT 0,
-                next_attempt_at REAL NOT NULL,
-                claimed_until REAL NOT NULL DEFAULT 0,
-                last_error TEXT NOT NULL DEFAULT ''
+                prompt_tokens INTEGER NOT NULL DEFAULT 0,
+                completion_tokens INTEGER NOT NULL DEFAULT 0,
+                cost REAL NOT NULL DEFAULT 0.0
             );
-            -- the first ADD COLUMN of the v3 block committed before the crash:
-            ALTER TABLE pending_tasks
-                ADD COLUMN delivery_state TEXT NOT NULL DEFAULT 'pending';
+            -- the first ADD COLUMN of the v2 block committed before the crash:
+            ALTER TABLE usage ADD COLUMN prompt TEXT NOT NULL DEFAULT '';
         """)
-        conn.execute("PRAGMA user_version = 2")
+        conn.execute("PRAGMA user_version = 1")
         conn.commit()
         conn.close()
 
         # Must NOT raise sqlite3.OperationalError('duplicate column name').
         db = LLMDatabase(db_path)
         conn = db._connect()
-        try:
-            cols = {row[1] for row in conn.execute("PRAGMA table_info(pending_tasks)")}
-            assert {
-                "delivery_state",
-                "result_payload",
-                "last_delivery_error",
-                "delivery_attempt_count",
-                "origin_request_id",
-            } <= cols
-            assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
-        finally:
-            conn.close()
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(usage)")}
+        assert {"prompt", "status", "error_detail"} <= cols
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
+        db.close()
+
+    def test_an_old_retry_queue_table_survives_an_upgrade(self, tmp_path: Path) -> None:
+        """GIVEN a database that still has ``pending_tasks`` WHEN opened THEN the
+        table and its columns stay, so an older image pinned for a rollback can
+        still read them (ADR 0012)."""
+        db_path = str(tmp_path / "old.db")
+        conn = sqlite3.connect(db_path)
+        conn.execute("CREATE TABLE pending_tasks (id INTEGER, delivery_state TEXT)")
+        conn.execute("PRAGMA user_version = 24")
+        conn.commit()
+        conn.close()
+
+        db = LLMDatabase(db_path)
+
+        conn = db._connect()
+        cols = [row[1] for row in conn.execute("PRAGMA table_info(pending_tasks)")]
+        assert cols == ["id", "delivery_state"]
         db.close()
 
     def test_migrate_is_fully_idempotent_on_rerun_from_zero(self, tmp_path: Path) -> None:
@@ -220,7 +224,7 @@ class TestSchemaMigration:
         neither raises (duplicate ADD / missing DROP) nor changes the schema.
 
         Exercises BOTH idempotency helpers across every block, including the
-        DROP-COLUMN branches that the partial-v3 case does not reach.
+        DROP-COLUMN branches that the partial-block case does not reach.
         """
         from llm.persistence import SCHEMA_VERSION
 
@@ -228,14 +232,13 @@ class TestSchemaMigration:
         db = LLMDatabase(db_path)
         conn = db._connect()
         try:
-            before = {row[1] for row in conn.execute("PRAGMA table_info(pending_tasks)")}
+            before = _columns(conn)
             conn.execute("PRAGMA user_version = 0")
             conn.commit()
 
             db._migrate()  # must be a clean no-op, not a crash
 
-            after = {row[1] for row in conn.execute("PRAGMA table_info(pending_tasks)")}
-            assert after == before
+            assert _columns(conn) == before
             assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
         finally:
             conn.close()
@@ -606,492 +609,8 @@ class TestUsageRanking:
 # stabilizes), and the cross-process reopen path. TestDeliveryStatePersistence
 # (below) covers delivery_state_filter / max_delivery_attempts paths the
 # state machine intentionally does not parameterize.
-class TestPendingTasks:
-    """Test pending task CRUD operations and claim/release semantics."""
-
-    def test_save_and_load_pending_task(self, test_db: LLMDatabase) -> None:
-        """GIVEN a database WHEN a pending task is saved THEN it can be loaded."""
-        now = time.time()
-        task_id = test_db.save_pending_task(
-            task_type="ask",
-            nick="alice",
-            reply_target="#general",
-            is_channel=True,
-            prompt_preview="What is the weather?",
-            model="gpt-4",
-            request_data='{"messages": []}',
-            submitted_at=now,
-            expires_at=now + 60,
-            next_attempt_at=now,
-        )
-
-        assert isinstance(task_id, int)
-        assert task_id > 0
-
-        tasks = test_db.load_pending_tasks()
-        assert len(tasks) == 1
-
-        t = tasks[0]
-        assert isinstance(t, PendingTaskRow)
-        assert t.id == task_id
-        assert t.task_type == "ask"
-        assert t.nick == "alice"
-        assert t.reply_target == "#general"
-        assert t.is_channel == 1
-        assert t.prompt_preview == "What is the weather?"
-        assert t.model == "gpt-4"
-        assert t.request_data == '{"messages": []}'
-        assert t.attempt_count == 0
-        assert t.last_error == ""
-
-    def test_claim_skips_not_due_and_claimed(self, test_db: LLMDatabase) -> None:
-        """GIVEN tasks not yet due or already claimed WHEN claiming THEN skipped."""
-        now = time.time()
-
-        # Not yet due (next_attempt_at in future)
-        test_db.save_pending_task(
-            task_type="ask",
-            nick="alice",
-            reply_target="#test",
-            is_channel=True,
-            prompt_preview="future task",
-            model="gpt-4",
-            request_data="{}",
-            submitted_at=now,
-            expires_at=now + 120,
-            next_attempt_at=now + 60,
-        )
-
-        claimed = test_db.claim_due_pending_tasks(now, limit=10, lease_seconds=120)
-        assert len(claimed) == 0
-
-    def test_survives_reopen(self, tmp_path: Path) -> None:
-        """GIVEN saved pending task WHEN DB reopened THEN task loadable."""
-        db_path = str(tmp_path / "test.db")
-        now = time.time()
-
-        db1 = LLMDatabase(db_path)
-        db1.save_pending_task(
-            task_type="draw",
-            nick="grace",
-            reply_target="grace",
-            is_channel=False,
-            prompt_preview="dancing cat",
-            model="vertex_ai/imagen-4.0-generate-001",
-            request_data='{"request_id": "req-999"}',
-            submitted_at=now,
-            expires_at=now + 3600,
-            next_attempt_at=now,
-        )
-        db1.close()
-
-        db2 = LLMDatabase(db_path)
-        tasks = db2.load_pending_tasks()
-        assert len(tasks) == 1
-        assert tasks[0].nick == "grace"
-        assert tasks[0].task_type == "draw"
-        assert tasks[0].is_channel == 0
-        db2.close()
-
-    def test_concurrent_claim_never_double_claims(self, tmp_path: Path) -> None:
-        """GIVEN due pending tasks WHEN several threads claim concurrently THEN
-        no row is ever claimed by more than one thread.
-
-        Guards the ``BEGIN IMMEDIATE`` write-lock in ``claim_due_pending_tasks``.
-        Under ``BEGIN DEFERRED`` two threads can both run the SELECT before
-        either commits its UPDATE and claim the same rows -- a double provider
-        call / double delivery on the live @ask/@code/@draw recovery queue. The
-        sequential mutual-exclusion property test cannot see this: the
-        ``claimed_until <= now`` filter alone makes a *second sequential* claim
-        disjoint, so only real concurrency exercises the lock. Repeated across
-        rounds so the race window is hit reliably; correct code stays disjoint
-        every round regardless of scheduling.
-        """
-
-        def claimer(
-            db: LLMDatabase,
-            barrier: threading.Barrier,
-            now: float,
-            limit: int,
-            claimed: list[list[int]],
-            errors: list[Exception],
-            guard: threading.Lock,
-        ) -> None:
-            try:
-                barrier.wait()
-                rows = db.claim_due_pending_tasks(now, limit=limit, lease_seconds=300)
-                with guard:
-                    claimed.append([row.id for row in rows])
-            except Exception as exc:
-                with guard:
-                    errors.append(exc)
-
-        now = time.time()
-        thread_count = 4
-        tasks_per_round = 40
-        rounds = 15
-
-        for round_index in range(rounds):
-            db = LLMDatabase(str(tmp_path / f"race-{round_index}.db"))
-            for i in range(tasks_per_round):
-                db.save_pending_task(
-                    task_type="ask",
-                    nick=f"u{i}",
-                    reply_target="#test",
-                    is_channel=True,
-                    prompt_preview="x",
-                    model="gpt-4",
-                    request_data="{}",
-                    submitted_at=now,
-                    expires_at=now + 3600,
-                    next_attempt_at=now,
-                )
-
-            barrier = threading.Barrier(thread_count)
-            claimed: list[list[int]] = []
-            errors: list[Exception] = []
-            guard = threading.Lock()
-            threads = [
-                threading.Thread(
-                    target=claimer,
-                    args=(db, barrier, now, tasks_per_round, claimed, errors, guard),
-                )
-                for _ in range(thread_count)
-            ]
-            for t in threads:
-                t.start()
-            for t in threads:
-                t.join()
-
-            assert errors == [], f"round {round_index}: claim raised {errors!r}"
-            id_sets = [set(ids) for ids in claimed]
-            for a in range(len(id_sets)):
-                for b in range(a + 1, len(id_sets)):
-                    overlap = id_sets[a] & id_sets[b]
-                    assert not overlap, f"round {round_index}: id claimed twice: {overlap}"
-            total_claimed = sum(len(ids) for ids in claimed)
-            union: set[int] = set().union(*id_sets) if id_sets else set()
-            assert len(union) == total_claimed
-            db.close()
-
-
-class TestDeliveryStatePersistence:
-    """Test delivery state transitions and filtered queries for Phase 1b."""
-
-    def _save_task(self, db: LLMDatabase, now: float, **overrides: object) -> int:
-        """Helper to save a pending task with sensible defaults."""
-        defaults: dict[str, object] = {
-            "task_type": "ask",
-            "nick": "alice",
-            "reply_target": "#test",
-            "is_channel": True,
-            "prompt_preview": "hello",
-            "model": "gpt-4",
-            "request_data": "{}",
-            "submitted_at": now,
-            "expires_at": now + 120,
-            "next_attempt_at": now,
-        }
-        defaults.update(overrides)
-        return db.save_pending_task(**defaults)  # type: ignore[arg-type]
-
-    def test_update_task_for_delivery_sets_ready(self, test_db: LLMDatabase) -> None:
-        """GIVEN a pending task WHEN update_task_for_delivery called THEN delivery_state='ready'."""
-        now = time.time()
-        task_id = self._save_task(test_db, now)
-
-        test_db.update_task_for_delivery(
-            task_id,
-            delivery_state="ready",
-            result_payload='{"content": "hello world"}',
-        )
-
-        tasks = test_db.load_pending_tasks()
-        assert len(tasks) == 1
-        assert tasks[0].delivery_state == "ready"
-        assert tasks[0].result_payload == '{"content": "hello world"}'
-
-    def test_claim_filters_by_delivery_state(self, test_db: LLMDatabase) -> None:
-        """GIVEN tasks with different delivery_states WHEN claiming with filter THEN only matching tasks returned."""
-        now = time.time()
-
-        # pending task (provider phase)
-        self._save_task(test_db, now, nick="pending_nick", next_attempt_at=now - 5)
-        # ready task (delivery phase)
-        ready_id = self._save_task(test_db, now, nick="ready_nick", next_attempt_at=now - 5)
-        test_db.update_task_for_delivery(ready_id, "ready", '{"content": "result"}')
-
-        # Provider claim: should only get pending
-        provider_claimed = test_db.claim_due_pending_tasks(
-            now, limit=10, lease_seconds=120, delivery_state_filter="pending"
-        )
-        assert len(provider_claimed) == 1
-        assert provider_claimed[0].nick == "pending_nick"
-
-    def test_claim_delivery_ready_and_retrying(self, test_db: LLMDatabase) -> None:
-        """GIVEN ready and retrying tasks WHEN delivery claim THEN both returned."""
-        now = time.time()
-
-        ready_id = self._save_task(test_db, now, nick="ready_nick", next_attempt_at=now - 5)
-        test_db.update_task_for_delivery(ready_id, "ready", '{"content": "r1"}')
-
-        retrying_id = self._save_task(test_db, now, nick="retrying_nick", next_attempt_at=now - 5)
-        test_db.update_task_for_delivery(retrying_id, "retrying", '{"content": "r2"}')
-
-        delivery_claimed = test_db.claim_due_pending_tasks(
-            now,
-            limit=10,
-            lease_seconds=120,
-            delivery_state_filter=("ready", "retrying"),
-        )
-        assert len(delivery_claimed) == 2
-
-    def test_update_delivery_attempt(self, test_db: LLMDatabase) -> None:
-        """GIVEN a ready task WHEN delivery fails THEN retrying with incremented attempt count."""
-        now = time.time()
-        task_id = self._save_task(test_db, now)
-        test_db.update_task_for_delivery(task_id, "ready", '{"content": "result"}')
-
-        test_db.update_delivery_attempt(
-            task_id,
-            delivery_state="retrying",
-            last_delivery_error="queueMsg failed",
-            delivery_attempt_count=1,
-            next_attempt_at=now + 15,
-        )
-
-        tasks = test_db.load_pending_tasks()
-        assert tasks[0].delivery_state == "retrying"
-        assert tasks[0].last_delivery_error == "queueMsg failed"
-        assert tasks[0].delivery_attempt_count == 1
-        assert tasks[0].next_attempt_at == now + 15
-
-    def test_delivery_failed_not_auto_claimed(self, test_db: LLMDatabase) -> None:
-        """GIVEN a delivery_failed task WHEN claiming for delivery THEN not returned."""
-        now = time.time()
-        task_id = self._save_task(test_db, now, next_attempt_at=now - 5)
-        test_db.update_task_for_delivery(task_id, "delivery_failed", '{"content": "result"}')
-
-        claimed = test_db.claim_due_pending_tasks(
-            now,
-            limit=10,
-            lease_seconds=120,
-            delivery_state_filter=("ready", "retrying"),
-        )
-        assert len(claimed) == 0
-
-    def test_delivery_claim_skips_exhausted_attempts(self, test_db: LLMDatabase) -> None:
-        """GIVEN retrying rows at/under cap WHEN claiming THEN exhausted rows are excluded."""
-        now = time.time()
-
-        retriable_id = self._save_task(test_db, now, nick="retriable", next_attempt_at=now - 5)
-        test_db.update_task_for_delivery(retriable_id, "ready", '{"content": "r1"}')
-        test_db.update_delivery_attempt(
-            retriable_id,
-            delivery_state="retrying",
-            last_delivery_error="net",
-            delivery_attempt_count=9,
-            next_attempt_at=now - 5,
-        )
-
-        exhausted_id = self._save_task(test_db, now, nick="exhausted", next_attempt_at=now - 5)
-        test_db.update_task_for_delivery(exhausted_id, "ready", '{"content": "r2"}')
-        test_db.update_delivery_attempt(
-            exhausted_id,
-            delivery_state="retrying",
-            last_delivery_error="net",
-            delivery_attempt_count=10,
-            next_attempt_at=now - 5,
-        )
-
-        claimed = test_db.claim_due_pending_tasks(
-            now,
-            limit=10,
-            lease_seconds=120,
-            delivery_state_filter=("ready", "retrying"),
-            max_delivery_attempts=10,
-        )
-        assert len(claimed) == 1
-        assert claimed[0].nick == "retriable"
-
-    def test_expired_deletes_all_delivery_states_past_ttl(self, test_db: LLMDatabase) -> None:
-        """GIVEN expired tasks in any delivery_state WHEN expiry sweep THEN all past-TTL rows reaped.
-
-        ``expires_at`` is the whole-task hard deadline ("stop retrying after
-        this"). A result that reached ready/retrying/delivery_failed but can no
-        longer be delivered (e.g. the bot left the channel) must still be reaped
-        at its TTL — otherwise it re-polls every 30s forever (queue leak +
-        perpetual wakeup). Only rows still within their TTL survive.
-        """
-        now = time.time()
-
-        self._save_task(
-            test_db,
-            now,
-            nick="expired_pending",
-            submitted_at=now - 120,
-            expires_at=now - 10,
-            next_attempt_at=now - 60,
-        )
-
-        ready_id = self._save_task(
-            test_db,
-            now,
-            nick="expired_ready",
-            submitted_at=now - 120,
-            expires_at=now - 10,
-            next_attempt_at=now - 60,
-        )
-        test_db.update_task_for_delivery(ready_id, "ready", '{"content": "result"}')
-
-        retrying_id = self._save_task(
-            test_db,
-            now,
-            nick="expired_retrying",
-            submitted_at=now - 120,
-            expires_at=now - 10,
-            next_attempt_at=now - 60,
-        )
-        test_db.update_delivery_attempt(
-            task_id=retrying_id,
-            delivery_state="retrying",
-            last_delivery_error="IRC delivery failed",
-            delivery_attempt_count=1,
-            next_attempt_at=now - 5,
-        )
-
-        failed_id = self._save_task(
-            test_db,
-            now,
-            nick="expired_delivery_failed",
-            submitted_at=now - 120,
-            expires_at=now - 10,
-            next_attempt_at=now - 60,
-        )
-        test_db.update_delivery_attempt(
-            task_id=failed_id,
-            delivery_state="delivery_failed",
-            last_delivery_error="gave up",
-            delivery_attempt_count=5,
-            next_attempt_at=now - 5,
-        )
-
-        # Within TTL with a result — must survive the sweep.
-        fresh_id = self._save_task(
-            test_db,
-            now,
-            nick="fresh_ready",
-            submitted_at=now,
-            expires_at=now + 120,
-            next_attempt_at=now,
-        )
-        test_db.update_task_for_delivery(fresh_id, "ready", '{"content": "fresh"}')
-
-        expired = test_db.delete_expired_pending_tasks(now)
-        assert {r.nick for r in expired} == {
-            "expired_pending",
-            "expired_ready",
-            "expired_retrying",
-            "expired_delivery_failed",
-        }
-
-        remaining = test_db.load_pending_tasks()
-        assert {r.nick for r in remaining} == {"fresh_ready"}
-
-
-class TestSchemaV3Migration:
-    """Test schema v3 migration adds delivery columns to pending_tasks."""
-
-    def test_migration_from_v2_adds_delivery_columns(self, tmp_path: Path) -> None:
-        """GIVEN a v2 database with pending_tasks WHEN opened with v3 code THEN new columns exist with defaults."""
-        db_path = str(tmp_path / "test.db")
-        now = time.time()
-
-        # Create a v2-schema database manually
-        conn = sqlite3.connect(db_path)
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.executescript("""
-            CREATE TABLE IF NOT EXISTS reminders (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                event_name TEXT UNIQUE NOT NULL,
-                nick TEXT NOT NULL, channel TEXT NOT NULL,
-                message TEXT NOT NULL, fire_at REAL NOT NULL, created_at REAL NOT NULL
-            );
-            CREATE TABLE IF NOT EXISTS usage (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                timestamp REAL NOT NULL, nick TEXT NOT NULL, channel TEXT NOT NULL,
-                command TEXT NOT NULL, model TEXT NOT NULL,
-                prompt_tokens INTEGER NOT NULL DEFAULT 0,
-                completion_tokens INTEGER NOT NULL DEFAULT 0,
-                cost REAL NOT NULL DEFAULT 0.0,
-                prompt TEXT NOT NULL DEFAULT '',
-                status TEXT NOT NULL DEFAULT 'success',
-                error_detail TEXT NOT NULL DEFAULT ''
-            );
-            CREATE TABLE IF NOT EXISTS pending_tasks (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                task_type TEXT NOT NULL, nick TEXT NOT NULL,
-                reply_target TEXT NOT NULL, is_channel INTEGER NOT NULL,
-                prompt_preview TEXT NOT NULL, model TEXT NOT NULL,
-                request_data TEXT NOT NULL DEFAULT '{}',
-                submitted_at REAL NOT NULL, expires_at REAL NOT NULL,
-                attempt_count INTEGER NOT NULL DEFAULT 0,
-                next_attempt_at REAL NOT NULL,
-                claimed_until REAL NOT NULL DEFAULT 0,
-                last_error TEXT NOT NULL DEFAULT ''
-            );
-            CREATE TABLE IF NOT EXISTS flagged_users (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                account TEXT UNIQUE NOT NULL,
-                flagged_at REAL NOT NULL, reason TEXT NOT NULL DEFAULT '',
-                auto_flagged INTEGER NOT NULL DEFAULT 0,
-                resolved_at REAL, resolved_by TEXT
-            );
-        """)
-        # Insert a pending task with v2 schema
-        conn.execute(
-            "INSERT INTO pending_tasks "
-            "(task_type, nick, reply_target, is_channel, prompt_preview, model, "
-            "request_data, submitted_at, expires_at, attempt_count, next_attempt_at, "
-            "claimed_until, last_error) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, '')",
-            (
-                "draw",
-                "alice",
-                "#test",
-                1,
-                "dancing cat",
-                "vertex_ai/imagen-4.0-generate-001",
-                '{"request_id": "req-1"}',
-                now,
-                now + 3600,
-                now,
-            ),
-        )
-        conn.commit()
-        conn.execute("PRAGMA user_version = 2")
-        conn.commit()
-        conn.close()
-
-        # Open with v3-capable LLMDatabase
-        db = LLMDatabase(db_path)
-
-        # Verify new columns exist with correct defaults
-        conn = db._connect()
-        try:
-            row = conn.execute(
-                "SELECT delivery_state, result_payload, last_delivery_error, "
-                "delivery_attempt_count, origin_request_id FROM pending_tasks WHERE nick = 'alice'"
-            ).fetchone()
-            assert row is not None
-            assert row[0] == "pending"  # delivery_state default
-            assert row[1] == ""  # result_payload default
-            assert row[2] == ""  # last_delivery_error default
-            assert row[3] == 0  # delivery_attempt_count default
-            assert row[4] == ""  # origin_request_id default
-        finally:
-            conn.close()
-        db.close()
+class TestReminderFields:
+    """Optional reminder columns survive a save and reload."""
 
     def test_reminder_persists_structured_recurrence_fields(self, test_db: LLMDatabase) -> None:
         """GIVEN a save with structured recurrence WHEN reloaded THEN fields round-trip."""
@@ -1129,92 +648,6 @@ class TestSchemaV3Migration:
         rows = test_db.load_pending_reminders()
         assert len(rows) == 1
         assert rows[0].reply_msgid == "abc123"
-
-
-class TestGetNextDueTime:
-    """Test get_next_due_time() for event-driven queue wakeups (Phase 2)."""
-
-    def _save_task(self, db: LLMDatabase, now: float, **overrides: object) -> int:
-        """Helper to save a pending task with sensible defaults."""
-        defaults: dict[str, object] = {
-            "task_type": "ask",
-            "nick": "alice",
-            "reply_target": "#test",
-            "is_channel": True,
-            "prompt_preview": "hello",
-            "model": "gpt-4",
-            "request_data": "{}",
-            "submitted_at": now,
-            "expires_at": now + 120,
-            "next_attempt_at": now,
-        }
-        defaults.update(overrides)
-        return db.save_pending_task(**defaults)  # type: ignore[arg-type]
-
-    def test_empty_queue_returns_none(self, test_db: LLMDatabase) -> None:
-        """GIVEN no pending tasks WHEN get_next_due_time called THEN returns None."""
-        assert test_db.get_next_due_time() is None
-
-    def test_returns_earliest_next_attempt_at(self, test_db: LLMDatabase) -> None:
-        """GIVEN multiple pending tasks WHEN get_next_due_time called THEN returns the earliest."""
-        now = time.time()
-        self._save_task(test_db, now, nick="later", next_attempt_at=now + 60)
-        self._save_task(test_db, now, nick="sooner", next_attempt_at=now + 10)
-        self._save_task(test_db, now, nick="middle", next_attempt_at=now + 30)
-
-        result = test_db.get_next_due_time()
-        assert result == now + 10
-
-    def test_excludes_claimed_tasks(self, test_db: LLMDatabase) -> None:
-        """GIVEN a claimed task WHEN get_next_due_time called THEN it is excluded."""
-        now = time.time()
-        self._save_task(test_db, now, nick="claimed", next_attempt_at=now + 5)
-        test_db.claim_due_pending_tasks(now + 10, limit=10, lease_seconds=120)
-        # The only task is now claimed — should return None
-        assert test_db.get_next_due_time() is None
-
-    def test_includes_lease_expired_claimed_tasks(self, test_db: LLMDatabase) -> None:
-        """GIVEN claim lease already expired WHEN get_next_due_time THEN task is considered."""
-        now = time.time()
-        task_id = self._save_task(test_db, now, nick="leased", next_attempt_at=now + 5)
-
-        # Claim the row first, then force claimed_until into the past.
-        test_db.claim_due_pending_tasks(now + 10, limit=10, lease_seconds=120)
-        conn = test_db._connect()
-        try:
-            conn.execute(
-                "UPDATE pending_tasks SET claimed_until = ? WHERE id = ?",
-                (time.time() - 1, task_id),
-            )
-            conn.commit()
-        finally:
-            conn.close()
-
-        assert test_db.get_next_due_time() == pytest.approx(now + 5)
-
-    def test_includes_pending_and_delivery_states(self, test_db: LLMDatabase) -> None:
-        """GIVEN tasks in pending, ready, and retrying states WHEN get_next_due_time THEN all considered."""
-        now = time.time()
-
-        # pending task due later
-        self._save_task(test_db, now, nick="pending", next_attempt_at=now + 60)
-        # ready task due sooner
-        ready_id = self._save_task(test_db, now, nick="ready", next_attempt_at=now + 20)
-        test_db.update_task_for_delivery(ready_id, "ready", '{"content": "r1"}')
-        # retrying task due soonest
-        retrying_id = self._save_task(test_db, now, nick="retrying", next_attempt_at=now + 10)
-        test_db.update_task_for_delivery(retrying_id, "retrying", '{"content": "r2"}')
-
-        assert test_db.get_next_due_time() == now + 10
-
-    def test_excludes_terminal_delivery_states(self, test_db: LLMDatabase) -> None:
-        """GIVEN tasks in delivery_failed state WHEN get_next_due_time THEN excluded."""
-        now = time.time()
-
-        failed_id = self._save_task(test_db, now, nick="failed", next_attempt_at=now + 5)
-        test_db.update_task_for_delivery(failed_id, "delivery_failed", '{"content": "r1"}')
-
-        assert test_db.get_next_due_time() is None
 
 
 class TestLogUsageExtended:
@@ -1560,85 +993,6 @@ class TestUserAvatarPersonas:
         assert test_db.get_avatar_persona("testnick") == "verse voice"
 
 
-class TestLoadPendingTasksTypeFilter:
-    """Test load_pending_tasks with the optional task_type filter."""
-
-    def test_filter_by_type_returns_only_matching(self, test_db: LLMDatabase) -> None:
-        """GIVEN ask and draw tasks WHEN load_pending_tasks(task_type='ask') THEN only ask returned."""
-        now = time.time()
-        test_db.save_pending_task(
-            task_type="ask",
-            nick="alice",
-            reply_target="#test",
-            is_channel=True,
-            prompt_preview="question",
-            model="gpt-4",
-            request_data="{}",
-            submitted_at=now,
-            expires_at=now + 120,
-            next_attempt_at=now,
-        )
-        test_db.save_pending_task(
-            task_type="draw",
-            nick="bob",
-            reply_target="#test",
-            is_channel=True,
-            prompt_preview="a cat",
-            model="dall-e-3",
-            request_data="{}",
-            submitted_at=now,
-            expires_at=now + 120,
-            next_attempt_at=now,
-        )
-
-        ask_tasks = test_db.load_pending_tasks(task_type="ask")
-        assert len(ask_tasks) == 1
-        assert ask_tasks[0].task_type == "ask"
-        assert ask_tasks[0].nick == "alice"
-
-
-class TestDeletePendingTask:
-    """Test delete_pending_task found and not-found cases."""
-
-    def test_delete_existing_task_returns_true(self, test_db: LLMDatabase) -> None:
-        """GIVEN a saved task WHEN delete_pending_task called THEN returns True."""
-        now = time.time()
-        task_id = test_db.save_pending_task(
-            task_type="ask",
-            nick="alice",
-            reply_target="#test",
-            is_channel=True,
-            prompt_preview="question",
-            model="gpt-4",
-            request_data="{}",
-            submitted_at=now,
-            expires_at=now + 120,
-            next_attempt_at=now,
-        )
-
-        assert test_db.delete_pending_task(task_id) is True
-        assert test_db.load_pending_tasks() == []
-
-    def test_delete_same_task_twice_returns_false(self, test_db: LLMDatabase) -> None:
-        """GIVEN a deleted task WHEN delete_pending_task called again THEN returns False."""
-        now = time.time()
-        task_id = test_db.save_pending_task(
-            task_type="ask",
-            nick="alice",
-            reply_target="#test",
-            is_channel=True,
-            prompt_preview="question",
-            model="gpt-4",
-            request_data="{}",
-            submitted_at=now,
-            expires_at=now + 120,
-            next_attempt_at=now,
-        )
-
-        assert test_db.delete_pending_task(task_id) is True
-        assert test_db.delete_pending_task(task_id) is False
-
-
 class TestZeroCostRank:
     """Test rank computation when usage exists but cost is zero."""
 
@@ -1659,27 +1013,6 @@ class TestZeroCostRank:
 
         rank_alice = test_db.get_nick_rank("alice")
         assert rank_alice == UsageRank(rank=1, total=2)
-
-
-class TestPendingTasksAccountColumn:
-    def test_save_with_account(self, test_db):
-        task_id = test_db.save_pending_task(
-            task_type="ask",
-            nick="alice",
-            reply_target="#chan",
-            is_channel=True,
-            prompt_preview="hi",
-            model="gpt-4",
-            request_data="{}",
-            submitted_at=1000.0,
-            expires_at=2000.0,
-            next_attempt_at=1000.0,
-            account="alice_acct",
-        )
-        assert task_id > 0
-        rows = test_db.load_pending_tasks()
-        assert len(rows) == 1
-        assert rows[0].account == "alice_acct"
 
 
 def test_save_scheduled_llm_task_rejects_duplicate_event_name(tmp_path: Path) -> None:
@@ -2031,159 +1364,6 @@ class TestNickCasingUnification:
         conn = db2._connect()
         rows = conn.execute("SELECT nick FROM user_instructions").fetchall()
         assert [r[0] for r in rows] == ["bob"]
-
-
-class TestLeaseOwnership:
-    """Writes that carry a lease land only while the writer still holds it.
-
-    The TLC counterexample (docs/formal/PendingTasks.tla): the poll die()
-    leaves running across an @reload outlives its lease, the new instance
-    claims the row and settles it ``completed``, and the old poll's late
-    ``failed_terminal`` overwrote that — the user was told a paid-for result
-    failed.
-    """
-
-    def _claimed(self, db: LLMDatabase, now: float) -> tuple[int, float, float]:
-        task_id = db.save_pending_task(
-            task_type="draw",
-            nick="alice",
-            reply_target="#test",
-            is_channel=True,
-            prompt_preview="a corgi",
-            model="m",
-            request_data="{}",
-            submitted_at=now,
-            expires_at=now + 3600,
-            next_attempt_at=now,
-        )
-        (row,) = db.claim_due_pending_tasks(now, limit=1, lease_seconds=120)
-        stale = lease_until(now, 120)
-        # The lease runs out mid-call and the next instance claims the row.
-        (row,) = db.claim_due_pending_tasks(now + 200, limit=1, lease_seconds=120)
-        return task_id, stale, lease_until(now + 200, 120)
-
-    def test_a_taken_over_lease_cannot_overwrite_the_new_owners_result(
-        self, test_db: LLMDatabase
-    ) -> None:
-        now = 1_000_000.0
-        task_id, stale, fresh = self._claimed(test_db, now)
-
-        assert test_db.update_task_for_delivery(
-            task_id, "ready", '{"status": "completed"}', lease=fresh
-        )
-        assert not test_db.update_task_for_delivery(
-            task_id, "ready", '{"status": "failed_terminal"}', lease=stale
-        )
-        assert not test_db.release_pending_task(task_id, now + 300, "late", lease=stale)
-
-        (row,) = test_db.load_pending_tasks("draw")
-        assert row.result_payload == '{"status": "completed"}'
-        assert row.attempt_count == 0
-
-    def test_the_holder_of_the_lease_still_writes(self, test_db: LLMDatabase) -> None:
-        now = 1_000_000.0
-        task_id, _stale, fresh = self._claimed(test_db, now)
-        assert test_db.release_pending_task(task_id, now + 300, "transient", lease=fresh)
-        (row,) = test_db.load_pending_tasks("draw")
-        assert row.claimed_until == 0 and row.attempt_count == 1
-
-
-class TestPendingTaskUsageBooking:
-    """A stashed retry's spend is booked exactly once, whatever its end state."""
-
-    @staticmethod
-    def _ready_task(
-        db: LLMDatabase,
-        *,
-        account: str | None = None,
-        cost: float = 0.02,
-        prompt_tokens: int = 100,
-    ) -> int:
-        import json
-
-        now = time.time()
-        task_id = db.save_pending_task(
-            task_type="ask",
-            nick="alice",
-            reply_target="#chan",
-            is_channel=True,
-            prompt_preview="write me an epic",
-            model="m",
-            request_data="{}",
-            submitted_at=now,
-            expires_at=now + 60,
-            next_attempt_at=now,
-            account=account,
-        )
-        payload = {
-            "status": "completed",
-            "content": "ok",
-            "cost": cost,
-            "prompt_tokens": prompt_tokens,
-            "completion_tokens": 10,
-        }
-        db.update_task_for_delivery(task_id, "ready", json.dumps(payload))
-        return task_id
-
-    @staticmethod
-    def _usage(db: LLMDatabase) -> list[tuple]:
-        return (
-            db._connect()
-            .execute("SELECT nick, channel, command, cost, status, error_detail FROM usage")
-            .fetchall()
-        )
-
-    def test_books_once_across_repeated_calls(self, test_db: LLMDatabase) -> None:
-        """GIVEN a delivery that is retried (or re-delivered after a failed ack)
-        WHEN every attempt books THEN one row lands, under the storage key."""
-        task_id = self._ready_task(test_db)
-
-        assert test_db.book_pending_task_usage(task_id, status="success") is True
-        assert test_db.book_pending_task_usage(task_id, status="success") is False
-        assert test_db.book_pending_task_usage(task_id, status="error") is False
-
-        assert self._usage(test_db) == [("!alice", "#chan", "ask", 0.02, "success", "")]
-
-    def test_books_under_the_account_when_authenticated(self, test_db: LLMDatabase) -> None:
-        task_id = self._ready_task(test_db, account="alice_acct")
-        test_db.book_pending_task_usage(task_id, status="success")
-        assert self._usage(test_db)[0][0] == "alice_acct"
-
-    @pytest.mark.parametrize(("cost", "prompt_tokens"), [(0.02, 0), (0.0, 100)])
-    def test_books_any_recorded_spend(
-        self, test_db: LLMDatabase, cost: float, prompt_tokens: int
-    ) -> None:
-        """GIVEN a retry that recorded only a cost (billed without tokens) or
-        only tokens WHEN booked THEN the spend still lands; only a retry that
-        recorded neither is skipped."""
-        task_id = self._ready_task(test_db, cost=cost, prompt_tokens=prompt_tokens)
-        assert test_db.book_pending_task_usage(task_id, status="success") is True
-        assert self._usage(test_db) == [("!alice", "#chan", "ask", cost, "success", "")]
-
-    def test_no_row_without_spend(self, test_db: LLMDatabase) -> None:
-        task_id = self._ready_task(test_db, cost=0.0, prompt_tokens=0)
-        assert test_db.book_pending_task_usage(task_id, status="success") is False
-        assert self._usage(test_db) == []
-
-    def test_gone_task_books_nothing(self, test_db: LLMDatabase) -> None:
-        assert test_db.book_pending_task_usage(999, status="success") is False
-
-    def test_expiry_books_an_unbooked_billed_task(self, test_db: LLMDatabase) -> None:
-        """GIVEN a billed retry that never got delivered WHEN its TTL passes
-        THEN the sweep books it as an error before deleting it."""
-        self._ready_task(test_db)
-        assert len(test_db.delete_expired_pending_tasks(time.time() + 3600)) == 1
-        assert self._usage(test_db) == [
-            ("!alice", "#chan", "ask", 0.02, "error", "expired before delivery")
-        ]
-
-    def test_expiry_skips_an_already_booked_task(self, test_db: LLMDatabase) -> None:
-        """GIVEN delivery_failed already booked the task WHEN it expires THEN
-        no second row."""
-        task_id = self._ready_task(test_db)
-        test_db.book_pending_task_usage(task_id, status="error", error_detail="delivery failed")
-        test_db.delete_expired_pending_tasks(time.time() + 3600)
-        assert [row[4:] for row in self._usage(test_db)] == [("error", "delivery failed")]
 
 
 class TestNickWatches:

@@ -40,7 +40,7 @@ from supybot.utils.file import AtomicFile
 from . import agenda, apikeys, github, provider
 from .context import Role
 from .identity import Caller
-from .persistence import ScheduledLlmTaskRow, lease_until
+from .persistence import ScheduledLlmTaskRow
 from .profile import (
     PROFILE_CHAT,
     PROFILE_VERSE,
@@ -61,7 +61,7 @@ from .prompts import (
     REDACT_GUIDANCE,
 )
 from .redirects import no_redirect_opener
-from .tracing import TraceFilter, request_id
+from .tracing import TraceFilter
 from .typing_holds import TypingHolds
 from .usertz import SOURCE_CTCP, SOURCE_SET, UTC_DEFAULT, UserTz
 
@@ -140,8 +140,6 @@ FILE_CLEANUP_MAX = 1000  # files kept in the HTTP directory
 SCHEDULED_TASK_LIMIT = 5
 VERSE_STORYBOOK_MAX_CHARS = 6000  # story length cap before image embedding
 VERSE_STORYBOOK_IMAGE_TIMEOUT = 45  # seconds per storybook illustration
-# Seconds to keep retrying a timed-out request in the background, per command.
-_TASK_EXPIRY = {"ask": 60, "draw": 60}
 EXPLICIT_SEARCH_RE = re.compile(
     r"\b(search|find|look\s+up|latest|news|recent|current)\b",
     re.IGNORECASE,
@@ -182,23 +180,6 @@ EXPLICIT_REMINDER_RE = re.compile(r"\bremind(?:ers?|s)?\b", re.IGNORECASE)
 # start a new "instruction line" in a prompt. Excludes IRC formatting codes
 # (color/bold/etc.) which are not line separators.
 _LINE_BREAK_RE = re.compile("[\r\n\v\f\x1c-\x1e\u2028\u2029]+")
-
-# Pending task retry constants
-PENDING_INITIAL_BACKOFF_SECONDS = 30
-PENDING_MAX_BACKOFF_SECONDS = 300
-
-PENDING_CLAIM_LIMIT = 8
-PENDING_LEASE_SECONDS = 120
-
-
-def exponential_backoff(attempt: int, *, base: float, cap: float) -> float:
-    """``base`` doubled once per earlier attempt, never more than ``cap``.
-
-    The one retry ladder for the pending-tasks queue: the completion retries
-    (``LLMService._compute_backoff``) and the IRC delivery retries
-    (``LLM._deliver_pending_result``) climb it with their own base and cap.
-    """
-    return min(base * (2**attempt), cap)
 
 
 class _PinnedHTTPConnection(http.client.HTTPConnection):
@@ -1480,8 +1461,7 @@ def account_from_server_tags(msg: IrcMsg) -> str | None:
 
     Returns the tag value when present and not the IRCv3 logout sentinel
     (``"*"`` or empty string), otherwise None. Pure: no ``irc`` reference,
-    so it's callable from the service-layer stash path that has no irc
-    handle in scope. Lives at module level (rather than as an LLM
+    so it needs no irc handle. Lives at module level (rather than as an LLM
     staticmethod) to avoid a service→plugin import cycle.
     """
     if not msg.server_tags:
@@ -1532,27 +1512,6 @@ def irc_has_caps(irc: Irc, *names: str) -> bool:
     """
     caps = getattr(getattr(irc, "state", None), "capabilities_ack", None) or ()
     return all(name in caps for name in names)
-
-
-def _msg_stash_context(msg: IrcMsg | None) -> tuple[str, str, bool, str | None]:
-    """Extract (nick, reply_target, is_channel, account) from a stash-site msg.
-
-    Layer-2 (state cache) is intentionally skipped — there's no irc handle
-    here, and a NULL account is fine because delivery-time logging falls
-    back to a live nick→identity resolve.
-    """
-    if not msg:
-        return "", "", False, None
-    nick = msg.nick or ""
-    reply_target = msg.args[0] if msg.args else ""
-    is_channel = bool(reply_target) and ircutils.isChannel(reply_target)
-    if reply_target and not is_channel:
-        # In a PM, args[0] is the BOT's own nick — it is the PRIVMSG recipient,
-        # not the person who asked. Stashing that delivers the finished result
-        # to the bot itself, which is silence from the requester's side, so the
-        # sender's nick is the only correct PM target.
-        reply_target = nick or reply_target
-    return nick, reply_target, is_channel, account_from_server_tags(msg)
 
 
 # Pre-generated Pygments CSS for a light syntax theme (constant across calls).
@@ -1711,8 +1670,6 @@ _EXTRACTION_SCHEMA: dict = {
     "required": ["add", "reinforce"],
     "additionalProperties": False,
 }
-
-DELIVERY_MAX_ATTEMPTS = 10
 
 
 class ValidationResult(NamedTuple):
@@ -1963,30 +1920,6 @@ class AssistantRequestContext:
             "route_profile": self.profile,
             "entry_route": self.entry_route,
         }
-
-
-class PendingTaskResult(NamedTuple):
-    """Result from checking a single pending task."""
-
-    status: str  # completed, failed_terminal, expired
-    task_type: str  # ask, code, draw
-    nick: str
-    reply_target: str
-    is_channel: bool
-    prompt_preview: str
-    model: str
-    content: str = ""  # response text or URL
-    reason: str = ""  # failure/expiry reason
-    prompt_tokens: int = 0
-    completion_tokens: int = 0
-    cost: float = 0.0
-    task_id: int | None = None  # DB row ID for delivery acknowledgment
-    delivery_attempt_count: int = 0  # current persisted delivery retry count
-    account: str | None = None
-    # msgid of the request this answers, for the IRCv3 +draft/reply tag. Empty
-    # when the submitting path had no msgid (no message-tags, or a synthetic
-    # msg), in which case delivery falls back to an untagged PRIVMSG.
-    reply_msgid: str = ""
 
 
 def seconds_until_local(fire_at: object, tz: tzinfo, now: float) -> int | None:
@@ -2245,10 +2178,6 @@ class LLMService:
         # keepalive thread starts on the first hold. See typing_holds.py.
         self.typing = TypingHolds(self.send_typing_indicator, self.log)
         self._cleanup_lock = threading.Lock()
-        # Serializes check_pending_tasks so two polls can never claim the same
-        # task concurrently — the claim lease alone would otherwise allow a
-        # re-claim if one poll outran the lease window.
-        self._pending_poll_lock = threading.Lock()
         # (model, cache lane) -> monotonic timestamp of the last completion,
         # for the gap_s field on completion_timing. See _cache_gap_seconds.
         self._cache_gap_last: dict[tuple[str, str], float] = {}
@@ -3142,519 +3071,6 @@ class LLMService:
             _("Error: Unable to complete %s. Check your configuration or try again later.")
             % operation
         )
-
-    # ------------------------------------------------------------------
-    # Pending task stashing and retry engine
-    # ------------------------------------------------------------------
-
-    def _stash_timeout(
-        self,
-        task_type: str,
-        nick: str,
-        reply_target: str,
-        is_channel: bool,
-        prompt: str,
-        model: str,
-        request_data: dict,
-        submitted_at: float,
-        account: str | None = None,
-    ) -> bool:
-        """Stash a timed-out request for background retry.
-
-        Reads the per-command expiry config. If 0, stashing is disabled and
-        returns False. Otherwise, persists the request to the pending_tasks
-        table for later retry by the scheduler.
-
-        Args:
-            task_type: Command type (ask, code, draw).
-            nick: IRC nick of the requester.
-            reply_target: Channel or PM nick for delivery.
-            is_channel: True if reply_target is a channel.
-            prompt: Original prompt text.
-            model: Model identifier.
-            request_data: Serializable request payload.
-            submitted_at: Unix timestamp of original submission.
-            account: Resolved account name at submission, or None if the
-                requester was not identified. Persisted to
-                ``pending_tasks.account`` so delivery-time logging doesn't
-                need a late nick->account lookup.
-
-        Returns:
-            True if the task was stashed, False if there is no expiry for
-            ``task_type`` or nowhere to stash it.
-        """
-        expiry = _TASK_EXPIRY.get(task_type)
-        if not expiry:
-            return False
-
-        # No delivery target → nothing to stash: a stashed row here would
-        # carry an empty reply_target, burn a billed background retry, and emit
-        # a malformed empty-target PRIVMSG on every delivery attempt.
-        if not reply_target:
-            return False
-
-        db = getattr(self.plugin, "db", None)
-        if db is None:
-            self.log.warning("No database available for pending task stashing")
-            return False
-
-        prompt_preview = prompt[:100]
-        expires_at = submitted_at + expiry
-        data_json = json.dumps(request_data)
-
-        # The first background retry honors PENDING_INITIAL_BACKOFF_SECONDS like
-        # every subsequent retry. Backoff is measured from submission, so the
-        # foreground timeout wait counts toward it: if the wait already exceeded
-        # the backoff this is in the past and the retry fires immediately.
-        first_attempt_at = submitted_at + PENDING_INITIAL_BACKOFF_SECONDS
-
-        # A DB write failure here must not escape the caller's
-        # ``except provider.RequestTimeoutError`` handler — that would leave the user with no
-        # reply AND no stashed retry. Degrade to "not stashed" so the caller
-        # falls through to a normal timeout error message instead.
-        try:
-            task_id = db.save_pending_task(
-                task_type=task_type,
-                nick=nick,
-                reply_target=reply_target,
-                is_channel=is_channel,
-                prompt_preview=prompt_preview,
-                model=model,
-                request_data=data_json,
-                submitted_at=submitted_at,
-                expires_at=expires_at,
-                next_attempt_at=first_attempt_at,
-                origin_request_id=request_id.get(),
-                account=account,
-            )
-        except Exception as e:
-            self.log.warning(
-                "Failed to stash timed-out %s request: %s",
-                task_type,
-                self._sanitize(str(e)),
-            )
-            return False
-
-        self.log.info(
-            "Stashed timed-out %s request as pending_task id=%i (expires in %is)",
-            task_type,
-            task_id,
-            expiry,
-        )
-
-        # Trigger an event-driven wakeup at the first-attempt time so the
-        # scheduler picks this up exactly when the backoff window elapses. The
-        # row is already persisted, so a wakeup-scheduling failure must not undo
-        # the stash — it only defers pickup to the safety poll.
-        schedule_wakeup = getattr(self.plugin, "_schedule_queue_wakeup", None)
-        if schedule_wakeup is not None:
-            with contextlib.suppress(Exception):
-                schedule_wakeup(at_time=first_attempt_at)
-
-        return True
-
-    @staticmethod
-    def _is_terminal_error(error: Exception) -> bool:
-        """Classify an exception as terminal (no retry) or transient.
-
-        Terminal: auth errors, content policy violations, bad requests.
-        Transient: timeouts, rate limits, network failures, 5xx.
-
-        Args:
-            error: The exception to classify.
-
-        Returns:
-            True if the error is terminal and should not be retried.
-        """
-        # BadRequestError covers ContentPolicyViolationError and RefusalError.
-        return isinstance(error, (provider.AuthenticationError, provider.BadRequestError))
-
-    @staticmethod
-    def _compute_backoff(attempt_count: int) -> float:
-        """Compute next retry delay.
-
-        Exponential: a repeated failure means something is wrong and backing
-        off is the point. This value is the poll cadence, not just a floor on
-        it: after each pass the plugin arms a one-shot wakeup at the earliest
-        ``next_attempt_at`` (LLM._schedule_queue_wakeup).
-
-        Args:
-            attempt_count: Number of attempts already made.
-
-        Returns:
-            Delay in seconds before next retry.
-        """
-        return exponential_backoff(
-            attempt_count, base=PENDING_INITIAL_BACKOFF_SECONDS, cap=PENDING_MAX_BACKOFF_SECONDS
-        )
-
-    def _retry_completion(self, task, request_data: dict) -> PendingTaskResult:
-        """Retry a stashed ask completion request.
-
-        Args:
-            task: PendingTaskRow from the database.
-            request_data: Parsed request payload with 'messages' key.
-
-        Returns:
-            PendingTaskResult with status and content.
-        """
-        messages = request_data.get("messages")
-        if not isinstance(messages, list):
-            return PendingTaskResult(
-                status="failed_terminal",
-                task_type=task.task_type,
-                nick=task.nick,
-                reply_target=task.reply_target,
-                is_channel=bool(task.is_channel),
-                prompt_preview=task.prompt_preview,
-                model=task.model,
-                reason="Malformed request data: missing messages",
-            )
-
-        # ``task.model`` is a persisted column: a row queued before a deploy can
-        # carry an empty or unknown model, which has no key to be missing; the
-        # call then fails with the provider module's own terminal error.
-        key_error = self._missing_key_error(task.model)
-        if key_error:
-            return PendingTaskResult(
-                status="failed_terminal",
-                task_type=task.task_type,
-                nick=task.nick,
-                reply_target=task.reply_target,
-                is_channel=bool(task.is_channel),
-                prompt_preview=task.prompt_preview,
-                model=task.model,
-                reason=_("Error: %s") % key_error,
-            )
-
-        timeout = self.plugin.registryValue("timeout")
-        # Re-apply the profile generation caps stashed at timeout so the retry
-        # matches the foreground call (unbounded output otherwise collapses into
-        # run-on gibberish on the long-form verse/ask profiles).
-        max_tokens = request_data.get("max_tokens")
-        reply = self._timed_completion(
-            "pending_retry",
-            model=task.model,
-            messages=messages,
-            channel=task.reply_target,
-            timeout=timeout,
-            max_tokens=max_tokens if isinstance(max_tokens, int) else None,
-        )
-
-        content = reply.text
-        prompt_tokens, completion_tokens = reply.usage.input_tokens, reply.usage.output_tokens
-        cost = reply.cost
-        # Empty text (thinking can eat the whole budget) would post a bare "nick: ".
-        empty = not content.strip()
-
-        return PendingTaskResult(
-            status="failed_terminal" if empty else "completed",
-            task_type=task.task_type,
-            nick=task.nick,
-            reply_target=task.reply_target,
-            is_channel=bool(task.is_channel),
-            prompt_preview=task.prompt_preview,
-            model=task.model,
-            content=content,
-            reason="the model returned an empty answer" if empty else "",
-            prompt_tokens=prompt_tokens,
-            completion_tokens=completion_tokens,
-            cost=cost,
-        )
-
-    def _retry_image(self, task, request_data: dict) -> PendingTaskResult:
-        """Retry a stashed draw request.
-
-        Args:
-            task: PendingTaskRow from the database.
-            request_data: Parsed request payload with 'prompt' key.
-
-        Returns:
-            PendingTaskResult with status and content.
-        """
-        prompt = request_data.get("prompt")
-        if not isinstance(prompt, str):
-            return PendingTaskResult(
-                status="failed_terminal",
-                task_type=task.task_type,
-                nick=task.nick,
-                reply_target=task.reply_target,
-                is_channel=bool(task.is_channel),
-                prompt_preview=task.prompt_preview,
-                model=task.model,
-                reason="Malformed request data: missing prompt",
-            )
-
-        # Same persisted-column caveat as _retry_completion: unmanaged resolves
-        # to no error and the call proceeds. The channel comes off the row so a
-        # recovered draw is redrawn against the same endpoint the original was
-        # aimed at, not whatever the global default happens to be.
-        key_error = self._missing_key_error(task.model)
-        if key_error:
-            return PendingTaskResult(
-                status="failed_terminal",
-                task_type=task.task_type,
-                nick=task.nick,
-                reply_target=task.reply_target,
-                is_channel=bool(task.is_channel),
-                prompt_preview=task.prompt_preview,
-                model=task.model,
-                reason=_("Error: %s") % key_error,
-            )
-
-        timeout = DRAW_TIMEOUT
-        aspect = request_data.get("aspect")
-        result = self._attempt_image_generation(
-            prompt, task.model, timeout, aspect=aspect if isinstance(aspect, str) else None
-        )
-        if result is None:
-            return PendingTaskResult(
-                status="failed_terminal",
-                task_type=task.task_type,
-                nick=task.nick,
-                reply_target=task.reply_target,
-                is_channel=bool(task.is_channel),
-                prompt_preview=task.prompt_preview,
-                model=task.model,
-                reason="Content blocked by safety filters",
-            )
-
-        return PendingTaskResult(
-            status="completed",
-            task_type=task.task_type,
-            nick=task.nick,
-            reply_target=task.reply_target,
-            is_channel=bool(task.is_channel),
-            prompt_preview=task.prompt_preview,
-            model=task.model,
-            content=result.content,
-            prompt_tokens=result.prompt_tokens,
-            completion_tokens=result.completion_tokens,
-            cost=result.cost,
-        )
-
-    def check_pending_tasks(self, deliverable_channels: set[str]) -> list[PendingTaskResult]:
-        """Poll and retry pending tasks, returning results for delivery.
-
-        Driven by a one-shot wakeup the plugin arms at the earliest pending
-        ``next_attempt_at``, so the cadence is whatever ``_compute_backoff``
-        last returned; ``LLM._SAFETY_POLL_INTERVAL`` (300s) is only the
-        backstop for when no wakeup is armed.  Operates in two phases:
-
-        1. **Provider phase** — claims ``delivery_state='pending'`` tasks, calls
-           the upstream provider, and stores the result in the DB
-           (``delivery_state='ready'``).
-        2. **Delivery phase** — claims ``delivery_state IN ('ready','retrying')``
-           tasks and returns them as ``PendingTaskResult`` for the plugin to
-           deliver via IRC.  Each result carries a ``task_id`` so the plugin can
-           acknowledge or retry delivery.
-
-        Args:
-            deliverable_channels: Set of channel names the bot is currently in.
-
-        Returns:
-            List of PendingTaskResult for the plugin to deliver.
-        """
-        db = getattr(self.plugin, "db", None)
-        if db is None:
-            return []
-
-        # Non-reentrant: if a poll is already running, skip this one. The claim
-        # lease (PENDING_LEASE_SECONDS) can expire while a long phase-1 batch is
-        # still processing; without this guard a second concurrent poll could
-        # re-claim the same task and issue a duplicate provider call/delivery.
-        if not self._pending_poll_lock.acquire(blocking=False):
-            self.log.debug("check_pending_tasks already running; skipping re-entrant poll")
-            return []
-        try:
-            return self._run_pending_poll(deliverable_channels, db)
-        finally:
-            self._pending_poll_lock.release()
-
-    def _run_pending_poll(self, deliverable_channels: set[str], db: Any) -> list[PendingTaskResult]:
-        """Body of :meth:`check_pending_tasks`, run under ``_pending_poll_lock``."""
-        from .persistence import PendingTaskRow  # noqa: F811
-
-        now = time.time()
-        results: list[PendingTaskResult] = []
-
-        # ── Expiry sweep (any delivery_state past its expires_at TTL) ──
-        expired_rows: list[PendingTaskRow] = db.delete_expired_pending_tasks(now)
-        for row in expired_rows:
-            results.append(
-                PendingTaskResult(
-                    status="expired",
-                    task_type=row.task_type,
-                    nick=row.nick,
-                    reply_target=row.reply_target,
-                    is_channel=bool(row.is_channel),
-                    prompt_preview=row.prompt_preview,
-                    model=row.model,
-                    reason="Request expired after retry timeout",
-                    account=row.account,
-                )
-            )
-
-        # Both claims below stamp rows with this, and every write this pass
-        # makes to a claimed row carries it: a pass that outlived its lease
-        # (see _lease_clause) then writes nothing instead of clobbering.
-        lease = lease_until(now, PENDING_LEASE_SECONDS)
-
-        # ── Phase 1: Provider processing ──────────────────────────────
-        claimed = db.claim_due_pending_tasks(
-            now,
-            PENDING_CLAIM_LIMIT,
-            PENDING_LEASE_SECONDS,
-            delivery_state_filter="pending",
-        )
-
-        for task in claimed:
-            # Skip if channel is not deliverable (bot not in channel)
-            if task.is_channel and task.reply_target not in deliverable_channels:
-                # Anchor to the live clock: Phase 1 above can burn many seconds
-                # on slow provider calls, so the top-of-pass ``now`` is stale and
-                # would land defer_at in the past → ~1s busy-poll storm (same
-                # stale-clock class as the transient-backoff anchor below).
-                defer_at = time.time() + 30  # try again next tick
-                db.release_pending_task(
-                    task.id, defer_at, "Channel not available", increment_attempt=False, lease=lease
-                )
-                continue
-
-            # Parse request_data
-            try:
-                request_data = json.loads(task.request_data)
-            except json.JSONDecodeError, TypeError:
-                db.update_task_for_delivery(
-                    task.id,
-                    "ready",
-                    json.dumps({"status": "failed_terminal", "reason": "Malformed request data"}),
-                    lease=lease,
-                )
-                continue
-
-            # Dispatch by task_type
-            try:
-                if task.task_type == "ask":
-                    result = self._retry_completion(task, request_data)
-                elif task.task_type == "draw":
-                    result = self._retry_image(task, request_data)
-                else:
-                    db.update_task_for_delivery(
-                        task.id,
-                        "ready",
-                        json.dumps(
-                            {
-                                "status": "failed_terminal",
-                                "reason": f"Unknown task type: {task.task_type}",
-                            }
-                        ),
-                        lease=lease,
-                    )
-                    continue
-
-                # Store result for delivery phase
-                if result.status in ("completed", "failed_terminal"):
-                    db.update_task_for_delivery(
-                        task.id,
-                        "ready",
-                        json.dumps(
-                            {
-                                "status": result.status,
-                                "content": result.content,
-                                "reason": result.reason,
-                                "prompt_tokens": result.prompt_tokens,
-                                "completion_tokens": result.completion_tokens,
-                                "cost": result.cost,
-                            }
-                        ),
-                        lease=lease,
-                    )
-
-            except Exception as exc:
-                if self._is_terminal_error(exc):
-                    db.update_task_for_delivery(
-                        task.id,
-                        "ready",
-                        json.dumps(
-                            {
-                                "status": "failed_terminal",
-                                "reason": self._sanitize(str(exc))[:200],
-                            }
-                        ),
-                        lease=lease,
-                    )
-                else:
-                    # Transient error — release with backoff. Re-read the clock:
-                    # the provider call above can take many seconds, so the poll's
-                    # top-of-pass ``now`` is stale and would shorten (or invert)
-                    # the backoff window. Anchor next_attempt_at to the current
-                    # time so the retry is actually deferred by the full delay.
-                    delay = self._compute_backoff(task.attempt_count)
-                    db.release_pending_task(
-                        task.id,
-                        time.time() + delay,
-                        self._sanitize(str(exc))[:200],
-                        lease=lease,
-                    )
-
-        # ── Phase 2: Delivery ─────────────────────────────────────────
-        delivery_tasks = db.claim_due_pending_tasks(
-            now,
-            PENDING_CLAIM_LIMIT,
-            PENDING_LEASE_SECONDS,
-            delivery_state_filter=("ready", "retrying"),
-            max_delivery_attempts=DELIVERY_MAX_ATTEMPTS,
-        )
-
-        for task in delivery_tasks:
-            # Skip if channel is not deliverable
-            if task.is_channel and task.reply_target not in deliverable_channels:
-                # Live clock, not the stale top-of-pass ``now`` — see the
-                # matching deferral in Phase 1 above.
-                defer_at = time.time() + 30
-                db.release_pending_task(
-                    task.id, defer_at, "Channel not available", increment_attempt=False, lease=lease
-                )
-                continue
-
-            try:
-                payload = json.loads(task.result_payload) if task.result_payload else {}
-            except json.JSONDecodeError, TypeError:
-                payload = {}
-
-            # Read from request_data rather than the result payload: the msgid
-            # is a property of the ORIGINAL request, so it belongs with what
-            # was asked, not with what came back. Any task type that stashes
-            # one gets threaded delivery for free.
-            try:
-                stashed = json.loads(task.request_data) if task.request_data else {}
-            except json.JSONDecodeError, TypeError:
-                stashed = {}
-            reply_msgid = stashed.get("reply_msgid") if isinstance(stashed, dict) else None
-
-            results.append(
-                PendingTaskResult(
-                    status=payload.get("status", "completed"),
-                    task_type=task.task_type,
-                    nick=task.nick,
-                    reply_target=task.reply_target,
-                    is_channel=bool(task.is_channel),
-                    prompt_preview=task.prompt_preview,
-                    model=task.model,
-                    content=payload.get("content", ""),
-                    reason=payload.get("reason", ""),
-                    prompt_tokens=payload.get("prompt_tokens", 0),
-                    completion_tokens=payload.get("completion_tokens", 0),
-                    cost=payload.get("cost", 0.0),
-                    task_id=task.id,
-                    delivery_attempt_count=task.delivery_attempt_count,
-                    account=task.account,
-                    reply_msgid=reply_msgid if isinstance(reply_msgid, str) else "",
-                )
-            )
-
-        return results
 
     def _grounded_completion(
         self,
@@ -5163,10 +4579,6 @@ Examples (echo → action_prompt: ""):
                 memories=memories,
                 user_instruction=user_instruction,
             )
-            # Snapshot for timeout stashing — the loop below mutates `messages`
-            # by appending tool calls/results.
-            stash_messages = list(messages)
-
             optional_kwargs: dict[str, Any] = {}
 
             # Cap output tokens on conversational profiles. The cap bounds
@@ -5811,52 +5223,6 @@ Examples (echo → action_prompt: ""):
 
         except provider.RequestTimeoutError as e:
             self.log.warning("assistant_completion timed out: %s", self._sanitize(str(e)))
-            # Map route_profile -> stash task_type. Draw uses image_generation's
-            # own stash path; if it ever lands here, skip stashing. Verse is the
-            # unbounded long-form profile and the most timeout-prone, so it
-            # recovers under "ask": the stashed messages already carry the fully
-            # assembled verse system prompt and the verseModel rides in
-            # ``model``, so the retry regenerates the scene text. The verse_record
-            # tool side-effect is lost on retry — an acceptable degraded
-            # fallback versus a hard "something went wrong".
-            task_type_map = {"chat": "ask", PROFILE_VERSE: "ask"}
-            task_type = task_type_map.get(route_profile)
-            stashed = False
-            if task_type is not None:
-                stash_nick, reply_target, is_channel, stash_account = _msg_stash_context(msg)
-                stashed = self._stash_timeout(
-                    task_type=task_type,
-                    nick=stash_nick,
-                    reply_target=reply_target,
-                    is_channel=is_channel,
-                    prompt=prompt,
-                    model=model,
-                    # Carry the profile's generation caps so the background
-                    # retry regenerates under the SAME bound as the foreground
-                    # call. Without max_tokens a stashed verse/ask retry can run
-                    # unbounded and deliver the run-on gibberish the output cap
-                    # exists to prevent.
-                    request_data={
-                        "messages": stash_messages,
-                        "max_tokens": profile.max_output_tokens,
-                    },
-                    submitted_at=time.time(),
-                    account=stash_account,
-                )
-            if stashed:
-                error_content = _(
-                    "Timed out, but I'll keep trying and deliver the answer when ready."
-                )
-                # Sent to the channel, but ``error`` keeps the placeholder out
-                # of history: it is not an answer, and the stashed retry books
-                # its own usage row when it delivers one.
-                return AssistantResult(
-                    content=error_content,
-                    spend=spent(),
-                    model=model,
-                    error=error_content,
-                    timed_out=True,
-                )
             return AssistantResult(
                 content=self._handle_llm_error(e, "chat"),
                 spend=spent(),
@@ -5906,7 +5272,7 @@ Examples (echo → action_prompt: ""):
             irc: IRC connection for typing indicators (optional)
             msg: IRC message for context (optional)
             aspect: The planner's shape for the image, threaded through every
-                attempt — the first, the rewrites, and a timed-out retry.
+                attempt: the first and the rewrites.
 
         Returns:
             ImageResult with URL to generated image or error message
@@ -5956,26 +5322,8 @@ Examples (echo → action_prompt: ""):
                 block_reason = "Content blocked by safety filters (empty response)"
                 refusals.append(BlockedAttempt(prompt, block_reason))
             except provider.RequestTimeoutError as e:
-                # Stash for background retry on first-attempt timeout only
                 self.log.warning("Image generation timed out: %s", self._sanitize(str(e)))
-                nick, reply_target, is_channel, account = _msg_stash_context(msg)
-                stashed = self._stash_timeout(
-                    task_type="draw",
-                    nick=nick,
-                    reply_target=reply_target,
-                    is_channel=is_channel,
-                    prompt=original_prompt,
-                    model=model,
-                    request_data={"prompt": original_prompt, "aspect": aspect},
-                    submitted_at=time.time(),
-                    account=account,
-                )
-                if stashed:
-                    error_content = _(
-                        "Timed out, but I'll keep trying and deliver the image when ready."
-                    )
-                else:
-                    error_content = self._handle_llm_error(e, "image generation")
+                error_content = self._handle_llm_error(e, "image generation")
                 return ImageResult(content=error_content, error=error_content)
             except provider.ContentPolicyViolationError as e:
                 block_reason = self._sanitize(str(e))[:200]
@@ -7334,7 +6682,7 @@ Examples (echo → action_prompt: ""):
         # One IRC-safe line, pastebinned when long (matches the reminder/async
         # paths), sent through _safe_privmsg so CR/LF/NUL in model output
         # cannot smuggle a second IRC command past the raw-queue path.
-        line = self.plugin._format_pending_completed_reply(row.creator_nick, safe_response, target)
+        line = self.plugin._format_delivery_line(row.creator_nick, safe_response, target)
         self.plugin._safe_queue(irc, self.plugin._safe_privmsg(target, line))
 
     def list_scheduled_llm_tasks(

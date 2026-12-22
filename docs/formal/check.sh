@@ -24,9 +24,6 @@ run() {  # run <module> <pass|violation>
 
 run TypingHolds         violation
 run TypingHoldsSendLock pass
-run PTSingle            pass
-run PTZombie            violation
-run PTZombieFixed       pass
 
 if command -v lean >/dev/null || [[ -x ~/.elan/bin/lean ]]; then
   "$(command -v lean || echo ~/.elan/bin/lean)" IrcLine.lean >/dev/null && echo "ok    IrcLine.lean           proved" \

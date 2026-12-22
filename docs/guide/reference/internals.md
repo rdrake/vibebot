@@ -90,9 +90,7 @@ appends an `executor: running/queued/max` field for tuning.
 ## Storage
 
 Persistent state lives in a single SQLite database managed by
-`persistence.py`. Writes run in a transaction (the `_write_txn` context
-manager, or an explicit `BEGIN IMMEDIATE` for the pending-task claim),
-so a failure mid-update rolls back rather than leaving partial state. Tables cover memories, reminders, scheduled tasks, conversation
+`persistence.py`. Writes run in a transaction (the `_write_txn` context manager), so a failure mid-update rolls back rather than leaving partial state. Tables cover memories, reminders, scheduled tasks, conversation
 snapshots, and per-account usage. Each verse-enabled channel gets its
 own SQLite store under `data/verse/`.
 

@@ -268,9 +268,9 @@ The `@remind` command and the firing of reminders and tasks already created work
 
 Fixed limits: 25 pending reminders per user, 5 active scheduled tasks per creator per channel, 50 fires for a recurring reminder and 5 for a recurring task. A fire checks the creator's `ask` rate limit without using it up. A task whose creator has lost `llm.ask` is deleted at its next fire, with a one-line notice to its delivery target and nothing in the log at the plugin's `WARNING` level. The user side is in [Reminders](../user/reminders.md) and [Scheduled tasks](../user/scheduled-tasks.md).
 
-## Timeouts and retries
+## Timeouts
 
-When an `@ask` or `@draw` call times out, the bot keeps retrying in the background for 60 seconds. Image generation has its own 120-second timeout.
+When an `@ask` or `@draw` call times out, the bot says so and doesn't retry. Image generation has its own 120-second timeout.
 
 | Setting | Scope | Default | Description |
 |---------|-------|---------|-------------|

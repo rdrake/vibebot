@@ -1,7 +1,7 @@
 """SQLite persistence layer for LLM plugin.
 
-Provides thread-safe database operations for reminders, usage tracking,
-and pending task queue.  Uses thread-local connections with WAL mode for
+Provides thread-safe database operations for reminders, scheduled tasks,
+memories and usage tracking.  Uses thread-local connections with WAL mode for
 concurrent read performance without the overhead of reconnecting on every call.
 """
 
@@ -15,8 +15,6 @@ import time
 from collections.abc import Generator
 from contextlib import contextmanager
 from typing import NamedTuple
-
-from .identity import Identity
 
 # Schema version for future migrations
 SCHEMA_VERSION = 24
@@ -97,42 +95,6 @@ class UsageRank(NamedTuple):
 
     rank: int  # 1-based position, 0 = no data
     total: int  # total entries in the leaderboard
-
-
-def lease_until(now: float, lease_seconds: float) -> float:
-    """The ``claimed_until`` a claim at ``now`` writes: the lease's identity.
-
-    ``claim_due_pending_tasks`` stamps rows with this, and a claimer that
-    passes the same value back as ``lease=`` to ``release_pending_task`` or
-    ``update_task_for_delivery`` only writes while it still holds the row.
-    One definition so both sides compute the same float.
-    """
-    return now + lease_seconds
-
-
-class PendingTaskRow(NamedTuple):
-    """A pending task loaded from the database."""
-
-    id: int
-    task_type: str  # ask|code|draw
-    nick: str
-    reply_target: str  # channel name or PM nick
-    is_channel: int  # 1 channel, 0 PM
-    prompt_preview: str
-    model: str
-    request_data: str  # JSON blob
-    submitted_at: float
-    expires_at: float
-    attempt_count: int
-    next_attempt_at: float
-    claimed_until: float
-    last_error: str
-    delivery_state: str  # pending|ready|retrying|delivered|delivery_failed|expired|failed_terminal
-    result_payload: str  # JSON blob of delivery content
-    last_delivery_error: str
-    delivery_attempt_count: int
-    origin_request_id: str
-    account: str | None
 
 
 class MemoryRow(NamedTuple):
@@ -221,7 +183,7 @@ class LLMDatabase:
         """Yield a connection, commit on clean exit, rollback+raise on exception.
 
         Use for any write that relies on sqlite3's implicit transaction. Callers
-        that issue their own ``BEGIN IMMEDIATE`` (e.g. ``claim_due_pending_tasks``)
+        that issue their own ``BEGIN IMMEDIATE``
         must NOT use this helper -- they manage commit/rollback themselves.
 
         Reads should not use this helper; it adds a commit on every successful
@@ -308,29 +270,6 @@ class LLMDatabase:
                 ON usage(nick);
             CREATE INDEX IF NOT EXISTS idx_usage_channel
                 ON usage(channel);
-
-            CREATE TABLE IF NOT EXISTS pending_tasks (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                task_type TEXT NOT NULL,
-                nick TEXT NOT NULL,
-                reply_target TEXT NOT NULL,
-                is_channel INTEGER NOT NULL,
-                prompt_preview TEXT NOT NULL,
-                model TEXT NOT NULL,
-                request_data TEXT NOT NULL DEFAULT '{}',
-                submitted_at REAL NOT NULL,
-                expires_at REAL NOT NULL,
-                attempt_count INTEGER NOT NULL DEFAULT 0,
-                next_attempt_at REAL NOT NULL,
-                claimed_until REAL NOT NULL DEFAULT 0,
-                last_error TEXT NOT NULL DEFAULT ''
-            );
-            CREATE INDEX IF NOT EXISTS idx_pending_tasks_expires_at
-                ON pending_tasks(expires_at);
-            CREATE INDEX IF NOT EXISTS idx_pending_tasks_due
-                ON pending_tasks(next_attempt_at, claimed_until);
-            CREATE INDEX IF NOT EXISTS idx_pending_tasks_type
-                ON pending_tasks(task_type);
         """)
         conn.commit()
 
@@ -347,43 +286,6 @@ class LLMDatabase:
                 conn, "usage", "error_detail", "error_detail TEXT NOT NULL DEFAULT ''"
             )
             conn.execute("CREATE INDEX IF NOT EXISTS idx_usage_nick_status ON usage(nick, status)")
-            conn.commit()
-
-        if current_version < 3:
-            self._add_column_if_missing(
-                conn,
-                "pending_tasks",
-                "delivery_state",
-                "delivery_state TEXT NOT NULL DEFAULT 'pending'",
-            )
-            self._add_column_if_missing(
-                conn,
-                "pending_tasks",
-                "result_payload",
-                "result_payload TEXT NOT NULL DEFAULT ''",
-            )
-            self._add_column_if_missing(
-                conn,
-                "pending_tasks",
-                "last_delivery_error",
-                "last_delivery_error TEXT NOT NULL DEFAULT ''",
-            )
-            self._add_column_if_missing(
-                conn,
-                "pending_tasks",
-                "delivery_attempt_count",
-                "delivery_attempt_count INTEGER NOT NULL DEFAULT 0",
-            )
-            self._add_column_if_missing(
-                conn,
-                "pending_tasks",
-                "origin_request_id",
-                "origin_request_id TEXT NOT NULL DEFAULT ''",
-            )
-            conn.execute(
-                "CREATE INDEX IF NOT EXISTS idx_pending_tasks_delivery_state "
-                "ON pending_tasks(delivery_state)"
-            )
             conn.commit()
 
         if current_version < 4:
@@ -429,10 +331,6 @@ class LLMDatabase:
                     updated_at REAL NOT NULL
                 );
             """)
-            conn.commit()
-
-        if current_version < 8:
-            self._add_column_if_missing(conn, "pending_tasks", "account", "account TEXT")
             conn.commit()
 
         if current_version < 9:
@@ -673,16 +571,9 @@ class LLMDatabase:
             """)
             conn.commit()
 
-        if current_version < 24:
-            # Set once a task's billed retry has its usage row, so an
-            # at-least-once redelivery can never book the same spend twice.
-            self._add_column_if_missing(
-                conn,
-                "pending_tasks",
-                "usage_booked",
-                "usage_booked INTEGER NOT NULL DEFAULT 0",
-            )
-            conn.commit()
+        # Databases from before ADR 0012 still hold an unused ``pending_tasks``
+        # table. It stays because an older image, pinned for a rollback, reads
+        # it at startup and expects the columns it added.
 
         # Stamp the schema version so future opens skip completed migrations.
         # PRAGMA statements cannot be part of executescript, nor can their value
@@ -1180,440 +1071,6 @@ class LLMDatabase:
             .fetchone()
         )
         return int(row[0])
-
-    # ------------------------------------------------------------------
-    # Pending task operations
-    # ------------------------------------------------------------------
-
-    _PENDING_TASK_COLUMNS = (
-        "id, task_type, nick, reply_target, is_channel, prompt_preview, model, "
-        "request_data, submitted_at, expires_at, attempt_count, next_attempt_at, "
-        "claimed_until, last_error, delivery_state, result_payload, "
-        "last_delivery_error, delivery_attempt_count, origin_request_id, account"
-    )
-
-    def save_pending_task(
-        self,
-        task_type: str,
-        nick: str,
-        reply_target: str,
-        is_channel: bool,
-        prompt_preview: str,
-        model: str,
-        request_data: str,
-        submitted_at: float,
-        expires_at: float,
-        next_attempt_at: float,
-        origin_request_id: str = "",
-        account: str | None = None,
-    ) -> int:
-        """Save a pending task to the database.
-
-        Args:
-            task_type: Command type (ask, code, draw).
-            nick: IRC nick that initiated the command.
-            reply_target: Channel or PM nick for delivery.
-            is_channel: True if reply_target is a channel.
-            prompt_preview: Truncated prompt for display.
-            model: Model identifier.
-            request_data: JSON-serialized request payload.
-            submitted_at: Unix timestamp when originally submitted.
-            expires_at: Unix timestamp after which to stop retrying.
-            next_attempt_at: Unix timestamp for first retry.
-            origin_request_id: Stable trace/request ID captured at request acceptance.
-            account: Resolved account name at submission time, or None if the
-                requester was not identified. Delivery-time logging reads this
-                directly instead of doing a late nick→account lookup.
-
-        Returns:
-            The row ID of the inserted task.
-        """
-        with self._write_txn() as conn:
-            cursor = conn.execute(
-                "INSERT INTO pending_tasks "
-                "(task_type, nick, reply_target, is_channel, prompt_preview, model, "
-                "request_data, submitted_at, expires_at, attempt_count, next_attempt_at, "
-                "claimed_until, last_error, origin_request_id, account) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, 0, '', ?, ?)",
-                (
-                    task_type,
-                    nick,
-                    reply_target,
-                    1 if is_channel else 0,
-                    prompt_preview,
-                    model,
-                    request_data,
-                    submitted_at,
-                    expires_at,
-                    next_attempt_at,
-                    origin_request_id,
-                    account,
-                ),
-            )
-            assert cursor.lastrowid is not None, "INSERT must produce a lastrowid"
-            return cursor.lastrowid
-
-    def claim_due_pending_tasks(
-        self,
-        now: float,
-        limit: int,
-        lease_seconds: int,
-        delivery_state_filter: str | tuple[str, ...] | None = None,
-        max_delivery_attempts: int | None = None,
-    ) -> list[PendingTaskRow]:
-        """Atomically claim pending tasks that are due for retry.
-
-        Uses BEGIN IMMEDIATE for exclusive write access so concurrent
-        callers cannot claim the same rows.
-
-        Args:
-            now: Current Unix timestamp.
-            limit: Maximum number of tasks to claim.
-            lease_seconds: How long to hold the claim (seconds).
-            delivery_state_filter: Optional filter on delivery_state. Can be a
-                single state string or a tuple of states to match.
-            max_delivery_attempts: Optional cap used by delivery-phase callers
-                to skip rows that already exhausted retries.
-
-        Returns:
-            List of claimed PendingTaskRow objects.
-        """
-        conn = self._connect()
-        try:
-            conn.execute("BEGIN IMMEDIATE")
-
-            if delivery_state_filter is not None:
-                if isinstance(delivery_state_filter, str):
-                    state_clause = "AND delivery_state = ?"
-                    state_params: tuple[object, ...] = (delivery_state_filter,)
-                else:
-                    placeholders = ",".join("?" for _ in delivery_state_filter)
-                    state_clause = f"AND delivery_state IN ({placeholders})"
-                    state_params = tuple(delivery_state_filter)
-            else:
-                state_clause = ""
-                state_params = ()
-
-            if max_delivery_attempts is not None:
-                attempt_clause = "AND delivery_attempt_count < ?"
-                attempt_params: tuple[object, ...] = (max_delivery_attempts,)
-            else:
-                attempt_clause = ""
-                attempt_params = ()
-
-            rows = conn.execute(
-                f"SELECT {self._PENDING_TASK_COLUMNS} FROM pending_tasks "
-                f"WHERE next_attempt_at <= ? AND claimed_until <= ? {state_clause} {attempt_clause} "
-                "ORDER BY next_attempt_at LIMIT ?",
-                (now, now, *state_params, *attempt_params, limit),
-            ).fetchall()
-
-            if not rows:
-                conn.commit()
-                return []
-
-            claimed_until = lease_until(now, lease_seconds)
-            ids = [row[0] for row in rows]
-            placeholders = ",".join("?" for _ in ids)
-            conn.execute(
-                f"UPDATE pending_tasks SET claimed_until = ? WHERE id IN ({placeholders})",
-                [claimed_until, *ids],
-            )
-            conn.commit()
-            return [PendingTaskRow(*row) for row in rows]
-        except Exception:
-            conn.rollback()
-            raise
-
-    def release_pending_task(
-        self,
-        task_id: int,
-        next_attempt_at: float,
-        last_error: str,
-        increment_attempt: bool = True,
-        lease: float | None = None,
-    ) -> bool:
-        """Release a claimed task back to the queue for later retry.
-
-        Args:
-            task_id: ID of the task to release.
-            next_attempt_at: When to retry next.
-            last_error: Error message from this attempt.
-            increment_attempt: Whether to bump attempt_count.
-            lease: The ``lease_until`` value the caller claimed the row with.
-                When given, the write lands only if the row still carries it.
-
-        Returns:
-            True if the task was updated, False if not found or the lease
-            was taken over.
-        """
-        owner_clause, owner_params = self._lease_clause(lease)
-        with self._write_txn() as conn:
-            if increment_attempt:
-                cursor = conn.execute(
-                    "UPDATE pending_tasks SET "
-                    "next_attempt_at = ?, claimed_until = 0, "
-                    "last_error = ?, attempt_count = attempt_count + 1 "
-                    f"WHERE id = ?{owner_clause}",
-                    (next_attempt_at, last_error, task_id, *owner_params),
-                )
-            else:
-                cursor = conn.execute(
-                    "UPDATE pending_tasks SET "
-                    "next_attempt_at = ?, claimed_until = 0, last_error = ? "
-                    f"WHERE id = ?{owner_clause}",
-                    (next_attempt_at, last_error, task_id, *owner_params),
-                )
-            return cursor.rowcount > 0
-
-    @staticmethod
-    def _lease_clause(lease: float | None) -> tuple[str, tuple[float, ...]]:
-        """``AND claimed_until = ?`` when the caller holds a lease.
-
-        A poll that outlives its lease — the one ``die()`` leaves running
-        across an @reload, whose 2s drain cannot wait out a slow provider
-        call — must not overwrite a row the next instance has since claimed
-        and settled. See docs/formal/PendingTasks.tla.
-        """
-        if lease is None:
-            return "", ()
-        return " AND claimed_until = ?", (lease,)
-
-    def delete_pending_task(self, task_id: int) -> bool:
-        """Delete a pending task by ID.
-
-        Args:
-            task_id: ID of the task to delete.
-
-        Returns:
-            True if a task was deleted, False if not found.
-        """
-        with self._write_txn() as conn:
-            cursor = conn.execute(
-                "DELETE FROM pending_tasks WHERE id = ?",
-                (task_id,),
-            )
-            return cursor.rowcount > 0
-
-    def update_task_for_delivery(
-        self,
-        task_id: int,
-        delivery_state: str,
-        result_payload: str,
-        lease: float | None = None,
-    ) -> bool:
-        """Transition a task to a delivery state with its result payload.
-
-        Args:
-            task_id: ID of the task to update.
-            delivery_state: New delivery state (ready, failed_terminal, etc.).
-            result_payload: JSON-serialized result for delivery.
-            lease: As for ``release_pending_task``.
-
-        Returns:
-            True if the task was updated, False if not found or the lease
-            was taken over.
-        """
-        owner_clause, owner_params = self._lease_clause(lease)
-        with self._write_txn() as conn:
-            cursor = conn.execute(
-                "UPDATE pending_tasks SET "
-                "delivery_state = ?, result_payload = ?, claimed_until = 0 "
-                f"WHERE id = ?{owner_clause}",
-                (delivery_state, result_payload, task_id, *owner_params),
-            )
-            return cursor.rowcount > 0
-
-    def update_delivery_attempt(
-        self,
-        task_id: int,
-        delivery_state: str,
-        last_delivery_error: str,
-        delivery_attempt_count: int,
-        next_attempt_at: float,
-    ) -> bool:
-        """Record a delivery attempt outcome (success or failure).
-
-        Args:
-            task_id: ID of the task to update.
-            delivery_state: New delivery state (retrying, delivery_failed).
-            last_delivery_error: Error message from the delivery attempt.
-            delivery_attempt_count: Updated delivery attempt count.
-            next_attempt_at: When to retry delivery next.
-
-        Returns:
-            True if the task was updated, False if not found.
-        """
-        with self._write_txn() as conn:
-            cursor = conn.execute(
-                "UPDATE pending_tasks SET "
-                "delivery_state = ?, last_delivery_error = ?, "
-                "delivery_attempt_count = ?, next_attempt_at = ?, claimed_until = 0 "
-                "WHERE id = ?",
-                (
-                    delivery_state,
-                    last_delivery_error,
-                    delivery_attempt_count,
-                    next_attempt_at,
-                    task_id,
-                ),
-            )
-            return cursor.rowcount > 0
-
-    def delete_expired_pending_tasks(self, now: float) -> list[PendingTaskRow]:
-        """Delete pending tasks whose expires_at has passed, in any state.
-
-        ``expires_at`` is the whole-task hard deadline ("stop retrying after
-        this"). It bounds the *entire* lifecycle — provider retries AND delivery
-        retries. A row that reached ready/retrying/delivery_failed but can no
-        longer be delivered (e.g. the bot left the channel) must still be reaped
-        once its TTL passes; otherwise it re-polls every 30s forever, leaking
-        rows and firing perpetual scheduler wakeups. Delivery retry is still
-        honored for any row whose TTL has not yet elapsed.
-
-        Args:
-            now: Current Unix timestamp.
-
-        Returns:
-            List of expired PendingTaskRow objects (before deletion).
-        """
-        with self._write_txn() as conn:
-            rows = conn.execute(
-                f"SELECT {self._PENDING_TASK_COLUMNS}, usage_booked FROM pending_tasks "
-                "WHERE expires_at <= ?",
-                (now,),
-            ).fetchall()
-            expired = [PendingTaskRow(*row[:-1]) for row in rows]
-            # A retry that finished and was billed but never got through is
-            # booked here, in the same transaction as the delete, so neither a
-            # delivery racing this sweep nor a later one can book it again.
-            for task, (*_cols, booked) in zip(expired, rows, strict=True):
-                if not booked:
-                    self._book_task_usage(
-                        conn, task, status="error", error_detail="expired before delivery"
-                    )
-            if rows:
-                ids = [row[0] for row in rows]
-                placeholders = ",".join("?" for _ in ids)
-                conn.execute(
-                    f"DELETE FROM pending_tasks WHERE id IN ({placeholders})",
-                    ids,
-                )
-            return expired
-
-    def book_pending_task_usage(self, task_id: int, *, status: str, error_detail: str = "") -> bool:
-        """Book a pending task's billed retry once, whatever its end state.
-
-        Call it at each end state — delivered, ``delivery_failed``, cancelled
-        (the expiry sweep books its own) — before the row is deleted. The
-        ``usage_booked`` flag is set in the same transaction as the insert, so
-        delivery being at-least-once cannot double-count.
-
-        Returns:
-            True when a usage row was written; False when the task is gone,
-            was already booked, or recorded no spend.
-        """
-        with self._write_txn() as conn:
-            row = conn.execute(
-                f"SELECT {self._PENDING_TASK_COLUMNS}, usage_booked FROM pending_tasks "
-                "WHERE id = ?",
-                (task_id,),
-            ).fetchone()
-            if row is None or row[-1]:
-                return False
-            return self._book_task_usage(
-                conn, PendingTaskRow(*row[:-1]), status=status, error_detail=error_detail
-            )
-
-    @staticmethod
-    def _book_task_usage(
-        conn: sqlite3.Connection, task: PendingTaskRow, *, status: str, error_detail: str
-    ) -> bool:
-        """Mark ``task`` booked and insert its usage row, inside the caller's txn.
-
-        The spend is what the retry recorded in ``result_payload``; a task
-        whose retry never finished recorded none and gets no row. The row goes
-        under the requester's storage key (``Identity.key``), the same key the
-        foreground turn booked under.
-        """
-        conn.execute("UPDATE pending_tasks SET usage_booked = 1 WHERE id = ?", (task.id,))
-        try:
-            payload = json.loads(task.result_payload) if task.result_payload else {}
-        except json.JSONDecodeError, TypeError:
-            payload = {}
-        if not isinstance(payload, dict):
-            payload = {}
-        prompt_tokens = int(payload.get("prompt_tokens") or 0)
-        completion_tokens = int(payload.get("completion_tokens") or 0)
-        cost = float(payload.get("cost") or 0.0)
-        if cost <= 0 and prompt_tokens <= 0:
-            return False
-        conn.execute(
-            "INSERT INTO usage "
-            "(timestamp, nick, channel, command, model, prompt_tokens, "
-            "completion_tokens, cost, prompt, status, error_detail, rendered_prompt) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '')",
-            (
-                time.time(),
-                Identity(task.nick, task.account or None).key,
-                task.reply_target,
-                task.task_type,
-                task.model,
-                prompt_tokens,
-                completion_tokens,
-                cost,
-                task.prompt_preview,
-                status,
-                error_detail[:200],
-            ),
-        )
-        return True
-
-    def get_next_due_time(self) -> float | None:
-        """Return the earliest next_attempt_at for actionable unclaimed tasks.
-
-        Only considers tasks that could be processed by the scheduler:
-        unclaimed (or lease-expired) rows with delivery_state in
-        (pending, ready, retrying).
-
-        Returns:
-            Earliest next_attempt_at timestamp, or None if the queue is empty.
-        """
-        conn = self._connect()
-        now = time.time()
-        row = conn.execute(
-            "SELECT MIN(next_attempt_at) FROM pending_tasks "
-            "WHERE claimed_until <= ? "
-            "AND delivery_state IN ('pending', 'ready', 'retrying')",
-            (now,),
-        ).fetchone()
-        if row is None or row[0] is None:
-            return None
-        return row[0]
-
-    def load_pending_tasks(self, task_type: str | None = None) -> list[PendingTaskRow]:
-        """Load pending tasks, optionally filtered by type.
-
-        Intended for debugging and tests.
-
-        Args:
-            task_type: Optional filter (ask, code, draw).
-
-        Returns:
-            List of PendingTaskRow ordered by submitted_at ascending.
-        """
-        conn = self._connect()
-        if task_type is not None:
-            rows = conn.execute(
-                f"SELECT {self._PENDING_TASK_COLUMNS} FROM pending_tasks "
-                "WHERE task_type = ? ORDER BY submitted_at",
-                (task_type,),
-            ).fetchall()
-        else:
-            rows = conn.execute(
-                f"SELECT {self._PENDING_TASK_COLUMNS} FROM pending_tasks ORDER BY submitted_at",
-            ).fetchall()
-        return [PendingTaskRow(*row) for row in rows]
 
     # ------------------------------------------------------------------
     # Usage operations
