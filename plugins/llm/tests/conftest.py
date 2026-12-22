@@ -15,11 +15,12 @@ from typing import TYPE_CHECKING, Any
 from unittest.mock import DEFAULT, MagicMock
 
 import pytest
-from llm import provider
+from llm import provider, statuspage
 from llm.identity import Caller, Identity
 from llm.persistence import LLMDatabase, ReminderRow
 from llm.plugin import LLM
 from llm.service import AssistantResult, LLMService, Spend, SubjectDossier
+from llm.status_monitor import StatusAnnouncer, StatusPages
 from llm.typing_holds import TypingHolds
 from supybot import ircutils
 
@@ -763,25 +764,9 @@ def make_service(mocker: MockerFixture) -> Callable[..., tuple[LLMService, Mock]
         plugin.log = mocker.Mock()
         plugin.registryValue = mocker.Mock(side_effect=make_registry_side_effect(overrides or None))
 
-        # Bind the real readers, not stubs returning a fixed list/dict: a
-        # prior incident shipped a commit that read a deleted registry key,
-        # and a stubbed _status_sources would have hidden that structurally.
-        # Routing through the real methods means a mistyped or removed
-        # registry key collapses to [] / {} here too, the same as it would
-        # in production. _status_named_pages is the gate service.py reads,
-        # so every caller of assistant_completion needs it wired, not just
-        # the status-specific test classes that bind it themselves.
-        from llm.plugin import LLM
-
-        plugin._STATUS_MAX_SOURCES = LLM._STATUS_MAX_SOURCES
-        plugin._status_host = LLM._status_host.__get__(plugin)
-        # Same trap noted above for the other _status_* readers: an unbound
-        # attribute on a bare Mock silently returns a fresh Mock instead of
-        # running the real bare-URL name sanitiser.
-        plugin._status_bare_name = LLM._status_bare_name.__get__(plugin)
-        plugin._status_parse_pages = LLM._status_parse_pages.__get__(plugin)
-        plugin._status_sources = LLM._status_sources.__get__(plugin)
-        plugin._status_named_pages = LLM._status_named_pages.__get__(plugin)
+        # The real page list, reading statusPageUrls through the registry fake.
+        # A stub would hide a renamed or deleted key.
+        plugin.status_pages = StatusPages(plugin)
 
         # Service tests dispatch scheduled-task fires synchronously to
         # assert downstream effects; with the executor migration the
@@ -943,159 +928,83 @@ class _SyncLLMExecutor:
         self.closing = True
 
 
-@pytest.fixture
-def status_plugin():
-    """A minimal stand-in exercising the status poller logic in isolation.
+class StatusHarness:
+    """The real status pages and announcer, on a fake clock and a fake network.
 
-    Builds the real methods onto a bare object rather than constructing the
-    whole LLM plugin, which needs an IRC connection, a database, and an
-    executor pool. The methods under test only touch attributes defined here.
+    - ``registry``: registry values; ``statusAnnounce`` comes from ``channels``
+      and ``assistantSystemPrompt`` from ``overlays``
+    - ``now`` / ``mono``: the wall and monotonic clocks
+    - ``snapshot`` / ``fetch_error``: what the next fetches return; an error is
+      raised once
+    - ``fetched``: the source of every fetch
+    - ``rewrite``: the model call that rewords an announcement
+    - ``sent``: every line queued
     """
-    from unittest.mock import MagicMock
 
-    from llm import statuspage
-    from llm.plugin import LLM
-
-    obj = MagicMock()
-    obj._registry = {"statusPageUrls": ["Claude=https://status.claude.com"]}
-    obj.registryValue = lambda key, *a, **k: obj._registry.get(key)
-    obj._STATUS_POLL_INTERVAL = LLM._STATUS_POLL_INTERVAL
-    obj._STATUS_MAX_ANNOUNCE_PER_POLL = LLM._STATUS_MAX_ANNOUNCE_PER_POLL
-    obj._STATUS_FETCH_FLOOR = LLM._STATUS_FETCH_FLOOR
-    obj._STATUS_MAX_SOURCES = LLM._STATUS_MAX_SOURCES
-    obj._status_parse_pages = LLM._status_parse_pages.__get__(obj)
-    obj._status_named_pages = LLM._status_named_pages.__get__(obj)
-    obj._status_sources = LLM._status_sources.__get__(obj)
-    # Same trap as every other _status_* helper on this bare MagicMock: an
-    # unbound attribute access silently returns a fresh Mock instead of
-    # running the real method, which would make the bare-URL name-derivation
-    # tests pass vacuously against a Mock rather than the real sanitiser.
-    obj._status_bare_name = LLM._status_bare_name.__get__(obj)
-    obj._status_state = {}
-    obj._status_read_cache = {}
-    obj._status_last_fetch = {}
-    obj._status_history_cache = {}
-    obj._status_history_at = {}
-    obj._status_history_failed_at = {}
-    obj._fetch_calls = 0
-    obj._fake_snapshot = None
-    obj._fake_error = None
-    obj._now = 1000.0
-    obj._mono = 0.0
-    obj._status_monotonic = lambda: obj._mono
-    obj._STATUS_MIN_FETCH_WINDOW = LLM._STATUS_MIN_FETCH_WINDOW
-    obj._STATUS_HISTORY_TTL = LLM._STATUS_HISTORY_TTL
-    obj._STATUS_HISTORY_LIMIT = LLM._STATUS_HISTORY_LIMIT
-    obj._STATUS_HISTORY_RETRY = LLM._STATUS_HISTORY_RETRY
-    obj._STATUS_PASS_BUDGET = LLM._STATUS_PASS_BUDGET
-    obj._STATUS_REWRITE_RESERVE = LLM._STATUS_REWRITE_RESERVE
-    obj._STATUS_MAX_LINES_PER_POLL = LLM._STATUS_MAX_LINES_PER_POLL
-    obj._STATUS_TOOL_BUDGET = LLM._STATUS_TOOL_BUDGET
-    obj._STATUS_STALE_AFTER = LLM._STATUS_STALE_AFTER
-    obj._status_cursor = None
-    obj._status_rotate = LLM._status_rotate.__get__(obj)
-    obj._poll_one_source = LLM._poll_one_source.__get__(obj)
-
-    def fake_fetch(source, *, timeout_cap=None, cached=None):
-        obj._fetch_calls += 1
-        obj._fetch_sources.append(source)
-        if obj._fake_error:
-            err, obj._fake_error = obj._fake_error, None
-            raise err
-        snap = obj._fake_snapshot
-        if snap is None:
-            snap = statuspage.Snapshot(
-                page_name="Claude",
-                page_url="https://status.claude.com",
-                indicator="none",
-                description="All Systems Operational",
-                components={},
-                incidents={},
-                fetched_at=obj._now,
-            )
-        return snap
-
-    obj._fetch_sources = []
-    obj._status_fetch_snapshot = fake_fetch
-    obj._status_now = lambda: obj._now
-    obj._announce_status = MagicMock()
-    obj._run_status_poll = LLM._run_status_poll.__get__(obj)
-    obj._status_fetch_now = LLM._status_fetch_now.__get__(obj)
-    obj._status_prune_sources = LLM._status_prune_sources.__get__(obj)
-    obj._status_host = LLM._status_host.__get__(obj)
-    # Helpers _status_tool_payload delegates to for per-source entry
-    # construction. Same trap as everything else on this bare MagicMock: an
-    # unbound attribute silently returns a fresh Mock instead of running the
-    # real method, which would make budget/staleness logic in the payload
-    # tests silently no-op rather than fail loudly.
-    obj._status_source_entry = LLM._status_source_entry.__get__(obj)
-    obj._status_single_payload = LLM._status_single_payload.__get__(obj)
-
-    # A bare MagicMock's ``closing`` is truthy, which would stop every pass.
-    obj._llm_executor.closing = False
-
-    # For tests that bind the real _status_fetch_snapshot directly (the
-    # 304/replace branch): a numeric timeout and a resolves-public stub.
-    obj._registry["timeout"] = 30
-    obj.llm_service._resolves_to_public = MagicMock(return_value=True)
-
-    return obj
-
-
-@pytest.fixture
-def announcing_plugin(status_plugin):
-    """status_plugin plus the announcer's collaborators."""
-    from unittest.mock import MagicMock
-
-    from llm import statuspage
-    from llm.plugin import LLM
-
-    plugin = status_plugin
-    plugin._STATUS_ANNOUNCE_MAX_PER_HOUR = LLM._STATUS_ANNOUNCE_MAX_PER_HOUR
-    plugin._STATUS_ANNOUNCE_MAX_LEN = LLM._STATUS_ANNOUNCE_MAX_LEN
-    plugin._status_read_cache = {
-        "https://status.claude.com": statuspage.Snapshot(
-            page_name="Claude",
-            page_url="https://status.claude.com",
-            indicator="minor",
-            description="Partial System Outage",
-            components={"Claude API (api.anthropic.com)": "degraded_performance"},
-            incidents={},
-            fetched_at=plugin._now,
-        )
-    }
-    plugin._status_state = {}
-    plugin._registry.update(
-        {
-            "statusPageUrls": ["https://status.claude.com", "https://www.githubstatus.com"],
-            "assistantSystemPrompt": "",
+    def __init__(self, mocker: MockerFixture) -> None:
+        self.registry: dict[str, Any] = {
+            "statusPageUrls": ["Claude=https://status.claude.com"],
+            "timeout": 30,
         }
-    )
-    plugin._status_announce_times = []
-    plugin._announce_channels = {"#test": True}
-    plugin._all_known_channels = lambda: set(plugin._announce_channels)
-    plugin.registryValue = lambda key, channel=None, *a, **k: (
-        plugin._announce_channels.get(channel, False)
-        if key == "statusAnnounce"
-        else plugin._registry.get(key)
-    )
-    plugin._sent_text = []
+        self.channels = {"#test": True}
+        self.overlays: dict[str, str] = {}
+        self.now = 1000.0
+        self.mono = 0.0
+        self.snapshot: statuspage.Snapshot | None = None
+        self.fetch_error: Exception | None = None
+        self.fetched: list[str] = []
+        self.sent: list[str] = []
 
-    plugin.llm_service = MagicMock()
-    plugin.llm_service.sanitize_output = MagicMock(side_effect=lambda t: t or "")
+        self.host = mocker.MagicMock()
+        self.host.registryValue = self._registry_value
+        self.host._llm_executor.closing = False
+        self.host.llm_service._resolves_to_public.return_value = True
+        self.host.llm_service.sanitize_output.side_effect = lambda text: text or ""
+        self.rewrite = self.host.llm_service.status_announce_completion
+        self.rewrite.return_value = None
+        self.queue = self.host.delivery.queue
+        self.queue.return_value = True
+        self.queue.side_effect = self._queue
 
-    def record(_irc, msg):
-        plugin._sent_text.append(msg.args[1])
+        mocker.patch(
+            "llm.status_monitor.time",
+            mocker.Mock(time=lambda: self.now, monotonic=lambda: self.mono),
+        )
+        mocker.patch("llm.delivery.joined_channels", side_effect=lambda: set(self.channels))
+        self.irc_for_channel = mocker.patch("llm.delivery.irc_for_channel")
+
+        self.pages = StatusPages(self.host)
+        self.real_fetch = self.pages.fetch
+        self.pages.fetch = self.fetch
+        self.announcer = StatusAnnouncer(self.host, self.pages)
+
+    def _registry_value(self, key: str, channel: str | None = None) -> Any:
+        if key == "statusAnnounce":
+            return self.channels[channel]
+        if key == "assistantSystemPrompt":
+            return self.overlays.get(channel, "")
+        return self.registry[key]
+
+    def _queue(self, _irc: Any, msg: Any) -> Any:
+        self.sent.append(msg.args[1])
         return DEFAULT  # so a test's ``return_value`` still decides
 
-    plugin.delivery.queue = MagicMock(return_value=True, side_effect=record)
-    plugin._irc_for_channel = MagicMock(return_value=MagicMock())
-    plugin._status_rewrite = MagicMock(return_value=None)
-    # Must be bound, not left as a MagicMock attribute: _announce_status
-    # branches on its return value, and an unbound mock returns a truthy Mock
-    # that marks every incident announced while sending nothing.
-    plugin._deliver_status_line = LLM._deliver_status_line.__get__(plugin)
-    plugin._announce_status = LLM._announce_status.__get__(plugin)
-    plugin._status_rewrite_ok = LLM._status_rewrite_ok.__get__(plugin)
-    plugin._status_announce_budget_ok = LLM._status_announce_budget_ok.__get__(plugin)
-    return plugin
+    def fetch(self, source: str, *, deadline: float | None = None) -> statuspage.Snapshot:
+        self.fetched.append(source)
+        if self.fetch_error:
+            error, self.fetch_error = self.fetch_error, None
+            raise error
+        return self.snapshot or statuspage.Snapshot(
+            page_name="Claude",
+            page_url="https://status.claude.com",
+            indicator="none",
+            description="All Systems Operational",
+            components={},
+            incidents={},
+            fetched_at=self.now,
+        )
+
+
+@pytest.fixture
+def status(mocker: MockerFixture) -> StatusHarness:
+    return StatusHarness(mocker)

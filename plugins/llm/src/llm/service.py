@@ -3687,7 +3687,7 @@ Examples (echo → action_prompt: ""):
         # thinking took 110-550 tokens and starved a 120 cap, so this cap is
         # sized for both. The cap and the finish_reason check below are what
         # make a leak harmless. The wire
-        # length is bounded by _STATUS_ANNOUNCE_MAX_LEN, not by this.
+        # length is bounded by status_monitor.MAX_LINE_LEN, not by this.
         reply = self._timed_completion(
             "status_announce",
             model=model,
@@ -4559,7 +4559,7 @@ Examples (echo → action_prompt: ""):
             # and registryValue is not free. warn=False: this runs on every
             # chat request, not the poller's ~2-minute cadence, which already
             # logs bad entries.
-            status_pages = self.plugin._status_named_pages(warn=False)
+            status_pages = self.plugin.status_pages.named(warn=False)
 
             executor = AssistantToolExecutor(
                 db=db,
@@ -4580,7 +4580,7 @@ Examples (echo → action_prompt: ""):
                 fetch_fn=fetch_fn,
                 schedule_llm_task_fn=schedule_llm_task_fn,
                 status_fn=(
-                    functools.partial(self.plugin._status_tool_payload, pages=status_pages)
+                    functools.partial(self.plugin.status_pages.payload, pages=status_pages)
                     if status_pages
                     else None
                 ),

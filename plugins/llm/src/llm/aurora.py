@@ -23,8 +23,6 @@ from .assistant import ToolResult
 from .polling import Poller
 
 if TYPE_CHECKING:
-    import supybot.callbacks as callbacks
-
     from .executor import LLMExecutor
 
 # How long each feed is reused, by the tool and the announcer alike.
@@ -403,8 +401,6 @@ class AnnouncerHost(Protocol):
     _llm_executor: LLMExecutor
 
     def registryValue(self, name: str, *args: Any) -> Any: ...  # noqa: N802
-    def _all_known_channels(self) -> set[str]: ...
-    def _irc_for_channel(self, channel: str) -> callbacks.Irc | None: ...
 
 
 class StormAnnouncer:
@@ -452,10 +448,9 @@ class StormAnnouncer:
             self._poll_episode(channels, samples, now=now, deadline=deadline)
 
     def _channels(self) -> list[str]:
-        # Copy before iterating: channel state mutates under JOIN/PART on the IRC thread.
         return [
             channel
-            for channel in sorted(self._host._all_known_channels())
+            for channel in sorted(delivery.joined_channels())
             if self._host.registryValue("auroraAnnounce", channel)
         ]
 
@@ -625,7 +620,7 @@ class StormAnnouncer:
                 state.episode_acked[ch] = episode.start
 
     def _send(self, channel: str, line: str) -> bool:
-        irc_conn = self._host._irc_for_channel(channel)
+        irc_conn = delivery.irc_for_channel(channel)
         if irc_conn is None:
             return False
         return self._host.delivery.queue(irc_conn, delivery.privmsg(channel, line))

@@ -1465,15 +1465,16 @@ class TestPluginInit:
             assert value not in names_arg
 
 
-def test_known_channels_span_every_connected_network(plugin_env, mocker) -> None:
+def test_known_channels_span_every_connected_network(mocker) -> None:
     """Status, aurora and verse maintenance reach every channel the bot is in."""
-    plugin, _irc, _msg = plugin_env
+    from llm import delivery
+
     nets = [mocker.MagicMock(), mocker.MagicMock()]
     nets[0].state.channels = {"#a": object(), "#shared": object()}
     nets[1].state.channels = {"#b": object(), "#shared": object()}
-    mocker.patch("llm.plugin.world.ircs", nets)
+    mocker.patch("llm.delivery.world.ircs", nets)
 
-    assert plugin._all_known_channels() == {"#a", "#b", "#shared"}
+    assert delivery.joined_channels() == {"#a", "#b", "#shared"}
 
 
 class TestDoCapNewRequestsExperimentalCaps:

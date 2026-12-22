@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import json
 
-from llm import assistant, statuspage
-from llm.plugin import LLM
+import pytest
+from llm import assistant, status_monitor, statuspage
 from llm.profile import PROFILE_CHAT, PROFILE_REMIND_ACTION
 
 from .conftest import make_completion_response
@@ -167,15 +167,6 @@ class TestToolWiringGate:
         from llm.profile import PROFILE_CHAT
 
         service, plugin = make_service(statusPageUrls=status_page_urls)
-        # Bind the real readers rather than stubbing them out: service.py's
-        # gate must be exercised against the same registryValue fake the rest
-        # of the request runs on, or a renamed/deleted registry key collapses
-        # to "" here (make_registry_side_effect's fallback) while a live bot
-        # raises NonExistentRegistryEntry — invisible until it hits prod.
-        plugin._status_sources = LLM._status_sources.__get__(plugin)
-        plugin._status_named_pages = LLM._status_named_pages.__get__(plugin)
-        plugin._STATUS_MAX_SOURCES = LLM._STATUS_MAX_SOURCES
-        plugin._status_tool_payload = mocker.Mock(name="_status_tool_payload")
         mocker.patch(
             "llm.service.provider.chat",
             return_value=make_completion_response("hi"),
@@ -200,7 +191,7 @@ class TestToolWiringGate:
         return executor_spy, plugin
 
     def test_wired_when_status_page_url_is_configured(self, mocker, make_service):
-        """status_fn is now functools.partial(_status_tool_payload, pages=...)
+        """status_fn is now functools.partial(StatusPages.payload, pages=...)
         (the frozen-mapping binding from decision 5), so identity with the
         bare callback no longer holds — assert the partial wraps the real
         callback and freezes the resolved mapping instead."""
@@ -209,7 +200,7 @@ class TestToolWiringGate:
         )
         status_fn = executor_spy.call_args.kwargs["status_fn"]
         assert status_fn is not None
-        assert status_fn.func is plugin._status_tool_payload
+        assert status_fn.func == plugin.status_pages.payload
         assert status_fn.keywords == {"pages": {"status.claude.com": "https://status.claude.com"}}
 
     def test_absent_when_status_page_url_is_empty(self, mocker, make_service):
@@ -227,15 +218,6 @@ class TestToolSchemaGateOnConfig:
         from llm.profile import PROFILE_CHAT
 
         service, plugin = make_service(statusPageUrls=status_page_urls)
-        # Bind the real readers rather than stubbing them out: service.py's
-        # gate must be exercised against the same registryValue fake the rest
-        # of the request runs on, or a renamed/deleted registry key collapses
-        # to "" here (make_registry_side_effect's fallback) while a live bot
-        # raises NonExistentRegistryEntry — invisible until it hits prod.
-        plugin._status_sources = LLM._status_sources.__get__(plugin)
-        plugin._status_named_pages = LLM._status_named_pages.__get__(plugin)
-        plugin._STATUS_MAX_SOURCES = LLM._STATUS_MAX_SOURCES
-        plugin._status_tool_payload = mocker.Mock(name="_status_tool_payload")
         completion = mocker.patch(
             "llm.service.provider.chat",
             return_value=make_completion_response("hi"),
@@ -331,48 +313,39 @@ class TestServiceEnum:
 
 
 class TestToolPayloadOwnership:
-    def test_tool_payload_does_not_advance_lifecycle_state(self, status_plugin):
+    def test_tool_payload_does_not_advance_lifecycle_state(self, status):
         """The tool path is a NEW writer to shared state; Task 5's tests do
         not cover it."""
-        from llm.plugin import LLM
+        status.announcer.run()  # cold start, seeds empty
+        before = dict(status.announcer.state)  # shallow copy: catches a per-source rewrite
 
-        status_plugin._status_tool_payload = LLM._status_tool_payload.__get__(status_plugin)
-        status_plugin._run_status_poll()  # cold start, seeds empty
-        before = dict(status_plugin._status_state)  # shallow copy: catches a per-source rewrite
+        status.snapshot = green_snapshot(2000.0, incidents=[incident()])
+        status.now = 2000.0  # clear the 30s fetch floor
 
-        status_plugin._fake_snapshot = green_snapshot(2000.0, incidents=[incident()])
-        status_plugin._now = 2000.0  # clear the 30s fetch floor
+        status.pages.payload()
 
-        status_plugin._status_tool_payload()
-
-        assert status_plugin._status_state == before, "the tool path must not write lifecycle state"
+        assert status.announcer.state == before, "the tool path must not write lifecycle state"
 
 
 class TestToolPayloadStaleness:
-    """The refresh/staleness branches _status_tool_payload takes around the
+    """The refresh/staleness branches payload() takes around the
     read cache: cold, fresh, and stale-with-failed-refresh."""
 
-    def test_cold_start_with_no_cache_returns_error_envelope(self, status_plugin):
-        from llm.plugin import LLM
+    def test_cold_start_with_no_cache_returns_error_envelope(self, status):
+        status.pages.snapshots = {}
+        status.fetch_error = statuspage.FetchError("unreachable")
 
-        status_plugin._status_tool_payload = LLM._status_tool_payload.__get__(status_plugin)
-        status_plugin._status_read_cache = {}
-        status_plugin._fake_error = statuspage.FetchError("unreachable")
-
-        payload = status_plugin._status_tool_payload()
+        payload = status.pages.payload()
 
         service = payload["services"][0]
         assert "error" in service
         assert "indicator" not in service, "must never read as 'all systems operational'"
 
-    def test_fresh_cache_is_served_without_a_stale_marker(self, status_plugin):
-        from llm.plugin import LLM
+    def test_fresh_cache_is_served_without_a_stale_marker(self, status):
+        status.pages.snapshots = {CLAUDE: green_snapshot(1000.0)}
+        status.now = 1000.0
 
-        status_plugin._status_tool_payload = LLM._status_tool_payload.__get__(status_plugin)
-        status_plugin._status_read_cache = {CLAUDE: green_snapshot(1000.0)}
-        status_plugin._now = 1000.0
-
-        payload = status_plugin._status_tool_payload()
+        payload = status.pages.payload()
 
         service = payload["services"][0]
         assert "stale" not in service
@@ -380,16 +353,13 @@ class TestToolPayloadStaleness:
         assert "error" not in payload
         assert service["indicator"] == "none"
 
-    def test_stale_cache_with_failing_refresh_is_marked_stale_and_keeps_data(self, status_plugin):
-        from llm.plugin import LLM
+    def test_stale_cache_with_failing_refresh_is_marked_stale_and_keeps_data(self, status):
+        status.pages.snapshots = {CLAUDE: green_snapshot(0.0)}
+        status.now = status_monitor.STALE_AFTER + 1  # past the staleness floor
+        status.pages.last_fetch = {}  # clear the 30s floor
+        status.fetch_error = statuspage.FetchError("unreachable")
 
-        status_plugin._status_tool_payload = LLM._status_tool_payload.__get__(status_plugin)
-        status_plugin._status_read_cache = {CLAUDE: green_snapshot(0.0)}
-        status_plugin._now = status_plugin._STATUS_STALE_AFTER + 1  # past the staleness floor
-        status_plugin._status_last_fetch = {}  # clear the 30s floor
-        status_plugin._fake_error = statuspage.FetchError("unreachable")
-
-        payload = status_plugin._status_tool_payload()
+        payload = status.pages.payload()
 
         service = payload["services"][0]
         assert service["stale"] is True
@@ -411,184 +381,165 @@ def history_entry(entry_id="inc1") -> statuspage.HistoryEntry:
 
 
 class TestStatusHistoryPayload:
-    """_status_history_payload: lazy fetch, TTL cache, failure-tolerant,
-    never touches _status_state or _status_read_cache."""
+    """history(): lazy fetch, TTL cache, failure-tolerant,
+    never touches the announcer's state or the page cache."""
 
-    def _bind(self, status_plugin):
-        from llm.plugin import LLM
+    def test_cache_hit_inside_ttl_does_not_refetch(self, status, mocker):
+        fetch = mocker.patch("llm.status_monitor.statuspage.fetch_incidents")
+        status.pages.history_cache = {CLAUDE: (history_entry(),)}
+        status.pages.history_at = {CLAUDE: 1000.0}
+        status.now = 1000.0 + status_monitor.HISTORY_TTL - 1
 
-        status_plugin._status_history_payload = LLM._status_history_payload.__get__(status_plugin)
-        return status_plugin
-
-    def test_cache_hit_inside_ttl_does_not_refetch(self, status_plugin, mocker):
-        plugin = self._bind(status_plugin)
-        fetch = mocker.patch("llm.plugin.statuspage.fetch_incidents")
-        plugin._status_history_cache = {CLAUDE: (history_entry(),)}
-        plugin._status_history_at = {CLAUDE: 1000.0}
-        plugin._now = 1000.0 + plugin._STATUS_HISTORY_TTL - 1
-
-        result = plugin._status_history_payload(CLAUDE)
+        result = status.pages.history(CLAUDE)
 
         fetch.assert_not_called()
         assert result[0]["name"] == "Elevated error rates on Claude Opus 4.5"
 
-    def test_expiry_refetches(self, status_plugin, mocker):
-        plugin = self._bind(status_plugin)
+    def test_expiry_refetches(self, status, mocker):
         fake_result = mocker.Mock(payload={"page": {}, "incidents": []})
-        fetch = mocker.patch("llm.plugin.statuspage.fetch_incidents", return_value=fake_result)
-        plugin._status_history_cache = {CLAUDE: (history_entry(),)}
-        plugin._status_history_at = {CLAUDE: 1000.0}
-        plugin._now = 1000.0 + plugin._STATUS_HISTORY_TTL + 1
+        fetch = mocker.patch(
+            "llm.status_monitor.statuspage.fetch_incidents", return_value=fake_result
+        )
+        status.pages.history_cache = {CLAUDE: (history_entry(),)}
+        status.pages.history_at = {CLAUDE: 1000.0}
+        status.now = 1000.0 + status_monitor.HISTORY_TTL + 1
 
-        plugin._status_history_payload(CLAUDE)
+        status.pages.history(CLAUDE)
 
         fetch.assert_called_once()
 
-    def test_fetch_failure_returns_stale_cache_without_raising(self, status_plugin, mocker):
-        plugin = self._bind(status_plugin)
+    def test_fetch_failure_returns_stale_cache_without_raising(self, status, mocker):
         mocker.patch(
-            "llm.plugin.statuspage.fetch_incidents", side_effect=statuspage.FetchError("down")
+            "llm.status_monitor.statuspage.fetch_incidents",
+            side_effect=statuspage.FetchError("down"),
         )
-        plugin._status_history_cache = {CLAUDE: (history_entry(),)}
-        plugin._status_history_at = {CLAUDE: 0.0}
-        plugin._now = 1000.0 + plugin._STATUS_HISTORY_TTL + 1
+        status.pages.history_cache = {CLAUDE: (history_entry(),)}
+        status.pages.history_at = {CLAUDE: 0.0}
+        status.now = 1000.0 + status_monitor.HISTORY_TTL + 1
 
-        result = plugin._status_history_payload(CLAUDE)
+        result = status.pages.history(CLAUDE)
 
         assert result[0]["name"] == "Elevated error rates on Claude Opus 4.5"
 
-    def test_invalid_payload_on_fetch_is_swallowed_like_any_other_failure(
-        self, status_plugin, mocker
-    ):
-        plugin = self._bind(status_plugin)
+    def test_invalid_payload_on_fetch_is_swallowed_like_any_other_failure(self, status, mocker):
         fake_result = mocker.Mock(payload={"not": "a valid history payload"})
-        mocker.patch("llm.plugin.statuspage.fetch_incidents", return_value=fake_result)
-        plugin._status_history_cache = {}
-        plugin._status_history_at = {}
-        plugin._now = 1000.0
+        mocker.patch("llm.status_monitor.statuspage.fetch_incidents", return_value=fake_result)
+        status.pages.history_cache = {}
+        status.pages.history_at = {}
+        status.now = 1000.0
 
-        result = plugin._status_history_payload(CLAUDE)
+        result = status.pages.history(CLAUDE)
 
         assert result == []
 
-    def test_does_not_touch_status_state_or_read_cache(self, status_plugin, mocker):
-        plugin = self._bind(status_plugin)
+    def test_does_not_touch_status_state_or_read_cache(self, status, mocker):
         fake_result = mocker.Mock(payload={"page": {}, "incidents": []})
-        mocker.patch("llm.plugin.statuspage.fetch_incidents", return_value=fake_result)
+        mocker.patch("llm.status_monitor.statuspage.fetch_incidents", return_value=fake_result)
         # Shallow copies, not the same object: a per-source rewrite
-        # (`self._status_state[source] = ...`) replaces a value at an
+        # (`state[source] = ...`) replaces a value at an
         # existing key rather than replacing the dict, so an identity check
         # on the outer dict cannot see it.
-        before_state = dict(plugin._status_state)
-        before_read_cache = dict(plugin._status_read_cache)
-        plugin._status_history_cache = {}
-        plugin._status_history_at = {}
-        plugin._now = 1000.0
+        before_state = dict(status.announcer.state)
+        before_read_cache = dict(status.pages.snapshots)
+        status.pages.history_cache = {}
+        status.pages.history_at = {}
+        status.now = 1000.0
 
-        plugin._status_history_payload(CLAUDE)
+        status.pages.history(CLAUDE)
 
-        assert plugin._status_state == before_state
-        assert plugin._status_read_cache == before_read_cache
+        assert status.announcer.state == before_state
+        assert status.pages.snapshots == before_read_cache
 
     def test_failure_stamps_backoff_and_a_second_immediate_call_does_not_refetch(
-        self, status_plugin, mocker
+        self, status, mocker
     ):
         """Without this, three 'when did it last go down' questions during an
         outage each pay a 30s-timeout fetch while holding an executor permit."""
-        plugin = self._bind(status_plugin)
         fetch = mocker.patch(
-            "llm.plugin.statuspage.fetch_incidents", side_effect=statuspage.FetchError("down")
+            "llm.status_monitor.statuspage.fetch_incidents",
+            side_effect=statuspage.FetchError("down"),
         )
-        plugin._status_history_cache = {}
-        plugin._status_history_at = {}
-        plugin._status_history_failed_at = {}
-        plugin._now = 1000.0
+        status.pages.history_cache = {}
+        status.pages.history_at = {}
+        status.pages.history_failed_at = {}
+        status.now = 1000.0
 
-        first = plugin._status_history_payload(CLAUDE)
+        first = status.pages.history(CLAUDE)
         assert first == []
-        assert plugin._status_history_failed_at[CLAUDE] == 1000.0
+        assert status.pages.history_failed_at[CLAUDE] == 1000.0
         fetch.assert_called_once()
 
-        plugin._now = 1000.0 + plugin._STATUS_HISTORY_RETRY - 1
-        second = plugin._status_history_payload(CLAUDE)
+        status.now = 1000.0 + status_monitor.HISTORY_RETRY - 1
+        second = status.pages.history(CLAUDE)
 
         # Still just the one call: the backoff window has not elapsed.
         fetch.assert_called_once()
         assert second == []
 
-    def test_backoff_still_serves_the_last_history_read(self, status_plugin, mocker):
+    def test_backoff_still_serves_the_last_history_read(self, status, mocker):
         """During the retry backoff the bot falls back to the cached history."""
-        plugin = self._bind(status_plugin)
-        fetch = mocker.patch("llm.plugin.statuspage.fetch_incidents")
-        plugin._status_history_cache = {CLAUDE: (history_entry(),)}
-        plugin._status_history_at = {CLAUDE: 0.0}
-        plugin._now = 1000.0 + plugin._STATUS_HISTORY_TTL + 1
-        plugin._status_history_failed_at = {CLAUDE: plugin._now - 1}
+        fetch = mocker.patch("llm.status_monitor.statuspage.fetch_incidents")
+        status.pages.history_cache = {CLAUDE: (history_entry(),)}
+        status.pages.history_at = {CLAUDE: 0.0}
+        status.now = 1000.0 + status_monitor.HISTORY_TTL + 1
+        status.pages.history_failed_at = {CLAUDE: status.now - 1}
 
-        result = plugin._status_history_payload(CLAUDE)
+        result = status.pages.history(CLAUDE)
 
         fetch.assert_not_called()
         assert result[0]["name"] == "Elevated error rates on Claude Opus 4.5"
 
-    def test_retries_after_the_backoff_window_elapses(self, status_plugin, mocker):
-        plugin = self._bind(status_plugin)
+    def test_retries_after_the_backoff_window_elapses(self, status, mocker):
         fetch = mocker.patch(
-            "llm.plugin.statuspage.fetch_incidents", side_effect=statuspage.FetchError("down")
+            "llm.status_monitor.statuspage.fetch_incidents",
+            side_effect=statuspage.FetchError("down"),
         )
-        plugin._status_history_cache = {}
-        plugin._status_history_at = {}
-        plugin._status_history_failed_at = {}
-        plugin._now = 1000.0
+        status.pages.history_cache = {}
+        status.pages.history_at = {}
+        status.pages.history_failed_at = {}
+        status.now = 1000.0
 
-        plugin._status_history_payload(CLAUDE)
+        status.pages.history(CLAUDE)
         fetch.assert_called_once()
 
-        plugin._now = 1000.0 + plugin._STATUS_HISTORY_RETRY + 1
-        plugin._status_history_payload(CLAUDE)
+        status.now = 1000.0 + status_monitor.HISTORY_RETRY + 1
+        status.pages.history(CLAUDE)
 
         assert fetch.call_count == 2
 
-    def test_success_clears_the_failure_stamp(self, status_plugin, mocker):
-        plugin = self._bind(status_plugin)
+    def test_success_clears_the_failure_stamp(self, status, mocker):
         fake_result = mocker.Mock(payload={"page": {}, "incidents": []})
-        mocker.patch("llm.plugin.statuspage.fetch_incidents", return_value=fake_result)
-        plugin._status_history_cache = {}
-        plugin._status_history_at = {}
+        mocker.patch("llm.status_monitor.statuspage.fetch_incidents", return_value=fake_result)
+        status.pages.history_cache = {}
+        status.pages.history_at = {}
         # Past the backoff window (retry=120), or this call would itself be
         # skipped as still-backing-off and never reach the fetch.
-        plugin._status_history_failed_at = {CLAUDE: 1000.0 - plugin._STATUS_HISTORY_RETRY - 1}
-        plugin._now = 1000.0
+        status.pages.history_failed_at = {CLAUDE: 1000.0 - status_monitor.HISTORY_RETRY - 1}
+        status.now = 1000.0
 
-        plugin._status_history_payload(CLAUDE)
+        status.pages.history(CLAUDE)
 
-        assert plugin._status_history_failed_at[CLAUDE] == 0.0
+        assert status.pages.history_failed_at[CLAUDE] == 0.0
 
 
 class TestStatusToolPayloadIncludeHistory:
-    def test_include_history_false_has_no_recent_incidents_key(self, status_plugin):
-        from llm.plugin import LLM
+    def test_include_history_false_has_no_recent_incidents_key(self, status):
+        status.pages.snapshots = {CLAUDE: green_snapshot(1000.0)}
+        status.now = 1000.0
 
-        status_plugin._status_tool_payload = LLM._status_tool_payload.__get__(status_plugin)
-        status_plugin._status_read_cache = {CLAUDE: green_snapshot(1000.0)}
-        status_plugin._now = 1000.0
-
-        payload = status_plugin._status_tool_payload(include_history=False)
+        payload = status.pages.payload(include_history=False)
 
         service = payload["services"][0]
         assert "recent_incidents" not in service
         assert service["indicator"] == "none"
 
-    def test_include_history_true_includes_recent_incidents(self, status_plugin, mocker):
-        from llm.plugin import LLM
+    def test_include_history_true_includes_recent_incidents(self, status, mocker):
+        status.pages.snapshots = {CLAUDE: green_snapshot(1000.0)}
+        status.now = 1000.0
+        status.pages.history_cache = {CLAUDE: (history_entry(),)}
+        status.pages.history_at = {CLAUDE: 1000.0}
 
-        status_plugin._status_tool_payload = LLM._status_tool_payload.__get__(status_plugin)
-        status_plugin._status_history_payload = LLM._status_history_payload.__get__(status_plugin)
-        status_plugin._status_read_cache = {CLAUDE: green_snapshot(1000.0)}
-        status_plugin._now = 1000.0
-        status_plugin._status_history_cache = {CLAUDE: (history_entry(),)}
-        status_plugin._status_history_at = {CLAUDE: 1000.0}
-
-        payload = status_plugin._status_tool_payload(include_history=True)
+        payload = status.pages.payload(include_history=True)
 
         service = payload["services"][0]
         assert "recent_incidents" in service
@@ -597,27 +548,23 @@ class TestStatusToolPayloadIncludeHistory:
 
 
 class TestAggregatePayload:
-    def test_every_entry_is_identified_by_configured_host(self, status_plugin):
+    def test_every_entry_is_identified_by_configured_host(self, status):
         """page_name is third-party and absent before a first successful fetch;
         the configured host is operator truth and always present."""
-        plugin = status_plugin
-        plugin._registry["statusPageUrls"] = [CLAUDE, GITHUB]
-        plugin._status_tool_payload = LLM._status_tool_payload.__get__(plugin)
-        plugin._status_read_cache = {CLAUDE: green_snapshot(plugin._now)}
+        status.registry["statusPageUrls"] = [CLAUDE, GITHUB]
+        status.pages.snapshots = {CLAUDE: green_snapshot(status.now)}
 
-        payload = plugin._status_tool_payload()
+        payload = status.pages.payload()
 
         hosts = [e["source"] for e in payload["services"]]
         assert hosts == ["status.claude.com", "www.githubstatus.com"]
 
-    def test_partial_failure_still_answers_for_the_healthy_source(self, status_plugin):
-        plugin = status_plugin
-        plugin._registry["statusPageUrls"] = [CLAUDE, GITHUB]
-        plugin._status_tool_payload = LLM._status_tool_payload.__get__(plugin)
-        plugin._status_read_cache = {CLAUDE: green_snapshot(plugin._now)}
-        plugin._fake_error = statuspage.FetchError("unreachable")
+    def test_partial_failure_still_answers_for_the_healthy_source(self, status):
+        status.registry["statusPageUrls"] = [CLAUDE, GITHUB]
+        status.pages.snapshots = {CLAUDE: green_snapshot(status.now)}
+        status.fetch_error = statuspage.FetchError("unreachable")
 
-        payload = plugin._status_tool_payload()
+        payload = status.pages.payload()
 
         claude, github = payload["services"]
         assert claude["indicator"] == "none"
@@ -625,108 +572,96 @@ class TestAggregatePayload:
         assert "error" in github
         assert "error" not in payload, "a partial failure is not a tool failure"
 
-    def test_total_failure_sets_a_top_level_error(self, status_plugin):
+    def test_total_failure_sets_a_top_level_error(self, status):
         """service.py:5557 treats any top-level dict without "error" as a
         successful tool call, so an all-failed services list would be recorded
         as success."""
-        plugin = status_plugin
-        plugin._registry["statusPageUrls"] = [CLAUDE, GITHUB]
-        plugin._status_tool_payload = LLM._status_tool_payload.__get__(plugin)
-        plugin._status_read_cache = {}
-        plugin._status_fetch_now = lambda source, deadline=None: None
+        status.registry["statusPageUrls"] = [CLAUDE, GITHUB]
+        status.pages.snapshots = {}
+        status.pages.refresh = lambda source, deadline=None: None
 
-        payload = plugin._status_tool_payload()
+        payload = status.pages.payload()
 
         assert "error" in payload
         assert all("error" in e for e in payload["services"])
 
-    def test_no_configured_sources_is_an_error(self, status_plugin):
-        plugin = status_plugin
-        plugin._registry["statusPageUrls"] = []
-        plugin._status_tool_payload = LLM._status_tool_payload.__get__(plugin)
-        assert "error" in plugin._status_tool_payload()
+    def test_no_configured_sources_is_an_error(self, status):
+        status.registry["statusPageUrls"] = []
+        assert "error" in status.pages.payload()
 
-    def test_the_untrusted_note_appears_once_not_per_service(self, status_plugin):
-        plugin = status_plugin
-        plugin._registry["statusPageUrls"] = [CLAUDE, GITHUB]
-        plugin._status_tool_payload = LLM._status_tool_payload.__get__(plugin)
-        plugin._status_read_cache = {
-            CLAUDE: green_snapshot(plugin._now),
-            GITHUB: green_snapshot(plugin._now),
+    def test_the_untrusted_note_appears_once_not_per_service(self, status):
+        status.registry["statusPageUrls"] = [CLAUDE, GITHUB]
+        status.pages.snapshots = {
+            CLAUDE: green_snapshot(status.now),
+            GITHUB: green_snapshot(status.now),
         }
 
-        payload = plugin._status_tool_payload()
+        payload = status.pages.payload()
 
         assert payload["note"]
         assert all("note" not in e for e in payload["services"])
 
-    def test_snapshot_age_is_never_negative_for_a_source_refreshed_mid_fanout(self, status_plugin):
+    def test_snapshot_age_is_never_negative_for_a_source_refreshed_mid_fanout(self, status):
         """A cold source's own fetch can burn real time before its snapshot
         lands. If `now` were captured once before the whole fan-out (the
         prior bug), that source's fetched_at would land after the captured
         `now` and snapshot_age_sec would go negative."""
-        plugin = status_plugin
-        plugin._registry["statusPageUrls"] = [CLAUDE]
-        plugin._status_tool_payload = LLM._status_tool_payload.__get__(plugin)
-        plugin._status_fetch_now = LLM._status_fetch_now.__get__(plugin)
-        plugin._status_read_cache = {}
-        plugin._status_last_fetch = {}
+        status.registry["statusPageUrls"] = [CLAUDE]
+        status.pages.snapshots = {}
+        status.pages.last_fetch = {}
 
-        real_fetch_snapshot = plugin._status_fetch_snapshot  # fixture's fake_fetch
+        real_fetch_snapshot = status.pages.fetch  # fixture's fake_fetch
 
-        def slow_fetch(source, *, timeout_cap=None):
-            plugin._now += 20  # the clock moves while this source's fetch is "in flight"
-            return real_fetch_snapshot(source, timeout_cap=timeout_cap)
+        def slow_fetch(source, *, deadline=None):
+            status.now += 20  # the clock moves while this source's fetch is "in flight"
+            return real_fetch_snapshot(source, deadline=deadline)
 
-        plugin._status_fetch_snapshot = slow_fetch
+        status.pages.fetch = slow_fetch
 
-        payload = plugin._status_tool_payload()
+        payload = status.pages.payload()
 
         assert payload["services"][0]["snapshot_age_sec"] >= 0
 
 
 class TestToolBudget:
-    def test_a_slow_source_returns_stale_rather_than_blocking(self, status_plugin):
-        plugin = status_plugin
-        plugin._registry["statusPageUrls"] = [CLAUDE, GITHUB]
-        plugin._status_tool_payload = LLM._status_tool_payload.__get__(plugin)
-        plugin._status_read_cache = {
+    def test_a_slow_source_returns_stale_rather_than_blocking(self, status):
+        status.registry["statusPageUrls"] = [CLAUDE, GITHUB]
+        status.pages.snapshots = {
             CLAUDE: green_snapshot(0.0),  # ancient, forces a refresh
             GITHUB: green_snapshot(0.0),
         }
-        plugin._now = 100000.0
+        status.now = 100000.0
 
-        def slow(source, *, timeout_cap=None):
-            plugin._fetch_sources.append(source)
-            plugin._mono += 19.0
-            return green_snapshot(plugin._now)
+        def slow(source, *, deadline=None):
+            status.fetched.append(source)
+            status.mono += 19.0
+            return green_snapshot(status.now)
 
-        plugin._status_fetch_snapshot = slow
-        payload = plugin._status_tool_payload()
+        status.pages.fetch = slow
+        payload = status.pages.payload()
 
-        assert plugin._fetch_sources == [CLAUDE], "second refresh must be skipped"
+        assert status.fetched == [CLAUDE], "second refresh must be skipped"
         github = payload["services"][1]
         assert github["stale"] is True
         assert "error" in github
 
-    def test_history_is_skipped_for_sources_past_the_budget(self, status_plugin, mocker):
+    def test_history_is_skipped_for_sources_past_the_budget(self, status, mocker):
         """223 KB per source, sequentially, inside the asking request's permit."""
-        plugin = status_plugin
-        plugin._registry["statusPageUrls"] = [CLAUDE, GITHUB]
-        plugin._status_tool_payload = LLM._status_tool_payload.__get__(plugin)
-        plugin._status_history_payload = LLM._status_history_payload.__get__(plugin)
-        plugin._status_read_cache = {
-            CLAUDE: green_snapshot(plugin._now),
-            GITHUB: green_snapshot(plugin._now),
+        status.registry["statusPageUrls"] = [CLAUDE, GITHUB]
+        status.pages.snapshots = {
+            CLAUDE: green_snapshot(status.now),
+            GITHUB: green_snapshot(status.now),
         }
 
         def slow_history(source, **kwargs):
-            plugin._mono += 19.0  # burns almost the whole 20s call budget
+            status.mono += 19.0  # burns almost the whole 20s call budget
             raise statuspage.FetchError("too slow")
 
-        fetch = mocker.patch("llm.plugin.statuspage.fetch_incidents", side_effect=slow_history)
+        fetch = mocker.patch(
+            "llm.status_monitor.statuspage.fetch_incidents", side_effect=slow_history
+        )
 
-        payload = plugin._status_tool_payload(include_history=True)
+        payload = status.pages.payload(include_history=True)
 
         assert fetch.call_count == 1, "GitHub's history must not be attempted"
         assert payload["services"][0]["recent_incidents"] == []
@@ -810,109 +745,98 @@ class TestDescriptionInjection:
 
 
 class TestServiceSelection:
-    def _plugin(self, status_plugin):
-        p = status_plugin
-        p._registry["statusPageUrls"] = [
+    @pytest.fixture(autouse=True)
+    def _two_pages(self, status):
+        status.registry["statusPageUrls"] = [
             "Claude=https://status.claude.com",
             "CF=https://www.cloudflarestatus.com",
         ]
-        p._status_tool_payload = LLM._status_tool_payload.__get__(p)
-        return p
 
-    def test_omitted_service_returns_every_polled_source(self, status_plugin):
-        plugin = self._plugin(status_plugin)
-        plugin._status_read_cache = {
-            "https://status.claude.com": green_snapshot(plugin._now),
-            "https://www.cloudflarestatus.com": green_snapshot(plugin._now),
+    def test_omitted_service_returns_every_polled_source(self, status):
+        status.pages.snapshots = {
+            "https://status.claude.com": green_snapshot(status.now),
+            "https://www.cloudflarestatus.com": green_snapshot(status.now),
         }
-        payload = plugin._status_tool_payload()
+        payload = status.pages.payload()
         assert [e["source"] for e in payload["services"]] == [
             "status.claude.com",
             "www.cloudflarestatus.com",
         ]
 
-    def test_named_polled_page_returns_only_that_one(self, status_plugin):
-        plugin = self._plugin(status_plugin)
-        plugin._status_read_cache = {"https://status.claude.com": green_snapshot(plugin._now)}
-        payload = plugin._status_tool_payload(service="Claude")
+    def test_named_polled_page_returns_only_that_one(self, status):
+        status.pages.snapshots = {"https://status.claude.com": green_snapshot(status.now)}
+        payload = status.pages.payload(service="Claude")
         assert len(payload["services"]) == 1
         assert payload["services"][0]["source"] == "status.claude.com"
 
-    def test_named_polled_page_is_read_from_the_poller_cache(self, status_plugin):
+    def test_named_polled_page_is_read_from_the_poller_cache(self, status):
         """A source with a fresh read cache is answered from that cache."""
-        plugin = self._plugin(status_plugin)
-        plugin._status_read_cache = {"https://status.claude.com": green_snapshot(plugin._now)}
-        plugin._status_tool_payload(service="Claude")
-        assert plugin._fetch_calls == 0, "a fresh polled cache must not be fetched"
+        status.pages.snapshots = {"https://status.claude.com": green_snapshot(status.now)}
+        status.pages.payload(service="Claude")
+        assert len(status.fetched) == 0, "a fresh polled cache must not be fetched"
 
-    def test_unresolvable_service_errors_but_still_returns_polled_data(self, status_plugin):
+    def test_unresolvable_service_errors_but_still_returns_polled_data(self, status):
         """service.py records any dict without "error" as a SUCCESSFUL tool
         call, so a bare note would let the model summarise unrelated healthy
         services as the requested one's state."""
-        plugin = self._plugin(status_plugin)
-        plugin._status_read_cache = {"https://status.claude.com": green_snapshot(plugin._now)}
-        payload = plugin._status_tool_payload(service="Nope")
+        status.pages.snapshots = {"https://status.claude.com": green_snapshot(status.now)}
+        payload = status.pages.payload(service="Nope")
         assert "error" in payload
         assert "Nope" in payload["error"]
         assert payload["services"], "polled data should still ride along"
 
-    def test_service_resolution_uses_the_frozen_mapping_when_given(self, status_plugin):
+    def test_service_resolution_uses_the_frozen_mapping_when_given(self, status):
         """The enum and the dispatcher must be one snapshot; config changing
         mid-completion must not reroute an already-issued call."""
-        plugin = self._plugin(status_plugin)
         frozen = {"CF": "https://www.cloudflarestatus.com"}
-        plugin._registry["statusPageUrls"] = ["CF=https://other.example.com"]
-        payload = plugin._status_tool_payload(service="CF", pages=frozen)
+        status.registry["statusPageUrls"] = ["CF=https://other.example.com"]
+        payload = status.pages.payload(service="CF", pages=frozen)
         assert payload["services"][0]["source"] == "www.cloudflarestatus.com"
 
-    def test_named_page_fetch_failure_sets_top_level_error(self, status_plugin):
+    def test_named_page_fetch_failure_sets_top_level_error(self, status):
         """service.py records any dict without "error" as a SUCCESSFUL tool
         call, so the single-page branch that stops the model narrating a dead
         page as answered needs its own guard, not just the unresolvable-name
         branch's."""
-        plugin = self._plugin(status_plugin)
-        plugin._fake_error = statuspage.FetchError("boom")
-        payload = plugin._status_tool_payload(service="CF")
+        status.fetch_error = statuspage.FetchError("boom")
+        payload = status.pages.payload(service="CF")
         assert "error" in payload
         assert "error" in payload["services"][0]
 
-    def test_named_polled_page_stale_cache_sets_top_level_error(self, status_plugin):
-        plugin = self._plugin(status_plugin)
-        plugin._status_read_cache = {"https://status.claude.com": green_snapshot(0.0)}
-        plugin._now = plugin._STATUS_STALE_AFTER + 1  # past the staleness floor
-        plugin._status_last_fetch = {}  # clear the 30s fetch floor
-        plugin._fake_error = statuspage.FetchError("boom")  # refresh attempt fails
+    def test_named_polled_page_stale_cache_sets_top_level_error(self, status):
+        status.pages.snapshots = {"https://status.claude.com": green_snapshot(0.0)}
+        status.now = status_monitor.STALE_AFTER + 1  # past the staleness floor
+        status.pages.last_fetch = {}  # clear the 30s fetch floor
+        status.fetch_error = statuspage.FetchError("boom")  # refresh attempt fails
 
-        payload = plugin._status_tool_payload(service="Claude")
+        payload = status.pages.payload(service="Claude")
 
         assert payload["services"][0]["stale"] is True
         assert "error" in payload
 
-    def test_unresolvable_service_appends_to_an_unreadable_aggregate_error(self, status_plugin):
+    def test_unresolvable_service_appends_to_an_unreadable_aggregate_error(self, status):
         """When every polled page is unreadable, the aggregate already set
         its own diagnostic ("No configured status page could be read.").
         `payload["services"]` is still truthy (a list of all-error entries),
         so the unresolved-name branch must append its message rather than
         overwrite — overwriting would claim "the services listed are the
         ones that are", which is false: none of them are. [Finding 3]"""
-        plugin = self._plugin(status_plugin)
         # One page: the fake's error is one-shot, so it can fail only one.
-        plugin._registry["statusPageUrls"] = ["Claude=https://status.claude.com"]
-        plugin._fake_error = statuspage.FetchError("boom")
-        payload = plugin._status_tool_payload(service="Nope")
+        status.registry["statusPageUrls"] = ["Claude=https://status.claude.com"]
+        status.fetch_error = statuspage.FetchError("boom")
+        payload = status.pages.payload(service="Nope")
         assert "Nope" in payload["error"]
         assert "No configured status page could be read." in payload["error"], (
             "the aggregate's own diagnostic must survive, not be overwritten"
         )
         assert "services listed are the ones that are" not in payload["error"]
 
-    def test_unresolvable_service_with_no_polled_sources_does_not_claim_a_list(self, status_plugin):
+    def test_unresolvable_service_with_no_polled_sources_does_not_claim_a_list(self, status):
         """statusPageUrls emptied between the schema build and the dispatch.
         The aggregate recursion then returns no "services" key at all, so the
         "the services listed are the ones that are" phrasing must not be
         glued on beside a list that doesn't exist."""
-        plugin = self._plugin(status_plugin)
-        plugin._registry["statusPageUrls"] = []
-        payload = plugin._status_tool_payload(service="Nope")
+        status.registry["statusPageUrls"] = []
+        payload = status.pages.payload(service="Nope")
         assert "services" not in payload
         assert "services listed" not in payload["error"]

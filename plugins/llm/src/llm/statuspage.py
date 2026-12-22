@@ -686,7 +686,7 @@ def incident_url(page_url: str, incident_id: str) -> str:
     operator-configured ``page_url`` and never quoted from the payload. Only
     the path segment comes from third-party data, and only through
     ``INCIDENT_ID_RE``; the host stays whatever the operator configured, which
-    is what keeps ``_status_rewrite_ok``'s host check meaningful.
+    is what keeps ``status_monitor.rewrite_ok``'s host check meaningful.
     """
     base = page_url.rstrip("/")
     if not base or not INCIDENT_ID_RE.match(incident_id):
