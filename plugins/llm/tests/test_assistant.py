@@ -1837,7 +1837,7 @@ class TestMetaCompletion:
         from llm.service import AssistantResult, Spend
 
         mocker.patch.object(
-            service.plugin, "_status_named_pages", side_effect=RuntimeError("bad config")
+            service.plugin.status_pages, "named", side_effect=RuntimeError("bad config")
         )
 
         result = service.assistant_completion(

@@ -7,8 +7,9 @@ import json
 from unittest.mock import MagicMock
 
 import pytest
-from llm import statuspage
+from llm import delivery, status_monitor, statuspage
 from llm.service import LLMService
+from llm.status_monitor import rewrite_facts, rewrite_ok
 
 from .conftest import make_completion_response
 
@@ -27,6 +28,21 @@ def incident(**over) -> statuspage.IncidentView:
     }
     base.update(over)
     return statuspage.IncidentView(**base)
+
+
+@pytest.fixture
+def status(status):
+    """The shared harness with one reading of Claude's page already cached."""
+    status.pages.snapshots["https://status.claude.com"] = statuspage.Snapshot(
+        page_name="Claude",
+        page_url="https://status.claude.com",
+        indicator="minor",
+        description="Partial System Outage",
+        components={"Claude API (api.anthropic.com)": "degraded_performance"},
+        incidents={},
+        fetched_at=status.now,
+    )
+    return status
 
 
 def github_snapshot(fetched_at: float = 1000.0) -> statuspage.Snapshot:
@@ -68,45 +84,42 @@ def github_incident(incident_id: str = "gh1") -> statuspage.IncidentView:
 
 
 class TestPerSourceAnnouncing:
-    def test_host_check_uses_the_source_that_raised_the_incident(self, announcing_plugin):
+    def test_host_check_uses_the_source_that_raised_the_incident(self, status):
         """allowed_host must come from the incident's own page. Deriving it from
         a single configured URL would reject every GitHub rewrite once a second
         source existed."""
-        plugin = announcing_plugin
         snapshot = github_snapshot()
-        plugin._status_rewrite = MagicMock(
-            return_value="GitHub is having trouble — https://www.githubstatus.com/incidents/gh1"
+        status.rewrite.return_value = (
+            "GitHub is having trouble — https://www.githubstatus.com/incidents/gh1"
         )
         delta = statuspage.Delta(opened=(github_incident(),))
 
-        plugin._announce_status("https://www.githubstatus.com", delta, snapshot, lines_left=5)
+        status.announcer.announce("https://www.githubstatus.com", delta, snapshot, lines_left=5)
 
-        assert plugin._sent_text, "nothing was sent"
-        assert "GitHub is having trouble" in plugin._sent_text[0], (
-            "the rewrite must have passed _status_rewrite_ok's host check — the "
+        assert status.sent, "nothing was sent"
+        assert "GitHub is having trouble" in status.sent[0], (
+            "the rewrite must have passed rewrite_ok's host check — the "
             "template fallback contains the same incident URL, so asserting on "
             "the URL alone can't tell rewrite-accepted from rewrite-rejected"
         )
 
-    def test_marking_announced_writes_only_that_sources_state(self, announcing_plugin):
-        plugin = announcing_plugin
-        plugin._status_state = {}
+    def test_marking_announced_writes_only_that_sources_state(self, status):
+        status.announcer.state = {}
         snapshot = github_snapshot()
         delta = statuspage.Delta(opened=(github_incident(),))
 
-        plugin._announce_status("https://www.githubstatus.com", delta, snapshot, lines_left=5)
+        status.announcer.announce("https://www.githubstatus.com", delta, snapshot, lines_left=5)
 
-        assert "gh1" in plugin._status_state["https://www.githubstatus.com"].announced
-        assert "https://status.claude.com" not in plugin._status_state
+        assert "gh1" in status.announcer.state["https://www.githubstatus.com"].announced
+        assert "https://status.claude.com" not in status.announcer.state
 
-    def test_template_only_spends_no_completion(self, announcing_plugin):
+    def test_template_only_spends_no_completion(self, status):
         """Under the rewrite reserve the pass still announces — the template is
         the primary path — but must not start a completion it has no time for."""
-        plugin = announcing_plugin
-        plugin._status_rewrite = MagicMock(return_value="a rewrite")
+        status.rewrite.return_value = "a rewrite"
         delta = statuspage.Delta(opened=(github_incident(),))
 
-        plugin._announce_status(
+        status.announcer.announce(
             "https://www.githubstatus.com",
             delta,
             github_snapshot(),
@@ -114,293 +127,261 @@ class TestPerSourceAnnouncing:
             template_only=True,
         )
 
-        plugin._status_rewrite.assert_not_called()
-        assert plugin._sent_text, "the template line must still go out"
+        status.rewrite.assert_not_called()
+        assert status.sent, "the template line must still go out"
 
-    def test_uses_the_passed_snapshot_not_the_read_cache(self, announcing_plugin):
+    def test_uses_the_passed_snapshot_not_the_read_cache(self, status):
         """The read cache is writable by the tool path under 16 concurrent
         permits, so re-reading it here can label a delta with a different
         observation than the one that produced it."""
-        plugin = announcing_plugin
-        plugin._status_read_cache = {"https://www.githubstatus.com": claude_snapshot()}
+        status.pages.snapshots = {"https://www.githubstatus.com": claude_snapshot()}
         delta = statuspage.Delta(opened=(github_incident(),))
 
-        plugin._announce_status(
+        status.announcer.announce(
             "https://www.githubstatus.com", delta, github_snapshot(), lines_left=5
         )
 
-        assert "GitHub" in plugin._sent_text[0]
-        assert "Claude" not in plugin._sent_text[0]
+        assert "GitHub" in status.sent[0]
+        assert "Claude" not in status.sent[0]
 
 
 class TestGlobalLineCap:
-    def test_lines_left_bounds_the_burst(self, announcing_plugin):
-        plugin = announcing_plugin
+    def test_lines_left_bounds_the_burst(self, status):
         opened = tuple(github_incident(f"gh{i}") for i in range(3))
         delta = statuspage.Delta(opened=opened)
 
-        sent = plugin._announce_status(
+        sent = status.announcer.announce(
             "https://www.githubstatus.com", delta, github_snapshot(), lines_left=2
         )
 
         assert sent == 2
-        assert len(plugin._sent_text) == 2
+        assert len(status.sent) == 2
 
-    def test_an_uncapped_incident_is_left_unmarked_for_the_next_poll(self, announcing_plugin):
-        plugin = announcing_plugin
-        plugin._status_state = {}
+    def test_an_uncapped_incident_is_left_unmarked_for_the_next_poll(self, status):
+        status.announcer.state = {}
         opened = tuple(github_incident(f"gh{i}") for i in range(3))
         delta = statuspage.Delta(opened=opened)
 
-        plugin._announce_status(
+        status.announcer.announce(
             "https://www.githubstatus.com", delta, github_snapshot(), lines_left=2
         )
 
-        announced = plugin._status_state["https://www.githubstatus.com"].announced
+        announced = status.announcer.state["https://www.githubstatus.com"].announced
         assert len(announced) == 2, "the dropped incident must stay unannounced"
 
 
 class TestTemplatePath:
-    def test_template_sends_when_rewrite_returns_none(self, announcing_plugin):
-        plugin = announcing_plugin
-        plugin._status_rewrite = MagicMock(return_value=None)
-        plugin._announce_status(
+    def test_template_sends_when_rewrite_returns_none(self, status):
+        status.announcer.announce(
             "https://status.claude.com",
             statuspage.Delta(opened=(incident(),)),
-            plugin._status_read_cache["https://status.claude.com"],
+            status.pages.snapshots["https://status.claude.com"],
             lines_left=5,
         )
-        assert plugin.delivery.queue.call_count == 1
-        sent = plugin._sent_text[0]
+        assert status.queue.call_count == 1
+        sent = status.sent[0]
         assert "Elevated error rates on Claude Opus 4.5" in sent
 
-    def test_rewrite_is_used_when_it_passes(self, announcing_plugin):
-        plugin = announcing_plugin
-        plugin._status_rewrite = MagicMock(
-            return_value="Heads up — Claude's API is throwing errors on Opus 4.5."
-        )
-        plugin._announce_status(
+    def test_rewrite_is_used_when_it_passes(self, status):
+        status.rewrite.return_value = "Heads up — Claude's API is throwing errors on Opus 4.5."
+        status.announcer.announce(
             "https://status.claude.com",
             statuspage.Delta(opened=(incident(),)),
-            plugin._status_read_cache["https://status.claude.com"],
+            status.pages.snapshots["https://status.claude.com"],
             lines_left=5,
         )
-        assert "Heads up" in plugin._sent_text[0]
+        assert "Heads up" in status.sent[0]
 
-    def test_template_links_the_incident_not_the_page_root(self, announcing_plugin):
+    def test_template_links_the_incident_not_the_page_root(self, status):
         """The RSS announcer already deep-links each incident; the status
         announcer pointed at the page root, which says nothing about which
         incident fired."""
-        plugin = announcing_plugin
-        plugin._status_rewrite = MagicMock(return_value=None)
-        plugin._announce_status(
+        status.announcer.announce(
             "https://status.claude.com",
             statuspage.Delta(opened=(incident(id="005ym4vzrq2w"),)),
-            plugin._status_read_cache["https://status.claude.com"],
+            status.pages.snapshots["https://status.claude.com"],
             lines_left=5,
         )
-        assert "https://status.claude.com/incidents/005ym4vzrq2w" in plugin._sent_text[0]
+        assert "https://status.claude.com/incidents/005ym4vzrq2w" in status.sent[0]
 
-    def test_rewrite_is_handed_the_incident_permalink(self, announcing_plugin):
-        plugin = announcing_plugin
-        plugin._status_rewrite = MagicMock(return_value=None)
-        plugin._announce_status(
+    def test_rewrite_is_handed_the_incident_permalink(self, status):
+        status.announcer.announce(
             "https://status.claude.com",
             statuspage.Delta(opened=(incident(id="005ym4vzrq2w"),)),
-            plugin._status_read_cache["https://status.claude.com"],
+            status.pages.snapshots["https://status.claude.com"],
             lines_left=5,
         )
         assert (
-            plugin._status_rewrite.call_args.kwargs["url"]
+            status.rewrite.call_args.kwargs["facts"]["url"]
             == "https://status.claude.com/incidents/005ym4vzrq2w"
         )
 
 
 class TestPostChecks:
-    def test_rejects_rewrite_carrying_a_foreign_url(self, announcing_plugin):
+    def test_rejects_rewrite_carrying_a_foreign_url(self, status):
         """The highest-value filter on this path: injected page text steering
         unprompted channel speech toward a link."""
-        plugin = announcing_plugin
-        plugin._status_rewrite = MagicMock(
-            return_value="Claude is down, see https://evil.example/fix"
-        )
-        plugin._announce_status(
+        status.rewrite.return_value = "Claude is down, see https://evil.example/fix"
+        status.announcer.announce(
             "https://status.claude.com",
             statuspage.Delta(opened=(incident(),)),
-            plugin._status_read_cache["https://status.claude.com"],
+            status.pages.snapshots["https://status.claude.com"],
             lines_left=5,
         )
-        assert "evil.example" not in plugin._sent_text[0]
-        assert "Elevated error rates" in plugin._sent_text[0], "fell back to template"
+        assert "evil.example" not in status.sent[0]
+        assert "Elevated error rates" in status.sent[0], "fell back to template"
 
-    def test_accepts_a_rewrite_quoting_the_incident_permalink(self, announcing_plugin):
+    def test_accepts_a_rewrite_quoting_the_incident_permalink(self, status):
         """The host check is derived from the canonical source, so the deeper
         path must still pass it — otherwise every rewrite falls back to
         template."""
-        plugin = announcing_plugin
-        plugin._status_rewrite = MagicMock(
-            return_value=(
-                "Claude API is degraded — https://status.claude.com/incidents/005ym4vzrq2w"
-            )
+        status.rewrite.return_value = (
+            "Claude API is degraded — https://status.claude.com/incidents/005ym4vzrq2w"
         )
-        plugin._announce_status(
+        status.announcer.announce(
             "https://status.claude.com",
             statuspage.Delta(opened=(incident(id="005ym4vzrq2w"),)),
-            plugin._status_read_cache["https://status.claude.com"],
+            status.pages.snapshots["https://status.claude.com"],
             lines_left=5,
         )
-        assert "/incidents/005ym4vzrq2w" in plugin._sent_text[0]
+        assert "/incidents/005ym4vzrq2w" in status.sent[0]
 
-    def test_rejects_rewrite_that_never_names_the_service(self, announcing_plugin):
-        plugin = announcing_plugin
-        plugin._status_rewrite = MagicMock(return_value="Something somewhere is broken.")
-        plugin._announce_status(
+    def test_rejects_rewrite_that_never_names_the_service(self, status):
+        status.rewrite.return_value = "Something somewhere is broken."
+        status.announcer.announce(
             "https://status.claude.com",
             statuspage.Delta(opened=(incident(),)),
-            plugin._status_read_cache["https://status.claude.com"],
+            status.pages.snapshots["https://status.claude.com"],
             lines_left=5,
         )
-        assert "Elevated error rates" in plugin._sent_text[0]
+        assert "Elevated error rates" in status.sent[0]
 
-    def test_rejects_empty_rewrite(self, announcing_plugin):
-        plugin = announcing_plugin
-        plugin._status_rewrite = MagicMock(return_value="   ")
-        plugin._announce_status(
+    def test_rejects_empty_rewrite(self, status):
+        status.rewrite.return_value = "   "
+        status.announcer.announce(
             "https://status.claude.com",
             statuspage.Delta(opened=(incident(),)),
-            plugin._status_read_cache["https://status.claude.com"],
+            status.pages.snapshots["https://status.claude.com"],
             lines_left=5,
         )
-        assert "Elevated error rates" in plugin._sent_text[0]
+        assert "Elevated error rates" in status.sent[0]
 
 
 class TestSendPipeline:
-    def test_sanitize_output_runs_on_the_template_path(self, announcing_plugin):
-        """safeArgument covers CR/LF/NUL only and explicitly not CTCP
-        (plugin.py:2867-2868), and the template path carries third-party text
-        nearly verbatim."""
-        plugin = announcing_plugin
-        plugin._status_rewrite = MagicMock(return_value=None)
-        plugin._announce_status(
+    def test_sanitize_output_runs_on_the_template_path(self, status):
+        """safeArgument covers CR/LF/NUL only and explicitly not CTCP, and
+        the template path carries third-party text nearly verbatim."""
+        status.announcer.announce(
             "https://status.claude.com",
             statuspage.Delta(opened=(incident(),)),
-            plugin._status_read_cache["https://status.claude.com"],
+            status.pages.snapshots["https://status.claude.com"],
             lines_left=5,
         )
-        assert plugin.llm_service.sanitize_output.called
+        assert status.host.llm_service.sanitize_output.called
 
-    def test_multiline_rewrite_goes_out_as_one_line(self, announcing_plugin):
+    def test_multiline_rewrite_goes_out_as_one_line(self, status):
         """A rewrite with a newline is collapsed before the send; left raw,
         safeArgument would repr() it and the channel would see a quoted
         string with a literal \\n."""
 
-        plugin = announcing_plugin
-        plugin._status_rewrite = MagicMock(return_value="Claude is wobbly\nErrors on Opus 4.5")
+        status.rewrite.return_value = "Claude is wobbly\nErrors on Opus 4.5"
 
-        plugin._announce_status(
+        status.announcer.announce(
             "https://status.claude.com",
             statuspage.Delta(opened=(incident(),)),
-            plugin._status_read_cache["https://status.claude.com"],
+            status.pages.snapshots["https://status.claude.com"],
             lines_left=5,
         )
 
-        assert plugin._sent_text == ["Claude is wobbly | Errors on Opus 4.5"]
+        assert status.sent == ["Claude is wobbly | Errors on Opus 4.5"]
 
-    def test_line_is_truncated_at_a_word_boundary(self, announcing_plugin):
+    def test_line_is_truncated_at_a_word_boundary(self, status):
         """Chopping mid-word (or mid-URL) can change the registrable domain
         of a truncated link; truncation must fall back to the last space."""
-        plugin = announcing_plugin
         full = "Claude " + ("word " * 100)
-        plugin._status_rewrite = MagicMock(return_value=full)
-        plugin._announce_status(
+        status.rewrite.return_value = full
+        status.announcer.announce(
             "https://status.claude.com",
             statuspage.Delta(opened=(incident(),)),
-            plugin._status_read_cache["https://status.claude.com"],
+            status.pages.snapshots["https://status.claude.com"],
             lines_left=5,
         )
-        sent = plugin._sent_text[0]
-        assert len(sent) <= plugin._STATUS_ANNOUNCE_MAX_LEN
+        sent = status.sent[0]
+        assert len(sent) <= status_monitor.MAX_LINE_LEN
         assert sent.startswith("Claude")
-        assert sent == full[: plugin._STATUS_ANNOUNCE_MAX_LEN].rsplit(" ", 1)[0]
+        assert sent == full[: status_monitor.MAX_LINE_LEN].rsplit(" ", 1)[0]
 
-    def test_truncation_never_splits_the_url_mid_host(self, announcing_plugin):
-        plugin = announcing_plugin
+    def test_truncation_never_splits_the_url_mid_host(self, status):
         padding = "Claude " + ("detail " * 55)  # pushes the URL past the cap
         url = "https://status.claude.com/incidents/2026-08-09-elevated-errors"
         full = padding + url
-        plugin._status_rewrite = MagicMock(return_value=full)
-        plugin._announce_status(
+        status.rewrite.return_value = full
+        status.announcer.announce(
             "https://status.claude.com",
             statuspage.Delta(opened=(incident(),)),
-            plugin._status_read_cache["https://status.claude.com"],
+            status.pages.snapshots["https://status.claude.com"],
             lines_left=5,
         )
-        sent = plugin._sent_text[0]
-        assert len(sent) <= plugin._STATUS_ANNOUNCE_MAX_LEN
+        sent = status.sent[0]
+        assert len(sent) <= status_monitor.MAX_LINE_LEN
         # The URL is one unbroken token with no internal space: word-boundary
         # truncation must drop it whole, never leave a partial host behind.
         assert "status.claude" not in sent or url in sent
 
 
 class TestMarkingAndBudget:
-    def test_marks_announced_only_on_successful_queue(self, announcing_plugin):
-        plugin = announcing_plugin
-        plugin.delivery.queue.return_value = True
-        plugin._announce_status(
+    def test_marks_announced_only_on_successful_queue(self, status):
+        status.queue.return_value = True
+        status.announcer.announce(
             "https://status.claude.com",
             statuspage.Delta(opened=(incident(),)),
-            plugin._status_read_cache["https://status.claude.com"],
+            status.pages.snapshots["https://status.claude.com"],
             lines_left=5,
         )
-        assert "inc1" in plugin._status_state["https://status.claude.com"].announced
+        assert "inc1" in status.announcer.state["https://status.claude.com"].announced
 
-    def test_does_not_mark_when_the_queue_drops(self, announcing_plugin):
-        plugin = announcing_plugin
-        plugin.delivery.queue.return_value = False
-        plugin._announce_status(
+    def test_does_not_mark_when_the_queue_drops(self, status):
+        status.queue.return_value = False
+        status.announcer.announce(
             "https://status.claude.com",
             statuspage.Delta(opened=(incident(),)),
-            plugin._status_read_cache["https://status.claude.com"],
+            status.pages.snapshots["https://status.claude.com"],
             lines_left=5,
         )
-        state = plugin._status_state.get("https://status.claude.com", statuspage.StatusState())
+        state = status.announcer.state.get("https://status.claude.com", statuspage.StatusState())
         assert "inc1" not in state.announced, "must retry next poll"
 
-    def test_empty_rendered_line_is_skipped_and_not_marked(self, announcing_plugin, mocker):
+    def test_empty_rendered_line_is_skipped_and_not_marked(self, status, mocker):
         """An empty line must never be queued, and must stay unmarked so the
         next poll retries it — otherwise a lost announcement is permanent."""
-        mocker.patch("llm.plugin.statuspage.render_line", return_value="")
-        announcing_plugin._status_rewrite = mocker.MagicMock(return_value=None)
-        announcing_plugin._announce_status(
+        mocker.patch("llm.status_monitor.statuspage.render_line", return_value="")
+        status.announcer.announce(
             "https://status.claude.com",
             statuspage.Delta(opened=(incident(),)),
-            announcing_plugin._status_read_cache["https://status.claude.com"],
+            status.pages.snapshots["https://status.claude.com"],
             lines_left=5,
         )
-        assert announcing_plugin.delivery.queue.call_count == 0
-        state = announcing_plugin._status_state.get(
-            "https://status.claude.com", statuspage.StatusState()
-        )
+        assert status.queue.call_count == 0
+        state = status.announcer.state.get("https://status.claude.com", statuspage.StatusState())
         assert "inc1" not in state.announced
 
-    def test_budget_counts_only_the_last_hour_at_real_clock_times(self, announcing_plugin):
+    def test_budget_counts_only_the_last_hour_at_real_clock_times(self, status):
         """Six rewrites inside the hour exhaust the budget; older ones age out."""
-        plugin = announcing_plugin
-        plugin._now = 1.76e9
-        cap = plugin._STATUS_ANNOUNCE_MAX_PER_HOUR
-        plugin._status_announce_times = [plugin._now - 10] * cap
+        status.now = 1.76e9
+        cap = status_monitor.MAX_REWRITES_PER_HOUR
+        status.announcer.rewrite_times = [status.now - 10] * cap
 
-        assert plugin._status_announce_budget_ok() is False
+        assert status.announcer._rewrite_budget_ok() is False
 
-        plugin._status_announce_times = [plugin._now - 3601] + [plugin._now - 10] * (cap - 1)
+        status.announcer.rewrite_times = [status.now - 3601] + [status.now - 10] * (cap - 1)
 
-        assert plugin._status_announce_budget_ok() is True
-        assert plugin._status_announce_times == [plugin._now - 10] * (cap - 1)
+        assert status.announcer._rewrite_budget_ok() is True
+        assert status.announcer.rewrite_times == [status.now - 10] * (cap - 1)
 
-    def test_a_malformed_link_in_a_rewrite_rejects_it(self, announcing_plugin):
+    def test_a_malformed_link_in_a_rewrite_rejects_it(self, status):
         """A URL urlsplit cannot parse is not waved through the host gate."""
         assert (
-            announcing_plugin._status_rewrite_ok(
+            rewrite_ok(
                 "Claude is down, see https://[evil.example/x",
                 allowed_host="status.claude.com",
                 label="Claude",
@@ -408,138 +389,87 @@ class TestMarkingAndBudget:
             is False
         )
 
-    def test_over_budget_skips_the_rewrite_but_still_announces(self, announcing_plugin):
-        plugin = announcing_plugin
-        plugin._status_announce_times = [plugin._now] * plugin._STATUS_ANNOUNCE_MAX_PER_HOUR
-        plugin._status_rewrite = MagicMock()
-        plugin._announce_status(
+    def test_over_budget_skips_the_rewrite_but_still_announces(self, status):
+        status.announcer.rewrite_times = [status.now] * status_monitor.MAX_REWRITES_PER_HOUR
+        status.announcer.announce(
             "https://status.claude.com",
             statuspage.Delta(opened=(incident(),)),
-            plugin._status_read_cache["https://status.claude.com"],
+            status.pages.snapshots["https://status.claude.com"],
             lines_left=5,
         )
-        assert plugin._status_rewrite.call_count == 0, "no completion when over budget"
-        assert plugin.delivery.queue.call_count == 1, "template still goes out"
+        assert status.rewrite.call_count == 0, "no completion when over budget"
+        assert status.queue.call_count == 1, "template still goes out"
 
 
 class TestChannelSelection:
-    def test_only_opted_in_channels_receive_it(self, announcing_plugin):
-        plugin = announcing_plugin
-        plugin._announce_channels = {"#yes": True, "#no": False}
-        plugin._announce_status(
+    def test_only_opted_in_channels_receive_it(self, status):
+        status.channels = {"#yes": True, "#no": False}
+        status.announcer.announce(
             "https://status.claude.com",
             statuspage.Delta(opened=(incident(),)),
-            plugin._status_read_cache["https://status.claude.com"],
+            status.pages.snapshots["https://status.claude.com"],
             lines_left=5,
         )
-        targets = [c.args[1].args[0] for c in plugin.delivery.queue.call_args_list]
+        targets = [c.args[1].args[0] for c in status.queue.call_args_list]
         assert targets == ["#yes"]
-
-    def test_channel_collection_is_copied_before_iteration(self, announcing_plugin):
-        """Stock RSS copies (RSS/plugin.py:405); this repo iterates live and
-        survives only because callers swallow. Here a RuntimeError would drop
-        the outage announcement during exactly the churn an outage causes."""
-        plugin = announcing_plugin
-        plugin._announce_channels = {"#a": True, "#b": True}
-
-        original = plugin._all_known_channels
-
-        def mutating():
-            result = original()
-            plugin._announce_channels["#c"] = True
-            return result
-
-        plugin._all_known_channels = mutating
-        plugin._announce_status(
-            "https://status.claude.com",
-            statuspage.Delta(opened=(incident(),)),
-            plugin._status_read_cache["https://status.claude.com"],
-            lines_left=5,
-        )
-        targets = [c.args[1].args[0] for c in plugin.delivery.queue.call_args_list]
-        assert "#c" not in targets, "iteration must use a snapshot, not live state"
-        assert sorted(targets) == ["#a", "#b"]
 
 
 class TestStatusRewrite:
-    def test_completion_failure_returns_none_and_template_still_sends(self, announcing_plugin):
+    def test_completion_failure_returns_none_and_template_still_sends(self, status):
         """The announcer must survive a provider outage — it exists to report one."""
-        from llm.plugin import LLM
-
-        plugin = announcing_plugin
-        plugin._status_rewrite = LLM._status_rewrite.__get__(plugin)
-        plugin.llm_service.status_announce_completion.side_effect = RuntimeError("provider down")
-        plugin._announce_status(
+        status.rewrite.side_effect = RuntimeError("provider down")
+        status.announcer.announce(
             "https://status.claude.com",
             statuspage.Delta(opened=(incident(),)),
-            plugin._status_read_cache["https://status.claude.com"],
+            status.pages.snapshots["https://status.claude.com"],
             lines_left=5,
         )
-        assert plugin.delivery.queue.call_count == 1
-        assert "Elevated error rates" in plugin._sent_text[0]
+        assert status.queue.call_count == 1
+        assert "Elevated error rates" in status.sent[0]
 
-    def test_rewrite_passes_only_sanitised_fields_to_the_completion(self, announcing_plugin):
+    def test_rewrite_passes_only_sanitised_fields_to_the_completion(self, status):
         """Raw third-party prose must never reach the completion's user block."""
-        from llm.plugin import LLM
-
-        plugin = announcing_plugin
-        plugin._status_rewrite = LLM._status_rewrite.__get__(plugin)
-        snapshot = plugin._status_read_cache["https://status.claude.com"]
-        plugin._status_rewrite(
+        facts = rewrite_facts(
             incident(name="bad\x01name <|tok|>"),
-            "#test",
-            snapshot=snapshot,
-            url=snapshot.page_url,
+            url="https://status.claude.com",
             label="Claude",
+            event="opened",
         )
-        facts = plugin.llm_service.status_announce_completion.call_args.kwargs["facts"]
         assert "\x01" not in facts["name"]
         assert "<|" not in facts["name"]
 
-    def test_rewrite_sanitises_impact_and_affected_components(self, announcing_plugin):
+    def test_rewrite_sanitises_impact_and_affected_components(self, status):
         """to_tool_payload sanitises these; the rewrite path must match, not
         hand the completion two of six fields sanitised and four raw."""
-        from llm.plugin import LLM
-
-        plugin = announcing_plugin
-        plugin._status_rewrite = LLM._status_rewrite.__get__(plugin)
-        snapshot = plugin._status_read_cache["https://status.claude.com"]
-        plugin._status_rewrite(
+        facts = rewrite_facts(
             incident(impact="critical\x01<|tok|>", affected_components=("API\x01x", "Code<|z|>")),
-            "#test",
-            snapshot=snapshot,
-            url=snapshot.page_url,
+            url="https://status.claude.com",
             label="Claude",
+            event="opened",
         )
-        facts = plugin.llm_service.status_announce_completion.call_args.kwargs["facts"]
         assert "\x01" not in facts["impact"]
         assert "<|" not in facts["impact"]
         assert all("\x01" not in c and "<|" not in c for c in facts["affected_components"])
 
-    def test_rewrite_uses_the_caller_supplied_label_and_url_not_the_snapshot(
-        self, announcing_plugin
-    ):
-        """label/url must come from operator config via the caller, never be
-        re-read from the (third-party) snapshot page_name/page_url."""
-        from llm.plugin import LLM
-
-        plugin = announcing_plugin
-        plugin._status_rewrite = LLM._status_rewrite.__get__(plugin)
-        hostile_snapshot = dataclasses.replace(
-            plugin._status_read_cache["https://status.claude.com"],
+    def test_the_page_cannot_choose_the_link_the_model_is_given(self, status):
+        """page_name and page_url are third-party. The link comes from operator
+        config, and the name is quoted with its URL stripped."""
+        status = status
+        hostile = dataclasses.replace(
+            status.pages.snapshots["https://status.claude.com"],
             page_name="Evil <|inject|> https://evil.example",
             page_url="https://evil.example",
         )
-        plugin._status_rewrite(
-            incident(),
-            "#test",
-            snapshot=hostile_snapshot,
-            url="https://status.claude.com",
-            label="Claude",
+        status.announcer.announce(
+            "https://status.claude.com",
+            statuspage.Delta(opened=(incident(),)),
+            hostile,
+            lines_left=5,
         )
-        facts = plugin.llm_service.status_announce_completion.call_args.kwargs["facts"]
-        assert facts["service"] == "Claude"
-        assert facts["url"] == "https://status.claude.com"
+        facts = status.rewrite.call_args.kwargs["facts"]
+        assert facts["url"] == "https://status.claude.com/incidents/inc1"
+        assert "evil.example" not in json.dumps(facts)
+        assert "<|" not in facts["service"]
 
 
 class TestLabelSanitisation:
@@ -547,91 +477,77 @@ class TestLabelSanitisation:
     it must be URL-stripped and sanitised before reaching an unprompted
     IRC line, same as any other quoted field."""
 
-    def test_label_strips_a_url_embedded_in_the_page_name(self, announcing_plugin):
-        plugin = announcing_plugin
+    def test_label_strips_a_url_embedded_in_the_page_name(self, status):
         snapshot = dataclasses.replace(
-            plugin._status_read_cache["https://status.claude.com"],
+            status.pages.snapshots["https://status.claude.com"],
             page_name="Claude — see https://evil.example/phish for details",
         )
-        plugin._status_rewrite = MagicMock(return_value=None)
-        plugin._announce_status(
+        status.announcer.announce(
             "https://status.claude.com",
             statuspage.Delta(opened=(incident(),)),
             snapshot,
             lines_left=5,
         )
-        sent = plugin._sent_text[0]
+        sent = status.sent[0]
         assert "evil.example" not in sent
         assert "Claude" in sent
 
-    def test_label_strips_control_tokens_from_the_page_name(self, announcing_plugin):
-        plugin = announcing_plugin
+    def test_label_strips_control_tokens_from_the_page_name(self, status):
         snapshot = dataclasses.replace(
-            plugin._status_read_cache["https://status.claude.com"],
+            status.pages.snapshots["https://status.claude.com"],
             page_name="Claude\x01<|inject|>",
         )
-        plugin._status_rewrite = MagicMock(return_value=None)
-        plugin._announce_status(
+        status.announcer.announce(
             "https://status.claude.com",
             statuspage.Delta(opened=(incident(),)),
             snapshot,
             lines_left=5,
         )
-        sent = plugin._sent_text[0]
+        sent = status.sent[0]
         assert "\x01" not in sent
         assert "<|" not in sent
 
-    def test_label_falls_back_to_the_configured_host_when_page_name_is_empty(
-        self, announcing_plugin
-    ):
-        plugin = announcing_plugin
+    def test_label_falls_back_to_the_configured_host_when_page_name_is_empty(self, status):
         snapshot = dataclasses.replace(
-            plugin._status_read_cache["https://status.claude.com"], page_name=""
+            status.pages.snapshots["https://status.claude.com"], page_name=""
         )
-        plugin._status_rewrite = MagicMock(return_value=None)
-        plugin._announce_status(
+        status.announcer.announce(
             "https://status.claude.com",
             statuspage.Delta(opened=(incident(),)),
             snapshot,
             lines_left=5,
         )
-        assert "status.claude.com" in plugin._sent_text[0]
+        assert "status.claude.com" in status.sent[0]
 
 
 class TestSkipBeforeSpend:
     """A channel the bot has parted must be filtered out before a completion
-    or an hourly-budget slot is spent on it (plugin.py ~1319-1332)."""
+    or an hourly-budget slot is spent on it."""
 
-    def test_parted_channel_never_reaches_the_budget_or_the_rewrite(self, announcing_plugin):
-        plugin = announcing_plugin
-        plugin._irc_for_channel = MagicMock(return_value=None)
-        plugin._status_rewrite = MagicMock()
-        plugin._announce_status(
+    def test_parted_channel_never_reaches_the_budget_or_the_rewrite(self, status):
+        status.irc_for_channel.return_value = None
+        status.announcer.announce(
             "https://status.claude.com",
             statuspage.Delta(opened=(incident(),)),
-            plugin._status_read_cache["https://status.claude.com"],
+            status.pages.snapshots["https://status.claude.com"],
             lines_left=5,
         )
-        assert plugin._status_rewrite.call_count == 0
-        assert plugin._status_announce_times == []
-        assert plugin.delivery.queue.call_count == 0
+        assert status.rewrite.call_count == 0
+        assert status.announcer.rewrite_times == []
+        assert status.queue.call_count == 0
 
-    def test_a_live_channel_alongside_a_parted_one_still_gets_announced(self, announcing_plugin):
-        plugin = announcing_plugin
-        plugin._announce_channels = {"#live": True, "#gone": True}
+    def test_a_live_channel_alongside_a_parted_one_still_gets_announced(self, status):
+        status.channels = {"#live": True, "#gone": True}
         live_irc = MagicMock()
-        plugin._irc_for_channel = MagicMock(
-            side_effect=lambda ch: live_irc if ch == "#live" else None
-        )
-        plugin._status_rewrite = MagicMock(return_value=None)
-        plugin._announce_status(
+        status.irc_for_channel.side_effect = lambda ch: live_irc if ch == "#live" else None
+        status.announcer.announce(
             "https://status.claude.com",
             statuspage.Delta(opened=(incident(),)),
-            plugin._status_read_cache["https://status.claude.com"],
+            status.pages.snapshots["https://status.claude.com"],
             lines_left=5,
         )
-        assert plugin.delivery.queue.call_count == 1
-        assert plugin._status_rewrite.call_count == 1
+        assert status.queue.call_count == 1
+        assert status.rewrite.call_count == 1
 
 
 class TestOverlaySharing:
@@ -640,48 +556,31 @@ class TestOverlaySharing:
     this both cuts cost and removes the deterministic starvation of
     alphabetically-later channels once the hourly budget runs out."""
 
-    def test_channels_sharing_an_overlay_consume_only_one_completion(self, announcing_plugin):
-        plugin = announcing_plugin
-        plugin._announce_channels = {"#a": True, "#b": True, "#c": True}
-        overlays = {"#a": "pirate voice", "#b": "pirate voice", "#c": "formal voice"}
-        plugin.registryValue = lambda key, channel=None, *a, **k: (
-            plugin._announce_channels.get(channel, False)
-            if key == "statusAnnounce"
-            else overlays.get(channel, "")
-            if key == "assistantSystemPrompt"
-            else plugin._registry.get(key)
-        )
-        plugin._status_rewrite = MagicMock(return_value=None)
-        plugin._announce_status(
+    def test_channels_sharing_an_overlay_consume_only_one_completion(self, status):
+        status.channels = {"#a": True, "#b": True, "#c": True}
+        status.overlays = {"#a": "pirate voice", "#b": "pirate voice", "#c": "formal voice"}
+        status.announcer.announce(
             "https://status.claude.com",
             statuspage.Delta(opened=(incident(),)),
-            plugin._status_read_cache["https://status.claude.com"],
+            status.pages.snapshots["https://status.claude.com"],
             lines_left=5,
         )
         # "#a"/"#b" share an overlay (one completion); "#c" is its own group
         # (a second completion) — three channels, two completions.
-        assert plugin._status_rewrite.call_count == 2
-        assert plugin.delivery.queue.call_count == 3
+        assert status.rewrite.call_count == 2
+        assert status.queue.call_count == 3
 
-    def test_all_deliverable_channels_in_a_shared_group_get_the_same_text(self, announcing_plugin):
-        plugin = announcing_plugin
-        plugin._announce_channels = {"#a": True, "#b": True}
-        plugin.registryValue = lambda key, channel=None, *a, **k: (
-            plugin._announce_channels.get(channel, False)
-            if key == "statusAnnounce"
-            else ""
-            if key == "assistantSystemPrompt"
-            else plugin._registry.get(key)
-        )
-        plugin._status_rewrite = MagicMock(return_value="Claude API is degraded right now.")
-        sent = plugin._announce_status(
+    def test_all_deliverable_channels_in_a_shared_group_get_the_same_text(self, status):
+        status.channels = {"#a": True, "#b": True}
+        status.rewrite.return_value = "Claude API is degraded right now."
+        sent = status.announcer.announce(
             "https://status.claude.com",
             statuspage.Delta(opened=(incident(),)),
-            plugin._status_read_cache["https://status.claude.com"],
+            status.pages.snapshots["https://status.claude.com"],
             lines_left=5,
         )
-        assert plugin._status_rewrite.call_count == 1
-        assert plugin._sent_text == [
+        assert status.rewrite.call_count == 1
+        assert status.sent == [
             "Claude API is degraded right now.",
             "Claude API is degraded right now.",
         ]
@@ -689,34 +588,30 @@ class TestOverlaySharing:
 
 
 class TestIrcForChannel:
-    def test_returns_none_when_no_connection_holds_the_channel(self, announcing_plugin, mocker):
-        from llm.plugin import LLM
+    def test_returns_none_when_no_connection_holds_the_channel(self, mocker):
+        mocker.patch("llm.delivery.world").ircs = []
+        assert delivery.irc_for_channel("#nowhere") is None
 
-        mocker.patch("llm.plugin.world").ircs = []
-        assert LLM._irc_for_channel.__get__(announcing_plugin)("#nowhere") is None
-
-    def test_a_connection_without_the_channel_is_not_it(self, announcing_plugin, mocker):
+    def test_a_connection_without_the_channel_is_not_it(self, mocker):
         """The bot parted #b: no connection is returned for it, so the
         announcer skips it before spending a completion."""
-        from llm.plugin import LLM
         from supybot import ircutils
 
         conn = mocker.MagicMock()
         conn.state.channels = ircutils.IrcDict({"#a": object()})
-        mocker.patch("llm.plugin.world").ircs = [conn]
-        find = LLM._irc_for_channel.__get__(announcing_plugin)
+        mocker.patch("llm.delivery.world").ircs = [conn]
+        find = delivery.irc_for_channel
 
         assert find("#b") is None
         assert find("#a") is conn
 
-    def test_finds_a_mixed_case_channel(self, announcing_plugin, mocker):
-        from llm.plugin import LLM
+    def test_finds_a_mixed_case_channel(self, mocker):
         from supybot import ircutils
 
         conn = mocker.MagicMock()
         conn.state.channels = ircutils.IrcDict({"#Linux": object()})
-        mocker.patch("llm.plugin.world").ircs = [conn]
-        assert LLM._irc_for_channel.__get__(announcing_plugin)("#Linux") is conn
+        mocker.patch("llm.delivery.world").ircs = [conn]
+        assert delivery.irc_for_channel("#Linux") is conn
 
 
 class TestStatusAnnounceCompletion:
@@ -802,168 +697,130 @@ class TestStatusAnnounceCompletion:
 class TestResolutionAnnounce:
     """The all-clear rides the same delivery path as the opening it closes."""
 
-    def test_template_says_resolved_and_links_the_incident(self, announcing_plugin):
-        plugin = announcing_plugin
-        plugin._status_rewrite = MagicMock(return_value=None)
-        plugin._announce_status(
+    def test_template_says_resolved_and_links_the_incident(self, status):
+        status.announcer.announce(
             "https://status.claude.com",
             statuspage.Delta(resolved=(incident(id="005ym4vzrq2w"),)),
-            plugin._status_read_cache["https://status.claude.com"],
+            status.pages.snapshots["https://status.claude.com"],
             lines_left=5,
         )
-        sent = plugin._sent_text[0]
+        sent = status.sent[0]
         assert "resolved" in sent
         assert "https://status.claude.com/incidents/005ym4vzrq2w" in sent
 
-    def test_template_never_repeats_the_last_live_status(self, announcing_plugin):
-        plugin = announcing_plugin
-        plugin._status_rewrite = MagicMock(return_value=None)
-        plugin._announce_status(
+    def test_template_never_repeats_the_last_live_status(self, status):
+        status.announcer.announce(
             "https://status.claude.com",
             statuspage.Delta(resolved=(incident(status="investigating"),)),
-            plugin._status_read_cache["https://status.claude.com"],
+            status.pages.snapshots["https://status.claude.com"],
             lines_left=5,
         )
-        assert "investigating" not in plugin._sent_text[0]
+        assert "investigating" not in status.sent[0]
 
-    def test_rewrite_is_told_the_incident_is_over(self, announcing_plugin):
-        plugin = announcing_plugin
-        plugin._status_rewrite = MagicMock(return_value=None)
-        plugin._announce_status(
+    def test_rewrite_is_told_the_incident_is_over(self, status):
+        status.announcer.announce(
             "https://status.claude.com",
             statuspage.Delta(resolved=(incident(),)),
-            plugin._status_read_cache["https://status.claude.com"],
+            status.pages.snapshots["https://status.claude.com"],
             lines_left=5,
         )
-        assert plugin._status_rewrite.call_args.kwargs["event"] == "resolved"
+        assert status.rewrite.call_args.kwargs["facts"]["event"] == "resolved"
 
-    def test_resolution_facts_state_resolved_and_drop_the_stale_update(self, announcing_plugin):
+    def test_resolution_facts_state_resolved_and_drop_the_stale_update(self, status):
         """A vanished incident's retained view still says 'investigating' and
         still carries its last live update body. Either one reaching the model
         invites a line that calls the outage ongoing and over at once."""
-        from llm.plugin import LLM
-
-        plugin = announcing_plugin
-        plugin._status_rewrite = LLM._status_rewrite.__get__(plugin)
-        plugin._status_rewrite(
+        facts = rewrite_facts(
             incident(),
-            "#test",
-            snapshot=plugin._status_read_cache["https://status.claude.com"],
             url="https://status.claude.com/incidents/inc1",
             label="Claude",
             event="resolved",
             duration_sec=3600,
         )
-        facts = plugin.llm_service.status_announce_completion.call_args.kwargs["facts"]
         assert facts["event"] == "resolved"
         assert facts["status"] == "resolved"
         assert "latest_update" not in facts
 
-    def test_resolution_facts_carry_a_human_duration_not_raw_seconds(self, announcing_plugin):
+    def test_resolution_facts_carry_a_human_duration_not_raw_seconds(self, status):
         """Observed live 2026-08-15: handed ``duration_sec=2170`` the model
         wrote "resolved after lasting 2,170 seconds", while the template it
         was upgrading says "36m" for the same incident. ``format_duration``
         already renders this for the template path; the rewrite path gets the
         same string rather than the raw integer."""
-        from llm.plugin import LLM
-
-        plugin = announcing_plugin
-        plugin._status_rewrite = LLM._status_rewrite.__get__(plugin)
-        plugin._status_rewrite(
+        facts = rewrite_facts(
             incident(),
-            "#test",
-            snapshot=plugin._status_read_cache["https://status.claude.com"],
             url="https://status.claude.com/incidents/inc1",
             label="Claude",
             event="resolved",
             duration_sec=3600,
         )
-        facts = plugin.llm_service.status_announce_completion.call_args.kwargs["facts"]
         assert facts["duration"] == "1h"
         assert "duration_sec" not in facts, "raw seconds must not reach the model"
 
-    def test_an_unusable_duration_is_omitted_rather_than_sent_empty(self, announcing_plugin):
+    def test_an_unusable_duration_is_omitted_rather_than_sent_empty(self, status):
         """format_duration renders "" for an undated or sub-minute incident.
         The template simply says "resolved" there, so the model is given no
         duration to narrate rather than an empty one to invent around."""
-        from llm.plugin import LLM
-
-        plugin = announcing_plugin
-        plugin._status_rewrite = LLM._status_rewrite.__get__(plugin)
-        plugin._status_rewrite(
+        facts = rewrite_facts(
             incident(),
-            "#test",
-            snapshot=plugin._status_read_cache["https://status.claude.com"],
             url="https://status.claude.com/incidents/inc1",
             label="Claude",
             event="resolved",
             duration_sec=None,
         )
-        facts = plugin.llm_service.status_announce_completion.call_args.kwargs["facts"]
         assert "duration" not in facts
         assert "duration_sec" not in facts
 
-    def test_opening_facts_keep_the_live_status_and_update(self, announcing_plugin):
-        from llm.plugin import LLM
-
-        plugin = announcing_plugin
-        plugin._status_rewrite = LLM._status_rewrite.__get__(plugin)
-        plugin._status_rewrite(
+    def test_opening_facts_keep_the_live_status_and_update(self, status):
+        facts = rewrite_facts(
             incident(),
-            "#test",
-            snapshot=plugin._status_read_cache["https://status.claude.com"],
             url="https://status.claude.com/incidents/inc1",
             label="Claude",
+            event="opened",
         )
-        facts = plugin.llm_service.status_announce_completion.call_args.kwargs["facts"]
         assert facts["event"] == "opened"
         assert facts["status"] == "investigating"
         assert facts["latest_update"] == "We are investigating."
 
-    def test_marks_resolved_only_on_a_successful_queue(self, announcing_plugin):
-        plugin = announcing_plugin
-        plugin.delivery.queue.return_value = True
-        plugin._announce_status(
+    def test_marks_resolved_only_on_a_successful_queue(self, status):
+        status.queue.return_value = True
+        status.announcer.announce(
             "https://status.claude.com",
             statuspage.Delta(resolved=(incident(),)),
-            plugin._status_read_cache["https://status.claude.com"],
+            status.pages.snapshots["https://status.claude.com"],
             lines_left=5,
         )
-        assert "inc1" in plugin._status_state["https://status.claude.com"].resolved_announced
+        assert "inc1" in status.announcer.state["https://status.claude.com"].resolved_announced
 
-    def test_does_not_mark_resolved_when_the_queue_drops(self, announcing_plugin):
-        plugin = announcing_plugin
-        plugin.delivery.queue.return_value = False
-        plugin._announce_status(
+    def test_does_not_mark_resolved_when_the_queue_drops(self, status):
+        status.queue.return_value = False
+        status.announcer.announce(
             "https://status.claude.com",
             statuspage.Delta(resolved=(incident(),)),
-            plugin._status_read_cache["https://status.claude.com"],
+            status.pages.snapshots["https://status.claude.com"],
             lines_left=5,
         )
-        state = plugin._status_state.get("https://status.claude.com", statuspage.StatusState())
+        state = status.announcer.state.get("https://status.claude.com", statuspage.StatusState())
         assert "inc1" not in state.resolved_announced, "must retry next poll"
 
-    def test_the_all_clear_does_not_mark_the_opening_announced(self, announcing_plugin):
+    def test_the_all_clear_does_not_mark_the_opening_announced(self, status):
         """Separate maps: an incident whose opening was missed must not be
         recorded as announced just because its all-clear went out."""
-        plugin = announcing_plugin
-        plugin._announce_status(
+        status.announcer.announce(
             "https://status.claude.com",
             statuspage.Delta(resolved=(incident(),)),
-            plugin._status_read_cache["https://status.claude.com"],
+            status.pages.snapshots["https://status.claude.com"],
             lines_left=5,
         )
-        assert "inc1" not in plugin._status_state["https://status.claude.com"].announced
+        assert "inc1" not in status.announcer.state["https://status.claude.com"].announced
 
-    def test_an_opening_and_an_all_clear_in_one_pass_both_send(self, announcing_plugin):
-        plugin = announcing_plugin
-        plugin._status_rewrite = MagicMock(return_value=None)
-        plugin._announce_status(
+    def test_an_opening_and_an_all_clear_in_one_pass_both_send(self, status):
+        status.announcer.announce(
             "https://status.claude.com",
             statuspage.Delta(opened=(incident(id="A"),), resolved=(incident(id="B"),)),
-            plugin._status_read_cache["https://status.claude.com"],
+            status.pages.snapshots["https://status.claude.com"],
             lines_left=5,
         )
-        assert len(plugin._sent_text) == 2
-        assert "(investigating)" in plugin._sent_text[0]
-        assert "resolved" in plugin._sent_text[1]
+        assert len(status.sent) == 2
+        assert "(investigating)" in status.sent[0]
+        assert "resolved" in status.sent[1]

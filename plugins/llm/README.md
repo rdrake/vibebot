@@ -25,6 +25,7 @@ src/llm/
 ├── profile.py          # Route profiles: which tools each entry point advertises
 ├── prompts.py          # Framework system prompts and memory-pipeline prompts
 ├── statuspage.py       # Atlassian Statuspage fetch, parse, and line rendering
+├── status_monitor.py   # The service-status tool and the incident announcer
 ├── meme.py             # @meme request parsing and the bundled template catalogue
 ├── meme_render.py      # Draws captions onto a template with Pillow
 ├── meme_topics.py      # Topic tags for meme templates

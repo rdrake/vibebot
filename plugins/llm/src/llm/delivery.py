@@ -15,6 +15,7 @@ import supybot.callbacks as callbacks
 import supybot.conf as conf
 import supybot.ircmsgs as ircmsgs
 import supybot.ircutils as ircutils
+from supybot import world
 
 if TYPE_CHECKING:
     import logging
@@ -33,6 +34,24 @@ FULL_ANSWER_LABEL = "Full answer"
 # TEASER_MAX_CHARS plus a link to the full answer.
 MULTILINE_MAX_LINES = 3
 TEASER_MAX_CHARS = 220
+
+
+def joined_channels() -> set[str]:
+    """Channels the bot is in, on any network. A copy: channel state changes
+    under JOIN and PART on the IRC thread."""
+    seen: set[str] = set()
+    for irc in list(world.ircs):
+        seen.update(irc.state.channels.keys())
+    return seen
+
+
+def irc_for_channel(channel: str) -> callbacks.Irc | None:
+    """The connection currently in ``channel``, if any."""
+    for irc in list(world.ircs):
+        # IrcDict's own lookup folds case; list() would yield lowered keys.
+        if channel in irc.state.channels:
+            return irc
+    return None
 
 
 def truncate_to_word_boundary(text: str, max_chars: int) -> str:
