@@ -103,7 +103,7 @@ For `plugins/llm/src/llm/`:
 
 Keep those boundaries intact:
 
-- IRC command parsing belongs in `plugin.py`, and the path from a request to its reply in `answers.py`; line formatting and thread-safe sending belong in `delivery.py`, and nothing below the plugin imports `plugin.py`.
+- IRC command parsing belongs in `plugin.py`, and the path from a request to its reply in `answers.py`; line formatting and thread-safe sending belong in `delivery.py`, and nothing below the plugin imports `plugin.py`. `test_architecture.py` fails on that and on any import cycle.
 - Provider wire calls belong in `provider.py`; sanitization and output shaping belong in `service.py`.
 - Registry options belong in `config.py`.
 - Shared mutable state must remain thread-safe because `Plugin.threaded = True`.
