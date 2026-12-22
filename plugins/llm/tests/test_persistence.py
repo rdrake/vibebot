@@ -15,45 +15,6 @@ from llm.persistence import (
 )
 
 
-def test_existing_reminder_gets_empty_action_prompt(tmp_path: Path) -> None:
-    """GIVEN a v8 reminder WHEN opened with v9 code THEN action_prompt defaults to empty string."""
-    db_path = str(tmp_path / "test.db")
-    fire_at = time.time() + 300
-    created_at = time.time()
-
-    # Create a v8-style schema reminder row (no action_prompt/account columns).
-    conn = sqlite3.connect(db_path)
-    conn.execute("PRAGMA journal_mode=WAL")
-    conn.executescript("""
-        CREATE TABLE reminders (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            event_name TEXT UNIQUE NOT NULL,
-            nick TEXT NOT NULL,
-            channel TEXT NOT NULL,
-            message TEXT NOT NULL,
-            fire_at REAL NOT NULL,
-            created_at REAL NOT NULL
-        );
-    """)
-    conn.execute(
-        "INSERT INTO reminders (event_name, nick, channel, message, fire_at, created_at) "
-        "VALUES (?, ?, ?, ?, ?, ?)",
-        ("evt-v8", "alice", "#general", "check build", fire_at, created_at),
-    )
-    conn.commit()
-    conn.execute("PRAGMA user_version = 8")
-    conn.commit()
-    conn.close()
-
-    db = LLMDatabase(db_path)
-    reminders = db.load_pending_reminders()
-    assert len(reminders) == 1
-    assert reminders[0].event_name == "evt-v8"
-    assert reminders[0].action_prompt == ""
-    assert reminders[0].account is None
-    db.close()
-
-
 class TestDatabaseInit:
     """Test database initialization and schema creation."""
 
@@ -101,147 +62,38 @@ def _columns(conn: sqlite3.Connection) -> dict[str, set[str]]:
     return {t: {r[1] for r in conn.execute(f"PRAGMA table_info({t})")} for t in tables}
 
 
-class TestSchemaMigration:
-    """Test schema version migration from v1 to v2."""
+class TestSchema:
+    """What opening an existing database does to it."""
 
-    def test_migration_preserves_existing_usage_data(self, tmp_path: Path) -> None:
-        """GIVEN a v1 database with usage data WHEN opened with v2 code THEN data preserved with defaults."""
-        db_path = str(tmp_path / "test.db")
-
-        # Manually create a v1 database (no prompt/status/error_detail columns)
-        conn = sqlite3.connect(db_path)
-        conn.execute("PRAGMA journal_mode=WAL")
-        conn.executescript("""
-            CREATE TABLE usage (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                timestamp REAL NOT NULL,
-                nick TEXT NOT NULL,
-                channel TEXT NOT NULL,
-                command TEXT NOT NULL,
-                model TEXT NOT NULL,
-                prompt_tokens INTEGER NOT NULL DEFAULT 0,
-                completion_tokens INTEGER NOT NULL DEFAULT 0,
-                cost REAL NOT NULL DEFAULT 0.0
-            );
-        """)
-        conn.execute(
-            "INSERT INTO usage "
-            "(timestamp, nick, channel, command, model, prompt_tokens, completion_tokens, cost) "
-            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-            (1000000.0, "alice", "#general", "ask", "gpt-4", 100, 50, 0.01),
-        )
-        conn.commit()
-        conn.execute("PRAGMA user_version = 1")
-        conn.commit()
-        conn.close()
-
-        # Open with LLMDatabase — should run v2 migration
-        db = LLMDatabase(db_path)
-
-        # Verify original data is preserved
-        summary = db.get_usage_summary()
-        assert summary.total_requests == 1
-        assert summary.total_prompt_tokens == 100
-        assert summary.total_completion_tokens == 50
-        assert summary.total_cost == pytest.approx(0.01)
-
-        # Verify new columns exist with defaults
-        conn = db._connect()
-        try:
-            row = conn.execute(
-                "SELECT prompt, status, error_detail FROM usage WHERE nick = 'alice'"
-            ).fetchone()
-            assert row is not None
-            assert row[0] == ""  # prompt default
-            assert row[1] == "success"  # status default
-            assert row[2] == ""  # error_detail default
-        finally:
-            conn.close()
-        db.close()
-
-    def test_migrate_recovers_from_partial_alter_block(self, tmp_path: Path) -> None:
-        """GIVEN a DB whose v2 block crashed after its first ADD COLUMN committed
-        but before ``user_version`` advanced WHEN opened THEN migration completes
-        instead of raising 'duplicate column name' and wedging startup.
-
-        ``user_version`` is stamped only at the end of ``_migrate``, so a mid-
-        block crash re-runs the whole block on restart; the ADD COLUMNs must be
-        idempotent.
-        """
-        from llm.persistence import SCHEMA_VERSION
-
-        db_path = str(tmp_path / "partial.db")
-        conn = sqlite3.connect(db_path)
-        conn.executescript("""
-            CREATE TABLE usage (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                timestamp REAL NOT NULL,
-                nick TEXT NOT NULL,
-                channel TEXT NOT NULL,
-                command TEXT NOT NULL,
-                model TEXT NOT NULL,
-                prompt_tokens INTEGER NOT NULL DEFAULT 0,
-                completion_tokens INTEGER NOT NULL DEFAULT 0,
-                cost REAL NOT NULL DEFAULT 0.0
-            );
-            -- the first ADD COLUMN of the v2 block committed before the crash:
-            ALTER TABLE usage ADD COLUMN prompt TEXT NOT NULL DEFAULT '';
-        """)
-        conn.execute("PRAGMA user_version = 1")
-        conn.commit()
-        conn.close()
-
-        # Must NOT raise sqlite3.OperationalError('duplicate column name').
-        db = LLMDatabase(db_path)
-        conn = db._connect()
-        cols = {row[1] for row in conn.execute("PRAGMA table_info(usage)")}
-        assert {"prompt", "status", "error_detail"} <= cols
-        assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
-        db.close()
-
-    def test_an_old_retry_queue_table_survives_an_upgrade(self, tmp_path: Path) -> None:
-        """GIVEN a database that still has ``pending_tasks`` WHEN opened THEN the
-        table and its columns stay, so an older image pinned for a rollback can
-        still read them (ADR 0012)."""
+    def test_an_older_database_is_refused_and_left_alone(self, tmp_path: Path) -> None:
+        """GIVEN a database from an older schema WHEN opened THEN an error names
+        both versions and the file keeps its version and tables."""
         db_path = str(tmp_path / "old.db")
         conn = sqlite3.connect(db_path)
-        conn.execute("CREATE TABLE pending_tasks (id INTEGER, delivery_state TEXT)")
-        conn.execute("PRAGMA user_version = 24")
+        conn.execute("CREATE TABLE usage (id INTEGER)")
+        conn.execute("PRAGMA user_version = 23")
         conn.commit()
+
+        with pytest.raises(RuntimeError, match=r"schema version 23; .* needs 24"):
+            LLMDatabase(db_path)
+
+        assert conn.execute("PRAGMA user_version").fetchone()[0] == 23
+        assert _columns(conn) == {"usage": {"id"}}
         conn.close()
 
+    def test_the_old_retry_queue_is_dropped(self, tmp_path: Path) -> None:
+        """GIVEN a current database that still has ``pending_tasks`` WHEN opened
+        THEN that table is gone and the reminders are not (ADR 0012)."""
+        db_path = str(tmp_path / "test.db")
         db = LLMDatabase(db_path)
-
-        conn = db._connect()
-        cols = [row[1] for row in conn.execute("PRAGMA table_info(pending_tasks)")]
-        assert cols == ["id", "delivery_state"]
+        db.save_reminder("evt1", "nick", "#chan", "msg", time.time() + 60)
+        db._connect().execute("CREATE TABLE pending_tasks (id INTEGER)")
         db.close()
 
-    def test_migrate_is_fully_idempotent_on_rerun_from_zero(self, tmp_path: Path) -> None:
-        """GIVEN a fully-migrated DB whose ``user_version`` was reset to 0
-        (simulating a crash before the version stamp) WHEN ``_migrate`` re-runs
-        every version-gated block against the already-current schema THEN it
-        neither raises (duplicate ADD / missing DROP) nor changes the schema.
-
-        Exercises BOTH idempotency helpers across every block, including the
-        DROP-COLUMN branches that the partial-block case does not reach.
-        """
-        from llm.persistence import SCHEMA_VERSION
-
-        db_path = str(tmp_path / "rerun.db")
         db = LLMDatabase(db_path)
-        conn = db._connect()
-        try:
-            before = _columns(conn)
-            conn.execute("PRAGMA user_version = 0")
-            conn.commit()
 
-            db._migrate()  # must be a clean no-op, not a crash
-
-            assert _columns(conn) == before
-            assert conn.execute("PRAGMA user_version").fetchone()[0] == SCHEMA_VERSION
-        finally:
-            conn.close()
+        assert "pending_tasks" not in _columns(db._connect())
+        assert [r.event_name for r in db.load_pending_reminders()] == ["evt1"]
         db.close()
 
 
@@ -1347,23 +1199,6 @@ class TestNickCasingUnification:
         test_db.save_avatar_persona("Bob", "a tree spirit")
         assert test_db.get_avatar_persona("BOB") == "a tree spirit"
         assert test_db.delete_avatar_persona("bob") is True
-
-    def test_v17_migration_dedupes_and_lowercases(self, tmp_path: Path) -> None:
-        """Pre-v17 case-forked rows collapse to the newest, lowercased."""
-        db = LLMDatabase(str(tmp_path / "m.db"))
-        with db._write_txn() as conn:
-            conn.execute(
-                "INSERT INTO user_instructions (nick, instruction, updated_at) VALUES "
-                "('Bob', 'old', 1.0), ('BOB', 'new', 2.0)"
-            )
-            conn.execute("PRAGMA user_version = 16")
-        db.close()
-
-        db2 = LLMDatabase(str(tmp_path / "m.db"))
-        assert db2.get_instruction("bob") == "new"
-        conn = db2._connect()
-        rows = conn.execute("SELECT nick FROM user_instructions").fetchall()
-        assert [r[0] for r in rows] == ["bob"]
 
 
 class TestNickWatches:
