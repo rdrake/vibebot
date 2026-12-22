@@ -19,7 +19,7 @@ import supybot.ircutils as ircutils
 from supybot import world
 from supybot.i18n import PluginInternationalization
 
-from . import agenda
+from . import agenda, reminder_parser
 from .assistant import ToolCallbackResult
 from .identity import Caller, Identity
 from .usertz import needs_zone
@@ -230,7 +230,9 @@ class Reminders:
             self._host._allow_concurrent(),
             self._host._llm_executor.permit(),
         ):
-            result = self._host.llm_service.parse_reminder(text, channel, user_tz=user_tz)
+            result = reminder_parser.parse_reminder(
+                self._host.llm_service, text, channel, user_tz=user_tz
+            )
 
         if result.action == "clarify":
             # Not ok: a question read as success got a ⏰ and, in chat, had its

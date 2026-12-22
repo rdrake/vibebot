@@ -48,7 +48,11 @@ For `plugins/llm/src/llm/`:
 - `plugin.py`: IRC protocol layer, command routing, and command wrappers
 - `addressing.py`: pure text rules for whether a line is meant for the bot, plus the duplicate-line guard
 - `delivery.py`: shapes replies into IRC lines, and `Delivery`, the only path a worker thread may send through
-- `service.py`: business logic: completions, media, sanitisation, output shaping
+- `service.py`: `LLMService` — a model call as the features see it: which model, its key, the cache lane, timing and cost logs, error wording, and cleaning the text that comes back. The features own their prompts
+- `messages.py`: the message list of a turn, ordered so providers can cache its start
+- `memories.py`: `Memories` — learns facts from conversations, promotes, prunes and tidies them
+- `reminder_parser.py`: turns a reminder request into a time and a task
+- `subject_research.py`: looks up what the real people in a picture request look like
 - `artist.py`: `Artist` — every picture: `@draw` with its rewording loop, one-shot draws for storybooks, meme edits and slots
 - `webroot.py`: `WebRoot` — stores the pages and images the bot links to, locally or on the network's file host; `pages.py` renders the HTML and `pictures.py` handles image bytes
 - `turn.py`: `AssistantTurn` — one assistant turn: the prompt, the tool loop, the reply checks and the ways a turn ends
@@ -66,7 +70,7 @@ For `plugins/llm/src/llm/`:
 - `agenda.py`: the agenda — when reminders and scheduled LLM tasks fire: the one-minute cadence floor, next-fire anchoring, per-kind chain caps, the row-is-the-cancel-truth check, restart recovery, and the next due time the plugin's single wakeup timer is armed for; free of Limnoria imports, tested against real SQLite and a fake clock
 - `statuspage.py`: Atlassian Statuspage v2 model — fetch, strict parse, incident classification, sanitisation, line rendering; deliberately free of Limnoria and `service` imports
 - `status_monitor.py`: which status pages are read, their cached readings, the `check_service_status` answer (`StatusPages`) and the incident announcer (`StatusAnnouncer`)
-- `meme_maker.py`: `MemeMaker` — picks, renders, illustrates and hosts a meme for `@meme` and the `make_meme` tool; `meme.py` resolves names and `meme_render.py` draws
+- `meme_maker.py`: `MemeMaker` — picks, renders, illustrates and hosts a meme for `@meme` and the `make_meme` tool; `meme_picker.py` asks a model which template fits, `meme.py` resolves names and `meme_render.py` draws
 - `irc_lookup.py`: `IrcLookup` — sends LIST/NAMES/WHOIS and friends, waits for the answer, and serves the `irc_lookup` tool; `ircquery.py` matches replies to queries
 - `reminders.py`: `Reminders` — sets, lists, amends and cancels reminders for `@remind` and the reminder tools
 - `agenda_runner.py`: `AgendaRunner` — the one scheduler wakeup; fires what `agenda.py` says is due and settles it
@@ -118,19 +122,19 @@ Keep those boundaries intact:
 
 1. Update `config.py` if the command needs new settings.
 2. Add or change the command wrapper in `plugin.py`.
-3. Adjust business logic in `service.py` if applicable.
+3. Put its prompt and logic in the feature's own module, calling the model through `LLMService`.
 4. Add or update tests.
 5. Update `docs/guide/` if user-facing behaviour changes.
 
 ### Changing LLM behaviour
 
 - Framework prompts live in `prompts.py` (see Architecture); verse prompt assembly is `build_verse_system_prompt` in `verse/avatar.py`. Only `assistantSystemPrompt` is a channel-overridable registry setting.
-- Model selection is per-purpose. The registry holds `assistantModel`, `memoryModel`, and `verseModel`; image, meme, refusal-fallback and verse-compaction models are fixed constants, and search runs on `assistantModel` when it is `anthropic/` and on `SEARCH_MODEL` otherwise (`IMAGE_MODEL`, `SEARCH_MODEL`, `MEME_MODEL`, `MEME_EDIT_MODEL`, `REFUSAL_FALLBACK_MODEL` in `service.py`; `_VERSE_COMPACTION_MODEL` in `plugin.py`). Bumping the chat model does not move verse; update both when that is the intent.
+- Model selection is per-purpose. The registry holds `assistantModel`, `memoryModel`, and `verseModel`; image, meme, refusal-fallback and verse-compaction models are fixed constants, and search runs on `assistantModel` when it is `anthropic/` and on `SEARCH_MODEL` otherwise (`IMAGE_MODEL` and `MEME_EDIT_MODEL` in `artist.py`, `MEME_MODEL` in `meme_picker.py`, `SEARCH_MODEL` in `service.py`, `REFUSAL_FALLBACK_MODEL` in `turn.py`, `COMPACTION_MODEL` in `verse/upkeep.py`). Bumping the chat model does not move verse; update both when that is the intent.
 - API keys are resolved from the environment at call time, keyed on the provider of the model being called (`apikeys.api_key_for`). A model with any prefix but `anthropic/` or `xai/` is rejected at `@config` time.
 
 ## Important files
 
-- `plugins/llm/src/llm/service.py`: main LLM execution path
+- `plugins/llm/src/llm/turn.py` and `service.py`: main LLM execution path
 - `plugins/llm/src/llm/plugin.py`: command surface and IRC integration
 - `plugins/llm/src/llm/context.py`: volatile memory implementation
 - `plugins/llm/src/llm/limnoria_bridge.py`: Limnoria-to-LLM tool bridge

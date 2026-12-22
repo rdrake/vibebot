@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 
 from supybot import ircdb, ircutils, world
 
-from . import agenda, delivery
+from . import agenda, delivery, reminder_parser
 from .identity import Caller
 from .usertz import UTC_DEFAULT, UserTz
 
@@ -144,8 +144,8 @@ class ScheduledTasks:
         # parse_reminder expects both time AND message in one string, so compose.
         # The structured prompt is stored verbatim; parsed.message/action_prompt
         # are discarded.
-        parsed = self._host.llm_service.parse_reminder(
-            f"{when_natural} {prompt}", channel=channel, user_tz=user_tz
+        parsed = reminder_parser.parse_reminder(
+            self._host.llm_service, f"{when_natural} {prompt}", channel=channel, user_tz=user_tz
         )
         if parsed.action != "schedule" or not parsed.seconds:
             return ScheduleLlmTaskResult(

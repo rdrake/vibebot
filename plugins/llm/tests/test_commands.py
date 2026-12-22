@@ -23,7 +23,7 @@ from llm.context import Role
 from llm.identity import Caller, Identity
 from llm.persistence import UsageBreakdown, UsageRank, UsageSummary
 from llm.plugin import LLM, PreflightResult
-from llm.service import ReminderParseResult
+from llm.reminder_parser import ReminderParseResult
 from llm.turn import AssistantResult, Spend
 
 from .conftest import (
@@ -1858,7 +1858,7 @@ class TestRemindSetCommand:
     def test_remind_schedules_reminder_on_success(self, plugin_env, mocker: MockerFixture):
         """GIVEN valid reminder WHEN remind called THEN reminder is scheduled and persisted."""
         plugin, mock_irc, mock_msg = plugin_env
-        plugin.llm_service.parse_reminder.return_value = ReminderParseResult(
+        plugin.parse_reminder.return_value = ReminderParseResult(
             action="schedule",
             seconds=1800,
             message="check the build",
@@ -1881,7 +1881,7 @@ class TestRemindSetCommand:
     def test_remind_includes_note_in_reply(self, plugin_env, mocker: MockerFixture):
         """GIVEN reminder with timezone note WHEN remind called THEN reply includes note."""
         plugin, mock_irc, mock_msg = plugin_env
-        plugin.llm_service.parse_reminder.return_value = ReminderParseResult(
+        plugin.parse_reminder.return_value = ReminderParseResult(
             action="schedule",
             seconds=3600,
             message="meeting",
@@ -1898,7 +1898,7 @@ class TestRemindSetCommand:
     def test_remind_rejects_too_short_duration(self, plugin_env, mocker: MockerFixture):
         """GIVEN duration < 10 seconds WHEN remind called THEN error is returned."""
         plugin, mock_irc, mock_msg = plugin_env
-        plugin.llm_service.parse_reminder.return_value = ReminderParseResult(
+        plugin.parse_reminder.return_value = ReminderParseResult(
             action="schedule",
             seconds=5,
             message="test",
@@ -1917,7 +1917,7 @@ class TestRemindSetCommand:
         now = datetime(2026, 11, 26, 9, 0, tzinfo=UTC).timestamp()
         mocker.patch("llm.plugin.time.time", return_value=now)
         fire = datetime(2027, 11, 26, 23, 0, tzinfo=UTC).timestamp()
-        plugin.llm_service.parse_reminder.return_value = ReminderParseResult(
+        plugin.parse_reminder.return_value = ReminderParseResult(
             action="schedule",
             seconds=int(fire - now),
             message="test",
@@ -1936,7 +1936,7 @@ class TestRemindSetCommand:
         now = datetime(2026, 11, 26, 9, 0, tzinfo=UTC).timestamp()
         mocker.patch("llm.plugin.time.time", return_value=now)
         fire = datetime(2027, 11, 27, 0, 0, tzinfo=UTC).timestamp()
-        plugin.llm_service.parse_reminder.return_value = ReminderParseResult(
+        plugin.parse_reminder.return_value = ReminderParseResult(
             action="schedule",
             seconds=int(fire - now),
             message="test",
@@ -1951,7 +1951,7 @@ class TestRemindSetCommand:
     def test_remind_rejects_none_seconds(self, plugin_env, mocker: MockerFixture):
         """GIVEN parse result has seconds=None WHEN remind called THEN error is returned."""
         plugin, mock_irc, mock_msg = plugin_env
-        plugin.llm_service.parse_reminder.return_value = ReminderParseResult(
+        plugin.parse_reminder.return_value = ReminderParseResult(
             action="schedule",
             seconds=None,
             message="test",
@@ -1966,7 +1966,7 @@ class TestRemindSetCommand:
     def test_remind_handles_schedule_failure(self, plugin_env, mocker: MockerFixture):
         """GIVEN the reminder cannot be stored WHEN remind called THEN error is reported."""
         plugin, mock_irc, mock_msg = plugin_env
-        plugin.llm_service.parse_reminder.return_value = ReminderParseResult(
+        plugin.parse_reminder.return_value = ReminderParseResult(
             action="schedule",
             seconds=60,
             message="test",
@@ -2962,7 +2962,7 @@ class TestRemindEdgeCases:
     def test_remind_uses_input_text_when_no_message(self, plugin_env, mocker: MockerFixture):
         """GIVEN parse result with no message WHEN remind called THEN uses original text."""
         plugin, mock_irc, mock_msg = plugin_env
-        plugin.llm_service.parse_reminder.return_value = ReminderParseResult(
+        plugin.parse_reminder.return_value = ReminderParseResult(
             action="schedule",
             seconds=60,
             message=None,  # No message extracted

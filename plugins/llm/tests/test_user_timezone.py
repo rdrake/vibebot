@@ -18,8 +18,8 @@ from llm import agenda
 from llm.agenda import next_rrule_fire
 from llm.client_clock import ClientClock
 from llm.identity import Caller, Identity
+from llm.reminder_parser import ReminderParseResult, parse_reminder
 from llm.scheduled_tasks import ScheduledTasks
-from llm.service import ReminderParseResult
 from llm.usertz import SOURCE_CTCP, SOURCE_DEFAULT, SOURCE_SET, UTC_DEFAULT, UserTz
 
 from .conftest import make_completion_response, make_reminder_row, put_reminder
@@ -103,7 +103,7 @@ class TestResolveUserTz:
     def test_accountless_reminder_parses_in_utc(self, plugin_env, mocker: MockerFixture) -> None:
         plugin, mock_irc, mock_msg = plugin_env
         plugin.db.get_user_timezone.return_value = "America/Toronto"
-        plugin.llm_service.parse_reminder.return_value = ReminderParseResult(
+        plugin.parse_reminder.return_value = ReminderParseResult(
             action="schedule", seconds=3600, message="x", confirmation="Set."
         )
         mocker.patch("llm.plugin.schedule.addEvent")
@@ -112,7 +112,7 @@ class TestResolveUserTz:
             mock_irc, mock_msg, Caller.from_row("rdrake", None, mock_msg.args[0]), "at 5pm x"
         )
 
-        assert plugin.llm_service.parse_reminder.call_args.kwargs["user_tz"] == UTC_DEFAULT
+        assert plugin.parse_reminder.call_args.kwargs["user_tz"] == UTC_DEFAULT
 
     def test_stored_zone_wins_without_probing(self, plugin_env) -> None:
         plugin, mock_irc, _ = plugin_env
@@ -290,7 +290,7 @@ class TestScheduleReminderUsesZone:
     def test_zone_reaches_the_parser(self, plugin_env, mocker: MockerFixture) -> None:
         plugin, mock_irc, mock_msg = plugin_env
         plugin.db.get_user_timezone.return_value = "America/Toronto"
-        plugin.llm_service.parse_reminder.return_value = ReminderParseResult(
+        plugin.parse_reminder.return_value = ReminderParseResult(
             action="schedule", seconds=3600, message="strike", confirmation="Set."
         )
         mocker.patch("llm.plugin.schedule.addEvent")
@@ -302,12 +302,12 @@ class TestScheduleReminderUsesZone:
             "tomorrow morning strike",
         )
 
-        kwargs = plugin.llm_service.parse_reminder.call_args.kwargs
+        kwargs = plugin.parse_reminder.call_args.kwargs
         assert kwargs["user_tz"] == UserTz(tz=TORONTO, source=SOURCE_SET)
 
     def test_relative_time_does_not_probe(self, plugin_env, mocker: MockerFixture) -> None:
         plugin, mock_irc, mock_msg = plugin_env
-        plugin.llm_service.parse_reminder.return_value = ReminderParseResult(
+        plugin.parse_reminder.return_value = ReminderParseResult(
             action="schedule", seconds=3600, message="x", confirmation="Set."
         )
         mocker.patch("llm.plugin.schedule.addEvent")
@@ -320,7 +320,7 @@ class TestScheduleReminderUsesZone:
         )
 
         plugin.clock._probe.assert_not_called()
-        assert plugin.llm_service.parse_reminder.call_args.kwargs["user_tz"] == UTC_DEFAULT
+        assert plugin.parse_reminder.call_args.kwargs["user_tz"] == UTC_DEFAULT
 
     def test_relative_time_still_uses_stored_answer(
         self, plugin_env, mocker: MockerFixture
@@ -328,7 +328,7 @@ class TestScheduleReminderUsesZone:
         plugin, mock_irc, mock_msg = plugin_env
         offset = timezone(timedelta(hours=-4))
         plugin.db.get_clock_offset.return_value = (-4 * 3600, time.time())
-        plugin.llm_service.parse_reminder.return_value = ReminderParseResult(
+        plugin.parse_reminder.return_value = ReminderParseResult(
             action="schedule", seconds=3600, message="x", confirmation="Set."
         )
         mocker.patch("llm.plugin.schedule.addEvent")
@@ -337,11 +337,11 @@ class TestScheduleReminderUsesZone:
             mock_irc, mock_msg, Caller.from_row("Rubin", "Rubin", mock_msg.args[0]), "in 1 hour x"
         )
 
-        assert plugin.llm_service.parse_reminder.call_args.kwargs["user_tz"].tz == offset
+        assert plugin.parse_reminder.call_args.kwargs["user_tz"].tz == offset
 
     def test_wall_clock_time_probes(self, plugin_env, mocker: MockerFixture) -> None:
         plugin, mock_irc, mock_msg = plugin_env
-        plugin.llm_service.parse_reminder.return_value = ReminderParseResult(
+        plugin.parse_reminder.return_value = ReminderParseResult(
             action="schedule", seconds=3600, message="x", confirmation="Set."
         )
         mocker.patch("llm.plugin.schedule.addEvent")
@@ -386,7 +386,7 @@ class TestParseReminderPrompt:
         completion.return_value = make_completion_response(
             json.dumps({"action": "clarify", "confirmation": "When?"})
         )
-        service.parse_reminder("tomorrow morning strike", user_tz=user_tz)
+        parse_reminder(service, "tomorrow morning strike", user_tz=user_tz)
         messages = completion.call_args.kwargs["messages"]
         return next(m["content"] for m in messages if m["role"] == "system")
 
@@ -456,9 +456,8 @@ class TestScheduledTaskUsesZone:
 
     def test_zone_reaches_the_parser(self, service, mocker: MockerFixture) -> None:
         zone = UserTz(tz=TORONTO, source=SOURCE_SET)
-        parse = mocker.patch.object(
-            service,
-            "parse_reminder",
+        parse = mocker.patch(
+            "llm.reminder_parser.parse_reminder",
             return_value=ReminderParseResult(action="clarify", confirmation="When?"),
         )
         msg = mocker.MagicMock()

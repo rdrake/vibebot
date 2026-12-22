@@ -11,8 +11,8 @@ from zoneinfo import ZoneInfo
 
 import pytest
 from llm.identity import Caller, Identity
+from llm.reminder_parser import ReminderParseResult, parse_reminder, seconds_until_local
 from llm.reminders import MAX_PENDING_PER_USER, format_reminders
-from llm.service import ReminderParseResult, seconds_until_local
 from llm.turn import AssistantResult, Spend
 from llm.usertz import SOURCE_SET, UserTz
 
@@ -23,6 +23,7 @@ from .conftest import (
     make_reminder_row,
     put_reminder,
     reminder_names,
+    stub_model_calls,
 )
 
 if TYPE_CHECKING:
@@ -44,6 +45,7 @@ class TestReminderHelperMethods:
         mocker.patch.object(LLM, "registryValue", side_effect=make_registry_side_effect())
         plugin_init_patches(mocker)
         plugin = LLM(mock_irc)
+        stub_model_calls(plugin, mocker)
         back_reminders_with_sqlite(plugin.db, tmp_path / "reminders.db")
 
         return plugin
@@ -355,7 +357,7 @@ class TestReminderHelperMethods:
 
     def _stub_parse_for_schedule(self, plugin: MagicMock, action_prompt: str = "") -> None:
         """Make parse_reminder return a 60-second schedule result."""
-        plugin.llm_service.parse_reminder.return_value = ReminderParseResult(
+        plugin.parse_reminder.return_value = ReminderParseResult(
             action="schedule",
             seconds=60,
             message="ping",
@@ -530,7 +532,7 @@ class TestReminderHelperMethods:
 
         plugin._MetaSynchronized_rlock = threading.RLock()
         # 300s — the case that produced two live reminders before amendment.
-        plugin.llm_service.parse_reminder.return_value = ReminderParseResult(
+        plugin.parse_reminder.return_value = ReminderParseResult(
             action="schedule",
             seconds=300,
             message="ping",
@@ -672,7 +674,7 @@ class TestReminderHelperMethods:
         msg.server_tags = {}
 
         plugin._MetaSynchronized_rlock = threading.RLock()
-        plugin.llm_service.parse_reminder.return_value = ReminderParseResult(
+        plugin.parse_reminder.return_value = ReminderParseResult(
             action="schedule",
             seconds=120,
             message="post status update in #ops",
@@ -771,7 +773,7 @@ class TestParseReminderService:
 
     def test_parse_reminder_empty_text(self, service: MagicMock) -> None:
         """GIVEN empty text WHEN parsing THEN returns clarify without API call."""
-        result = service.parse_reminder("")
+        result = parse_reminder(service, "")
         assert result.action == "clarify"
         assert (
             "what to remind" in result.confirmation.lower()
@@ -780,7 +782,7 @@ class TestParseReminderService:
 
     def test_parse_reminder_too_long(self, service: MagicMock) -> None:
         """GIVEN text over 500 chars WHEN parsing THEN returns clarify without API call."""
-        result = service.parse_reminder("x" * 501)
+        result = parse_reminder(service, "x" * 501)
         assert result.action == "clarify"
         assert "too long" in result.confirmation.lower()
 
@@ -793,7 +795,7 @@ class TestParseReminderService:
         mock_completion.return_value = make_completion_response(
             '{"action": "schedule", "seconds": 60, "message": "test", "confirmation": "Set!"}'
         )
-        result = service.parse_reminder(text)
+        result = parse_reminder(service, text)
         assert result.action == "schedule"
 
     def test_parse_reminder_no_api_key(
@@ -807,7 +809,7 @@ class TestParseReminderService:
         """
         monkeypatch.delenv("XAI_API_KEY", raising=False)
 
-        result = service.parse_reminder("in 30 minutes test")
+        result = parse_reminder(service, "in 30 minutes test")
         assert result.action == "clarify"
         assert "XAI_API_KEY" in result.confirmation
 
@@ -821,7 +823,7 @@ class TestParseReminderService:
             '"message": "check build", "confirmation": "Reminder set for 30m."}'
         )
 
-        result = service.parse_reminder("in 30 minutes check build")
+        result = parse_reminder(service, "in 30 minutes check build")
 
         assert result.action == "schedule"
         assert result.seconds == 1800
@@ -852,8 +854,8 @@ class TestParseReminderService:
             )
         )
 
-        result = service.parse_reminder(
-            "next year renew the domain", user_tz=UserTz(tz=tz, source=SOURCE_SET)
+        result = parse_reminder(
+            service, "next year renew the domain", user_tz=UserTz(tz=tz, source=SOURCE_SET)
         )
 
         assert result.action == "schedule"
@@ -868,7 +870,7 @@ class TestParseReminderService:
             '"message": "check build", "confirmation": "Set."}'
         )
 
-        result = service.parse_reminder("in 30 minutes check build")
+        result = parse_reminder(service, "in 30 minutes check build")
 
         assert result.seconds == 1800
 
@@ -885,7 +887,7 @@ class TestParseReminderService:
             '"message": "standup", "confirmation": "Set."}'
         )
 
-        result = service.parse_reminder("at 9am standup")
+        result = parse_reminder(service, "at 9am standup")
 
         assert result.action == "clarify"
 
@@ -898,7 +900,7 @@ class TestParseReminderService:
             '{"action": "clarify", "confirmation": "When should I remind you?"}'
         )
 
-        result = service.parse_reminder("remind me")
+        result = parse_reminder(service, "remind me")
 
         assert result.action == "clarify"
         assert "When" in result.confirmation
@@ -908,7 +910,7 @@ class TestParseReminderService:
         mock_completion = mocker.patch("llm.service.provider.chat")
         mock_completion.return_value = make_completion_response("not valid json")
 
-        result = service.parse_reminder("in 30 minutes test")
+        result = parse_reminder(service, "in 30 minutes test")
 
         assert result.action == "clarify"
         assert "couldn't understand" in result.confirmation.lower()
@@ -923,7 +925,7 @@ class TestParseReminderService:
             '"message": "test", "confirmation": "Set!"}\n```'
         )
 
-        result = service.parse_reminder("in 1 minute test")
+        result = parse_reminder(service, "in 1 minute test")
 
         assert result.action == "schedule"
         assert result.seconds == 60
@@ -938,7 +940,7 @@ class TestParseReminderService:
             '"confirmation": "Reminder set for 20m.", "action_prompt": ""}'
         )
 
-        result = service.parse_reminder("in 20 minutes remind me to check backups")
+        result = parse_reminder(service, "in 20 minutes remind me to check backups")
 
         assert result.action == "schedule"
         assert result.action_prompt == ""
@@ -952,7 +954,7 @@ class TestParseReminderService:
             '{"action": "schedule", "seconds": -100, "message": "test", "confirmation": "Set!"}'
         )
 
-        result = service.parse_reminder("yesterday test")
+        result = parse_reminder(service, "yesterday test")
 
         assert result.action == "clarify"
 
@@ -961,7 +963,7 @@ class TestParseReminderService:
         mock_completion = mocker.patch("llm.service.provider.chat")
         mock_completion.side_effect = Exception("API error")
 
-        result = service.parse_reminder("in 30 minutes test")
+        result = parse_reminder(service, "in 30 minutes test")
 
         assert result.action == "clarify"
         assert "couldn't parse" in result.confirmation.lower()
@@ -975,7 +977,7 @@ class TestParseReminderService:
             '{"action": "schedule", "seconds": 0, "message": "test", "confirmation": "Set!"}'
         )
 
-        result = service.parse_reminder("now test")
+        result = parse_reminder(service, "now test")
 
         assert result.action == "clarify"
 
@@ -988,7 +990,7 @@ class TestParseReminderService:
             '{"action": "schedule", "seconds": 60, "confirmation": "Set!"}'
         )
 
-        result = service.parse_reminder("in 1 minute original text")
+        result = parse_reminder(service, "in 1 minute original text")
 
         assert result.action == "schedule"
         assert result.message == "in 1 minute original text"
@@ -1003,7 +1005,7 @@ class TestParseReminderService:
             '```json\n{"action": "schedule", "seconds": 120, "message": "test", "confirmation": "Set!"}'
         )
 
-        result = service.parse_reminder("in 2 minutes test")
+        result = parse_reminder(service, "in 2 minutes test")
 
         assert result.action == "schedule"
         assert result.seconds == 120
@@ -1028,7 +1030,7 @@ class TestParseReminderService:
             )
         )
 
-        result = service.parse_reminder("every 5 minutes check the build")
+        result = parse_reminder(service, "every 5 minutes check the build")
 
         assert result.action == "schedule"
         assert result.recurrence_seconds == 300
@@ -1060,7 +1062,7 @@ class TestParseReminderService:
             )
         )
 
-        result = service.parse_reminder("every 30 seconds check the build")
+        result = parse_reminder(service, "every 30 seconds check the build")
 
         assert result.action == "clarify"
         assert "one minute" in result.confirmation
@@ -1086,7 +1088,7 @@ class TestParseReminderService:
             )
         )
 
-        result = service.parse_reminder("every 10 seconds check the build")
+        result = parse_reminder(service, "every 10 seconds check the build")
 
         assert result.action == "clarify"
         assert "one minute" in result.confirmation
@@ -1111,7 +1113,7 @@ class TestParseReminderService:
             )
         )
 
-        result = service.parse_reminder("every Monday at 9am stand-up reminder")
+        result = parse_reminder(service, "every Monday at 9am stand-up reminder")
 
         assert result.action == "schedule"
         assert result.recurrence_seconds is None
@@ -1138,7 +1140,7 @@ class TestParseReminderService:
             )
         )
 
-        result = service.parse_reminder("in 5m let me know if the build passes")
+        result = parse_reminder(service, "in 5m let me know if the build passes")
 
         assert result.action == "schedule"
         assert result.watch_mode is True
@@ -1164,7 +1166,7 @@ class TestParseReminderService:
             )
         )
 
-        result = service.parse_reminder("every 5m check the build")
+        result = parse_reminder(service, "every 5m check the build")
 
         assert "(recurring" not in result.action_prompt
         assert result.action_prompt == "check the build"
@@ -1190,7 +1192,7 @@ class TestParseReminderService:
             )
         )
 
-        result = service.parse_reminder("in 5m let me know when CVE is patched")
+        result = parse_reminder(service, "in 5m let me know when CVE is patched")
 
         assert "(watch" not in result.action_prompt
         assert result.action_prompt == "check CVE status"
@@ -1216,7 +1218,7 @@ class TestParseReminderService:
             )
         )
 
-        result = service.parse_reminder("every monday do x")
+        result = parse_reminder(service, "every monday do x")
 
         assert result.action == "schedule"
         assert result.recurrence_rrule is None  # invalid rule cleared
@@ -1242,7 +1244,7 @@ class TestParseReminderService:
             )
         )
 
-        result = service.parse_reminder("daily at 8am do x")
+        result = parse_reminder(service, "daily at 8am do x")
 
         assert result.recurrence_rrule == "FREQ=DAILY;BYHOUR=8"
         assert result.recurrence_seconds is None
@@ -1268,7 +1270,7 @@ class TestParseReminderService:
             )
         )
 
-        result = service.parse_reminder("every hour do x")
+        result = parse_reminder(service, "every hour do x")
 
         assert result.recurrence_seconds == 3600
         assert result.recurrence_rrule is None
@@ -1291,7 +1293,7 @@ class TestParseReminderService:
             )
         )
 
-        result = service.parse_reminder("in 1m check the build")
+        result = parse_reminder(service, "in 1m check the build")
 
         assert result.watch_mode is False
 
@@ -1309,6 +1311,7 @@ class TestReminderDeliveryClosure:
         mocker.patch.object(LLM, "registryValue", side_effect=make_registry_side_effect())
         plugin_init_patches(mocker)
         plugin = LLM(mock_irc)
+        stub_model_calls(plugin, mocker)
         back_reminders_with_sqlite(plugin.db, tmp_path / "reminders.db")
 
         return plugin
@@ -1480,6 +1483,7 @@ class TestReminderActionDelivery:
         mocker.patch.object(LLM, "registryValue", side_effect=make_registry_side_effect())
         plugin_init_patches(mocker)
         plugin = LLM(mock_irc)
+        stub_model_calls(plugin, mocker)
         back_reminders_with_sqlite(plugin.db, tmp_path / "reminders.db")
         plugin.llm_service.sanitize_output.side_effect = lambda x: x
         return plugin
@@ -1496,7 +1500,7 @@ class TestReminderActionDelivery:
         mock_world.ircs = [active_irc]
         mocker.patch.object(plugin, "_check_rate_limit", return_value=False)
         mocker.patch.object(plugin, "_gather_history", return_value=([], []))
-        memories = mocker.patch.object(plugin, "_get_user_memories", return_value=["secret"])
+        memories = mocker.patch.object(plugin._memories, "facts", return_value=["secret"])
         plugin.db.get_instruction.return_value = "secret instruction"
         plugin.llm_service.assistant_completion.return_value = AssistantResult(
             content="ok", spend=Spend.ZERO
@@ -1538,7 +1542,7 @@ class TestReminderActionDelivery:
             "_gather_history",
             return_value=([{"role": "user", "content": "hi"}], [{"role": "user", "content": "c"}]),
         )
-        mocker.patch.object(plugin, "_get_user_memories", return_value=["prefers concise"])
+        mocker.patch.object(plugin._memories, "facts", return_value=["prefers concise"])
         plugin.db.get_instruction.return_value = "Be direct."
         plugin.llm_service.assistant_completion.return_value = AssistantResult(
             content="Build is green.", spend=Spend.ZERO
@@ -2060,6 +2064,7 @@ class TestRoutingGateAndMechanicalReschedule:
         mocker.patch.object(LLM, "registryValue", side_effect=make_registry_side_effect())
         plugin_init_patches(mocker)
         plugin = LLM(mock_irc)
+        stub_model_calls(plugin, mocker)
         back_reminders_with_sqlite(plugin.db, tmp_path / "reminders.db")
         plugin.llm_service.sanitize_output.side_effect = lambda x: x
         return plugin
@@ -2071,7 +2076,7 @@ class TestRoutingGateAndMechanicalReschedule:
         mock_world.ircs = [active_irc]
         mocker.patch.object(plugin, "_check_rate_limit", return_value=False)
         mocker.patch.object(plugin, "_gather_history", return_value=([], []))
-        mocker.patch.object(plugin, "_get_user_memories", return_value=[])
+        mocker.patch.object(plugin._memories, "facts", return_value=[])
         plugin.db.get_instruction.return_value = None
         return active_irc
 
@@ -2334,7 +2339,7 @@ class TestReminderAcks:
         that feeds fabricated "[reminder set: ...]" acks."""
 
         plugin, irc, msg = env
-        plugin.llm_service.parse_reminder.return_value = ReminderParseResult(
+        plugin.parse_reminder.return_value = ReminderParseResult(
             action="schedule", seconds=60, message="ping", confirmation="OK."
         )
         mocker.patch("llm.plugin.schedule.addEvent")

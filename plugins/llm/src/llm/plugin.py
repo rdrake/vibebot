@@ -11,7 +11,6 @@ import re
 import subprocess
 import threading
 import time
-import uuid
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -58,8 +57,9 @@ from .config import migrate_command_prefixes
 from .context import ContextConfig, ConversationContext, Role
 from .delivery import irc_has_caps
 from .executor import LLMExecutor
-from .identity import UNAUTHENTICATED_KEY_PREFIX, Caller, Identity
+from .identity import UNAUTHENTICATED_KEY_PREFIX, Caller, Identity, account_from_server_tags
 from .irc_lookup import network_of
+from .memories import Memories
 from .persistence import (
     LLMDatabase,
     UsageRank,
@@ -73,7 +73,8 @@ from .profile import (
     PROFILES,
 )
 from .reply_guards import REMINDER_MUTATION_CONTEXT_NOTES
-from .service import LLMService, account_from_server_tags
+from .service import LLMService
+from .subject_research import research_subjects
 from .tracing import TraceFilter, generate_request_id, request_id
 from .turn import SILENT_TOOLS, AssistantRequestContext, AssistantResult
 from .usertz import (
@@ -222,14 +223,6 @@ _HELP_URL = "https://rdrake.github.io/vibebot/"
 # stale history.
 _DRAW_CONTEXT_MAX_AGE_SECONDS = 60
 
-# Memory extraction. A candidate fact becomes a durable memory once it has been
-# seen _MEMORY_PROMOTION_THRESHOLD times; one left unreinforced for
-# _MEMORY_CANDIDATE_TTL_DAYS is pruned. Every _MEMORY_CLEANUP_INTERVAL passes
-# that promote something, the user's memories are cleaned up.
-_MEMORY_MAX_PER_USER = 50
-_MEMORY_PROMOTION_THRESHOLD = 2
-_MEMORY_CANDIDATE_TTL_DAYS = 14
-_MEMORY_CLEANUP_INTERVAL = 3
 
 # A message shaped like a question (interrogative opener, or ends in "?"). Used
 # on the chat path to spot a genuine question so a real-world one — asked in a
@@ -862,6 +855,7 @@ class LLM(callbacks.Plugin):
 
         # Every send from a worker thread goes through this.
         self.delivery = delivery.Delivery(self)
+        self._memories = Memories(self)
         # Reminders and scheduled LLM tasks: the rows are the schedule, and
         # one wakeup timer fires whatever is due (see agenda.py).
         self.clock = client_clock.ClientClock(self)
@@ -2926,7 +2920,7 @@ class LLM(callbacks.Plugin):
         from .prompts import SUBJECT_DOSSIER_BLOCK_FOOTER, SUBJECT_DOSSIER_BLOCK_HEADER
 
         try:
-            dossier = self.llm_service.subject_dossier(text, channel=channel)
+            dossier = research_subjects(self.llm_service, text, channel=channel)
         except Exception:
             self.log.exception("subject research failed (non-fatal) channel=%s", channel)
             return None
@@ -3436,200 +3430,6 @@ class LLM(callbacks.Plugin):
         )
         return history, channel_history
 
-    def _get_user_memories(self, nick: str) -> list[str]:
-        """Get memory facts for a user as a list of strings."""
-        if self.db is None:
-            return []
-        rows = self.db.get_memories(nick)
-        return [row.fact for row in rows]
-
-    def _schedule_memory_extraction(
-        self, nick: str, channel: str, user_text: str, assistant_response: str
-    ) -> None:
-        """Schedule background memory extraction for a user interaction.
-
-        Two-stage flow:
-
-        1. The extractor proposes new candidate facts and/or reinforces
-           existing ones. New entries land in ``memory_candidates`` with
-           ``mentions=1``; reinforcements bump that counter.
-        2. Once a candidate's ``mentions`` reaches
-           ``_MEMORY_PROMOTION_THRESHOLD`` it is promoted to ``memories`` and
-           removed from the candidate table. Untouched candidates older
-           than ``_MEMORY_CANDIDATE_TTL_DAYS`` are pruned on each pass.
-
-        Args:
-            nick: User's resolved identity
-            channel: Channel where the interaction happened
-            user_text: What the user said
-            assistant_response: What the bot replied
-        """
-        try:
-            existing_rows = self.db.get_memories(nick)
-            existing_facts = [r.fact for r in existing_rows]
-
-            if len(existing_rows) >= _MEMORY_MAX_PER_USER:
-                return
-
-            existing_candidates = self.db.get_memory_candidates(nick)
-            candidate_facts = [c.fact for c in existing_candidates]
-            snapshot_memory_ids = tuple(r.id for r in existing_rows)
-            snapshot_candidate_ids = tuple(c.id for c in existing_candidates)
-
-            def _extract_memories_bg() -> None:
-                # Short-circuit at the top — extraction may have been
-                # queued before die() but not yet started.
-                if self._llm_executor.closing:
-                    return
-                try:
-                    extraction = self.llm_service.extract_memories(
-                        nick,
-                        channel,
-                        user_text,
-                        assistant_response,
-                        existing_facts,
-                        candidate_facts,
-                    )
-                    if not extraction.add and not extraction.reinforce:
-                        self._prune_stale_memory_candidates(nick)
-                        return
-
-                    # Race protection: abort if memories or candidates
-                    # changed during the LLM call. The reinforce indices
-                    # reference our candidate snapshot, so a stale list
-                    # would mis-target rows.
-                    current = self.db.get_memories(nick)
-                    current_candidates = self.db.get_memory_candidates(nick)
-                    if (
-                        tuple(r.id for r in current) != snapshot_memory_ids
-                        or tuple(c.id for c in current_candidates) != snapshot_candidate_ids
-                    ):
-                        log.info(
-                            "Memory extraction for %s aborted: rows changed",
-                            nick,
-                        )
-                        return
-
-                    promoted: list[str] = []
-                    current_count = len(current)
-
-                    # Reinforce — bump existing candidates, promote any
-                    # that cross the threshold.
-                    for idx in extraction.reinforce:
-                        if not 0 <= idx < len(existing_candidates):
-                            continue
-                        cand = existing_candidates[idx]
-                        new_mentions = self.db.reinforce_memory_candidate(cand.id, nick)
-                        if new_mentions == 0:
-                            continue
-                        if (
-                            new_mentions >= _MEMORY_PROMOTION_THRESHOLD
-                            and current_count < _MEMORY_MAX_PER_USER
-                        ):
-                            self.db.save_memory(nick, cand.fact, cand.source_channel)
-                            self.db.delete_memory_candidate(cand.id, nick)
-                            promoted.append(cand.fact)
-                            current_count += 1
-
-                    # Add — new candidates start at mentions=1.
-                    for fact in extraction.add:
-                        self.db.add_memory_candidate(nick, fact, channel)
-
-                    self._prune_stale_memory_candidates(nick)
-
-                    if not promoted:
-                        return
-
-                    # Trigger cleanup if counter reaches interval — only
-                    # promotions count toward the cleanup cadence, since
-                    # they're what changes the durable memory set.
-                    count = self.db.increment_memory_saves(nick)
-                    if count >= _MEMORY_CLEANUP_INTERVAL:
-                        # Re-check closing before the cleanup pass:
-                        # extraction itself can take seconds.
-                        if self._llm_executor.closing:
-                            return
-                        self.db.reset_memory_saves(nick)
-                        self._run_memory_cleanup(nick, channel)
-
-                except Exception:
-                    log.exception("Memory extraction failed for %s", nick)
-
-            event_name = f"llm_memory_{uuid.uuid4().hex[:8]}"
-
-            def _enqueue() -> None:
-                if self._llm_executor.closing:
-                    return
-                self._llm_executor.submit(f"memory_extract:{nick}", _extract_memories_bg)
-
-            schedule.addEvent(_enqueue, time.time() + 0.1, name=event_name)
-
-        except Exception:
-            log.exception("Memory extraction scheduling failed for %s", nick)
-
-    def _prune_stale_memory_candidates(self, nick: str) -> None:
-        """Drop candidates whose last_seen is older than _MEMORY_CANDIDATE_TTL_DAYS."""
-        cutoff = time.time() - (_MEMORY_CANDIDATE_TTL_DAYS * 86400)
-        try:
-            self.db.prune_memory_candidates(nick, cutoff)
-        except Exception:
-            log.exception("Memory candidate pruning failed for %s", nick)
-
-    def _run_memory_cleanup(self, nick: str, channel: str) -> ToolCallbackResult:
-        """Run memory cleanup for a user. Returns a ToolCallbackResult."""
-        from .assistant import ToolCallbackResult as _ToolCallbackResult
-
-        snapshot = self.db.get_memories(nick)
-        if len(snapshot) < 2:
-            return _ToolCallbackResult(True, "Not enough memories to clean up.")
-
-        before_count = len(snapshot)
-        result = self.llm_service.cleanup_memories(nick, channel, snapshot)
-
-        if result.error:
-            log.warning("Memory cleanup failed for %s: %s", nick, result.error)
-            short = result.error.split(":")[0] if ":" in result.error else result.error
-            return _ToolCallbackResult(False, f"Cleanup failed ({short}). Try again later.")
-
-        # Abort if memory rows changed during LLM call (race protection).
-        # Compare row IDs — a delete+insert preserving count would otherwise
-        # let cleanup mis-target indices.
-        current = self.db.get_memories(nick)
-        snapshot_ids = tuple(r.id for r in snapshot)
-        current_ids = tuple(r.id for r in current)
-        if current_ids != snapshot_ids:
-            return _ToolCallbackResult(True, "Cleanup skipped — memories changed while processing.")
-
-        # Apply drops
-        dropped = 0
-        for idx in result.drop:
-            if 0 <= idx < len(snapshot):
-                self.db.delete_memory(nick, snapshot[idx].id)
-                dropped += 1
-
-        # Apply merges: delete sources, insert merged fact
-        merged = 0
-        merged_sources = 0
-        for entry in result.merge:
-            sources = [snapshot[i] for i in entry.indices if 0 <= i < len(snapshot)]
-            if not sources:
-                continue
-            oldest = min(sources, key=lambda s: s.created_at)
-            for source in sources:
-                self.db.delete_memory(nick, source.id)
-            self.db.save_memory(nick, entry.text, oldest.source_channel)
-            merged += 1
-            merged_sources += len(sources)
-        after_count = before_count - dropped - merged_sources + merged
-
-        parts = [f"Before: {before_count}"]
-        if dropped:
-            parts.append(f"dropped: {dropped}")
-        if merged:
-            parts.append(f"merged: {merged_sources} → {merged}")
-        parts.append(f"after: {after_count}")
-        return _ToolCallbackResult(True, " | ".join(parts))
-
     def _usage_status(self, result: AssistantResult, *, delivered: bool) -> tuple[str, str]:
         """``(status, error_detail)`` for an assistant turn's usage row.
 
@@ -3722,7 +3522,7 @@ class LLM(callbacks.Plugin):
         # is a wasted LLM call (and could land on someone else's account key).
         personal_key = caller.identity.personal_key
         if command in _MEMORY_COMMANDS and stored and personal_key:
-            self._schedule_memory_extraction(personal_key, channel, text, result.content)
+            self._memories.learn(personal_key, channel, text, result.content)
 
     def ask(
         self,
@@ -4029,7 +3829,7 @@ class LLM(callbacks.Plugin):
 
             # Personal data: read only through the personal key.
             personal_key = caller.identity.personal_key
-            memories = self._get_user_memories(personal_key) if personal_key else []
+            memories = self._memories.facts(personal_key) if personal_key else []
             user_instruction = self.db.get_instruction(personal_key) if personal_key else None
 
             # Personality overlay assembly.
@@ -4192,7 +3992,7 @@ class LLM(callbacks.Plugin):
                     search_fn=lambda q: self.llm_service.search_completion(q, channel=channel),
                     fetch_fn=lambda u: self.llm_service.url_completion(u, channel=channel),
                     draw_fn=lambda p, **kw: self._draw_for_assistant(irc, msg, p, **kw),
-                    cleanup_fn=lambda n: self._run_memory_cleanup(n, channel),
+                    cleanup_fn=lambda n: self._memories.tidy(n, channel),
                     extra_tools=extra_tools,
                     extra_handlers=combined_handlers,
                     manage_typing=False,
@@ -4742,10 +4542,10 @@ class LLM(callbacks.Plugin):
             channel = caller.reply_target
             if self._run_preflight(irc, msg, text, "ask", require_account=False).blocked:
                 return
-            # The permit lives here, not in _run_memory_cleanup: that also runs
+            # The permit lives here, not in Memories.tidy: that also runs
             # as an assistant tool inside a turn that already holds one.
             with self._allow_concurrent(), self._llm_executor.permit():
-                summary = self._run_memory_cleanup(target, channel)
+                summary = self._memories.tidy(target, channel)
             irc.reply(summary.message, prefixNick=False)
 
         elif len(parts) == 1:

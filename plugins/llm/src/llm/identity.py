@@ -142,3 +142,13 @@ class Caller:
         """
         channel = where if where and ircutils.isChannel(where) else None
         return cls(Identity(raw_nick, account), channel)
+
+
+def account_from_server_tags(msg: IrcMsg) -> str | None:
+    """The account IRCv3 ``account-tag`` puts on a message, or None when logged out."""
+    if not msg.server_tags:
+        return None
+    tag = msg.server_tags.get("account")
+    if tag and tag != "*":
+        return tag
+    return None

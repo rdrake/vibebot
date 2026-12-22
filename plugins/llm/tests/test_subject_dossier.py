@@ -25,6 +25,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from llm.subject_research import research_subjects
+
 from .conftest import make_completion_response
 
 if TYPE_CHECKING:
@@ -58,7 +60,7 @@ class TestDossierParsing:
             "(source: Imperial War Museums)",
         )
 
-        result = service.subject_dossier("churchill during the blitz", channel="#test")
+        result = research_subjects(service, "churchill during the blitz", channel="#test")
 
         assert result.text.count("\n") == 1
         assert "Winston Churchill" in result.text
@@ -81,7 +83,7 @@ class TestDossierParsing:
             "\nNote that appearance details vary between sources.",
         )
 
-        result = service.subject_dossier("amelia earhart taking off", channel="#test")
+        result = research_subjects(service, "amelia earhart taking off", channel="#test")
 
         assert result.text == (
             "- Amelia Earhart — slim woman in her thirties, cropped wavy hair, "
@@ -103,7 +105,7 @@ class TestDossierParsing:
             "individuals. Let me know if I can help another way.",
         )
 
-        result = service.subject_dossier("a real person", channel="#test")
+        result = research_subjects(service, "a real person", channel="#test")
 
         assert result.text == ""
 
@@ -112,8 +114,8 @@ class TestDossierParsing:
         service, _ = make_service()
         _answering(mocker, service, "NONE")
 
-        result = service.subject_dossier(
-            "a slow aerial shot over a pine forest at sunrise", channel="#test"
+        result = research_subjects(
+            service, "a slow aerial shot over a pine forest at sunrise", channel="#test"
         )
 
         assert result.text == ""
@@ -128,7 +130,7 @@ class TestDossierParsing:
             "• Graceland — white-columned Memphis mansion (source: graceland.com)",
         )
 
-        result = service.subject_dossier("elvis at graceland", channel="#test")
+        result = research_subjects(service, "elvis at graceland", channel="#test")
 
         assert result.text.splitlines() == [
             "- Elvis Presley — pompadour, white jumpsuit",
@@ -148,7 +150,7 @@ class TestDossierParsing:
             "\n".join(f"- Subject {i} — a description (source: site)" for i in range(20)),
         )
 
-        result = service.subject_dossier("a crowd scene", channel="#test")
+        result = research_subjects(service, "a crowd scene", channel="#test")
 
         assert len(result.text.splitlines()) == 8
 
@@ -157,7 +159,7 @@ class TestDossierParsing:
         service, _ = make_service()
         _answering(mocker, service, f"- Subject — {'x' * 4000} (source: site)")
 
-        result = service.subject_dossier("a subject", channel="#test")
+        result = research_subjects(service, "a subject", channel="#test")
 
         assert len(result.text) <= 1500
 
@@ -178,7 +180,7 @@ class TestDossierParsing:
             "(source: Wikipedia)",
         )
 
-        result = service.subject_dossier("Stinky Lads do Hong Kong", channel="#test")
+        result = research_subjects(service, "Stinky Lads do Hong Kong", channel="#test")
 
         assert result.text == ("- Hong Kong — dense neon-lit streets, 1980s taxis, harbour skyline")
 
@@ -191,7 +193,7 @@ class TestDossierParsing:
             "- Churchill — heavyset, bald, cigar  (Source: en.wikipedia.org/wiki/Winston_Churchill)",
         )
 
-        result = service.subject_dossier("churchill", channel="#test")
+        result = research_subjects(service, "churchill", channel="#test")
 
         assert result.text == "- Churchill — heavyset, bald, cigar"
 
@@ -202,7 +204,7 @@ class TestDossierModel:
         service, _ = make_service(assistantModel="anthropic/claude-haiku-5-5")
         call = _answering(mocker, service, "- A — b")
 
-        result = service.subject_dossier("x", channel="#test")
+        result = research_subjects(service, "x", channel="#test")
 
         assert call.call_args.args[0] == "anthropic/claude-haiku-5-5"
         assert result.model == "anthropic/claude-haiku-5-5"
@@ -214,7 +216,7 @@ class TestDossierModel:
         service, _ = make_service(assistantModel="xai/grok-4-1-fast-non-reasoning")
         call = _answering(mocker, service, "- A — b")
 
-        result = service.subject_dossier("x", channel="#test")
+        result = research_subjects(service, "x", channel="#test")
 
         assert call.call_args.args[0] == SEARCH_MODEL
         assert result.model == SEARCH_MODEL
@@ -233,7 +235,7 @@ class TestDossierFailureAndSpend:
         service, _ = make_service()
         mocker.patch("llm.service.provider.search", side_effect=RuntimeError("boom"))
 
-        result = service.subject_dossier("churchill", channel="#test")
+        result = research_subjects(service, "churchill", channel="#test")
 
         assert result.text == ""
         assert result.cost == 0.0
@@ -247,7 +249,7 @@ class TestDossierFailureAndSpend:
         service, _ = make_service()
         _answering(mocker, service, "- A — b", prompt_tokens=123, completion_tokens=45)
 
-        result = service.subject_dossier("x", channel="#test")
+        result = research_subjects(service, "x", channel="#test")
 
         assert result.prompt_tokens == 123
         assert result.completion_tokens == 45
@@ -261,7 +263,7 @@ class TestDossierFailureAndSpend:
         service, _ = make_service()
         call = _answering(mocker, service, "NONE")
 
-        service.subject_dossier("draw {this} and {that}", channel="#test")
+        research_subjects(service, "draw {this} and {that}", channel="#test")
 
         sent = call.call_args.args[1]
         assert "{this}" in sent

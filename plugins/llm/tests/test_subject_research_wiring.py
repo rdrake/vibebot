@@ -26,7 +26,7 @@ def _assistant_result(content: str = "Here you go."):
 
 
 def _dossier(text: str, **usage):
-    from llm.service import SubjectDossier
+    from llm.subject_research import SubjectDossier
 
     return SubjectDossier(
         text=text,
@@ -48,7 +48,7 @@ def researching_plugin(plugin_env, mocker):
     plugin.registryValue.side_effect = make_registry_side_effect()
     plugin.llm_service.assistant_completion.side_effect = None
     plugin.llm_service.assistant_completion.return_value = _assistant_result()
-    plugin.llm_service.subject_dossier.return_value = _dossier(_FACTS)
+    plugin.research_subjects.return_value = _dossier(_FACTS)
     mocker.patch.object(plugin._verse, "context_for", return_value=None)
     return plugin, mock_irc, mock_msg
 
@@ -66,8 +66,8 @@ class TestResearchSeam:
 
         plugin.draw(mock_irc, mock_msg, ["churchill", "on", "a", "balcony"])
 
-        plugin.llm_service.subject_dossier.assert_called_once()
-        assert plugin.llm_service.subject_dossier.call_args.args[0] == "churchill on a balcony"
+        plugin.research_subjects.assert_called_once()
+        assert plugin.research_subjects.call_args.args[1] == "churchill on a balcony"
 
     def test_nothing_to_research_leaves_the_prompt_alone(self, researching_plugin) -> None:
         """GIVEN a pure-fiction request WHEN researched THEN no block is added.
@@ -76,7 +76,7 @@ class TestResearchSeam:
         block's worth of prompt to say so would be worse than not asking.
         """
         plugin, mock_irc, mock_msg = researching_plugin
-        plugin.llm_service.subject_dossier.return_value = _dossier("")
+        plugin.research_subjects.return_value = _dossier("")
 
         plugin.draw(mock_irc, mock_msg, ["a", "pine", "forest", "at", "sunrise"])
 
@@ -119,7 +119,7 @@ class TestResearchSeam:
         """GIVEN research that used tokens on a model with no price WHEN it
         returns THEN its row is still written, so the token count is not lost."""
         plugin, mock_irc, mock_msg = researching_plugin
-        plugin.llm_service.subject_dossier.return_value = _dossier(
+        plugin.research_subjects.return_value = _dossier(
             _FACTS, prompt_tokens=100, completion_tokens=50, cost=0.0
         )
 
@@ -135,7 +135,7 @@ class TestResearchSeam:
         exception log already records, and pollutes the spend table doing it.
         """
         plugin, mock_irc, mock_msg = researching_plugin
-        plugin.llm_service.subject_dossier.return_value = _dossier(
+        plugin.research_subjects.return_value = _dossier(
             "", prompt_tokens=0, completion_tokens=0, cost=0.0
         )
 
@@ -171,7 +171,7 @@ class TestDrawResearch:
             order.append("typing"),
             lambda: None,
         )[1]
-        plugin.llm_service.subject_dossier.side_effect = lambda *a, **k: (
+        plugin.research_subjects.side_effect = lambda *a, **k: (
             order.append("research"),
             _dossier(_FACTS),
         )[1]
@@ -183,7 +183,7 @@ class TestDrawResearch:
     def test_research_failure_still_draws(self, researching_plugin) -> None:
         """GIVEN the research raises WHEN @draw runs THEN the image is still planned."""
         plugin, mock_irc, mock_msg = researching_plugin
-        plugin.llm_service.subject_dossier.side_effect = RuntimeError("provider down")
+        plugin.research_subjects.side_effect = RuntimeError("provider down")
 
         plugin.draw(mock_irc, mock_msg, ["churchill", "on", "a", "balcony"])
 

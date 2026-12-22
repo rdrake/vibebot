@@ -25,6 +25,7 @@ from supybot.i18n import PluginInternationalization
 from . import pictures, provider
 from .assistant import AssistantToolExecutor, ToolResult, get_tools_for_profile
 from .context import Role
+from .messages import build_messages
 from .profile import PROFILE_CHAT, PROFILE_VERSE, PROFILES
 from .prompts import (
     BRIDGE_TOOLS_GUIDANCE,
@@ -605,7 +606,8 @@ class AssistantTurn:
         self._log_history_strip(past)
         # Memories go in a user message after the static prefix, which keeps
         # the system prompt cacheable across users.
-        return service._build_messages(
+        return build_messages(
+            service,
             request.prompt,
             self._usable_images(),
             history=past.history,

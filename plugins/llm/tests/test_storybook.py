@@ -24,7 +24,7 @@ def test_storybook_illustration_rules_scale_with_budget():
     assert "GENEROUSLY" in many and "2 to 4" in many
 
 
-def test_generate_storybook_honours_max_images_override(make_service, mocker, tmp_path):
+def test_storybook_honours_max_images_override(make_service, mocker, tmp_path):
     """An explicit max_images overrides verseStorybookMaxImages for both the
     prompt budget and the image cap (the ambient prose-first path uses this)."""
     service, plugin = make_service(
@@ -51,7 +51,7 @@ def test_generate_storybook_honours_max_images_override(make_service, mocker, tm
     assert struct.call_args.kwargs["max_images"] == 1
 
 
-def test_generate_story_struct_prose_first_prompt_when_budget_low(make_service, mocker):
+def test_compose_prose_first_prompt_when_budget_low(make_service, mocker):
     service, plugin = make_service(verseStorybookMaxImages=5)
     ask = mocker.patch.object(service, "_ask_completion", return_value="not json")
     StoryWriter(service)._compose("the lads", channel="#c", persona="v", max_images=1)
@@ -105,7 +105,7 @@ def test_embed_strips_user_injected_image():
     assert "![c](u.jpg)" in out
 
 
-def test_generate_story_struct_parses_and_validates(make_service, mocker):
+def test_compose_parses_and_validates(make_service, mocker):
     service, plugin = make_service(verseStorybookMaxImages=3)
     payload = (
         "Here is your tale! ```json\n"
@@ -123,7 +123,7 @@ def test_generate_story_struct_parses_and_validates(make_service, mocker):
     assert "[[illustration:1]]" in out["story_markdown"]
 
 
-def test_generate_story_struct_injects_world_context(make_service, mocker):
+def test_compose_injects_world_context(make_service, mocker):
     """A non-empty world_context grounds the generator: the canon roster must
     reach the system prompt so the model uses established names."""
     service, plugin = make_service(verseStorybookMaxImages=3)
@@ -143,7 +143,7 @@ def test_generate_story_struct_injects_world_context(make_service, mocker):
     assert "Assgas Archie: Y11 windbag" in system_prompt
 
 
-def test_generate_story_struct_no_world_block_when_empty(make_service, mocker):
+def test_compose_no_world_block_when_empty(make_service, mocker):
     """Empty world_context (non-verse caller) leaves the prompt unchanged —
     no dangling WORLD header."""
     service, plugin = make_service(verseStorybookMaxImages=3)
@@ -156,7 +156,7 @@ def test_generate_story_struct_no_world_block_when_empty(make_service, mocker):
     assert "WORLD & CAST" not in ask.call_args.args[0]
 
 
-def test_generate_story_struct_injects_scene_context(make_service, mocker):
+def test_compose_injects_scene_context(make_service, mocker):
     """A non-empty scene_context is folded into the user prompt so a thin brief
     draws on what actually happened. Empty leaves the brief untouched."""
     service, plugin = make_service(verseStorybookMaxImages=3)
@@ -176,7 +176,7 @@ def test_generate_story_struct_injects_scene_context(make_service, mocker):
     assert "RECENT SCENE" not in ask.call_args.args[1]
 
 
-def test_generate_story_struct_retries_then_fails(make_service, mocker):
+def test_compose_retries_then_fails(make_service, mocker):
     service, plugin = make_service(verseStorybookMaxImages=3)
     m = mocker.patch.object(service, "_ask_completion", return_value="no json here")
     out = StoryWriter(service)._compose(
@@ -219,7 +219,7 @@ def test_validate_story_obj_captures_style():
     assert parse_story({"title": "T", "style": 7, "story_markdown": "x"})["style"] == ""
 
 
-def test_generate_storybook_applies_model_style_to_every_image(make_service, mocker, tmp_path):
+def test_storybook_applies_model_style_to_every_image(make_service, mocker, tmp_path):
     """The model-authored style is prepended to EVERY illustration prompt so the
     stateless image model stays consistent panel to panel."""
     service, plugin = make_service(httpRoot=str(tmp_path), httpUrlBase="http://h/llm")
@@ -254,7 +254,7 @@ def test_generate_storybook_applies_model_style_to_every_image(make_service, moc
     assert "kickoff" in prompts[0] and "the winning goal" in prompts[1]
 
 
-def test_generate_storybook_falls_back_to_default_style(make_service, mocker, tmp_path):
+def test_storybook_falls_back_to_default_style(make_service, mocker, tmp_path):
     """No model style → the generic fairytale prefix, preserving prior behaviour."""
     service, plugin = make_service(httpRoot=str(tmp_path), httpUrlBase="http://h/llm")
     mocker.patch.object(
@@ -282,7 +282,7 @@ def test_generate_storybook_falls_back_to_default_style(make_service, mocker, tm
     assert gen.call_args.args[0] == "storybook illustration, painted fairytale style: p"
 
 
-def test_generate_storybook_embeds_and_saves(make_service, mocker, tmp_path):
+def test_storybook_embeds_and_saves(make_service, mocker, tmp_path):
     service, plugin = make_service(httpRoot=str(tmp_path), httpUrlBase="http://h/llm")
     mocker.patch.object(
         StoryWriter,
@@ -311,7 +311,7 @@ def test_generate_storybook_embeds_and_saves(make_service, mocker, tmp_path):
     assert "<img" in page and 'src="img_fox.jpg"' in page  # bare filename embedded
 
 
-def test_generate_storybook_image_failure_drops_marker(make_service, mocker, tmp_path):
+def test_storybook_image_failure_drops_marker(make_service, mocker, tmp_path):
     service, plugin = make_service(httpRoot=str(tmp_path), httpUrlBase="http://h/llm")
     mocker.patch.object(
         StoryWriter,
@@ -340,7 +340,7 @@ def test_generate_storybook_image_failure_drops_marker(make_service, mocker, tmp
     assert "[[illustration:1]]" not in page
 
 
-def test_generate_storybook_image_none_drops_marker(make_service, mocker, tmp_path):
+def test_storybook_image_none_drops_marker(make_service, mocker, tmp_path):
     service, plugin = make_service(httpRoot=str(tmp_path), httpUrlBase="http://h/llm")
     mocker.patch.object(
         StoryWriter,
@@ -361,7 +361,7 @@ def test_generate_storybook_image_none_drops_marker(make_service, mocker, tmp_pa
     assert res is not None and res.image_count == 0
 
 
-def test_generate_storybook_caps_images(make_service, mocker, tmp_path):
+def test_storybook_caps_images(make_service, mocker, tmp_path):
     service, plugin = make_service(
         httpRoot=str(tmp_path), httpUrlBase="http://h/llm", verseStorybookMaxImages=3
     )
@@ -387,7 +387,7 @@ def test_generate_storybook_caps_images(make_service, mocker, tmp_path):
     assert gen.call_count == 3  # capped at verseStorybookMaxImages
 
 
-def test_generate_storybook_none_when_story_fails(make_service, mocker):
+def test_storybook_none_when_story_fails(make_service, mocker):
     service, plugin = make_service()
     mocker.patch.object(StoryWriter, "_compose", return_value=None)
     assert (
@@ -531,7 +531,7 @@ def test_storybook_job_pm_delivers_to_nick(plugin_env, mocker):
     assert "story_x.html" in text
 
 
-def test_generate_storybook_books_a_refused_draw_that_billed(make_service, mocker, tmp_path):
+def test_storybook_books_a_refused_draw_that_billed(make_service, mocker, tmp_path):
     """GIVEN one draw raises a refusal the provider still charged WHEN the
     page is built THEN that refusal's cost is in the page total, not lost."""
     service, _plugin = make_service(httpRoot=str(tmp_path), httpUrlBase="http://h/llm")
@@ -566,7 +566,7 @@ def test_generate_storybook_books_a_refused_draw_that_billed(make_service, mocke
     assert isinstance(billed.call_args.args[0], RuntimeError)
 
 
-def test_generate_story_struct_sends_the_brief_as_the_request(make_service, mocker):
+def test_compose_sends_the_brief_as_the_request(make_service, mocker):
     """The user's brief is what the model is asked for; the generic request is
     only for an empty brief."""
     service, _plugin = make_service(verseStorybookMaxImages=3)

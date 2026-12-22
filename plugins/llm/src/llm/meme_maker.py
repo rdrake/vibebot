@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 from supybot.i18n import PluginInternationalization
 
-from . import meme, meme_render, meme_topics
+from . import meme, meme_picker, meme_render, meme_topics
 from .assistant import ToolResult
 from .pictures import download
 
@@ -238,7 +238,8 @@ class MemeMaker:
         catalog = self.catalog()
         if catalog is None:
             return None, _("Meme templates are unavailable right now.")
-        pick = self._host.llm_service.meme_pick(
+        pick = meme_picker.pick_template(
+            self._host.llm_service,
             request,
             catalog_brief=meme.catalog_brief(
                 catalog,

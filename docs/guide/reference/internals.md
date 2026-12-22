@@ -57,7 +57,10 @@ plugins/llm/src/llm/
 ├── plugin.py          # IRC command surface + Limnoria glue
 ├── addressing.py      # Is a line meant for the bot?
 ├── delivery.py        # Line shaping and thread-safe sending
-├── service.py         # Completions, media, sanitisation, output shaping
+├── service.py         # One model call: model, key, cache lane, logs, errors, clean text
+├── messages.py        # The message list of a turn, ordered for caching
+├── memories.py        # Learns, promotes, prunes and tidies facts about users
+├── reminder_parser.py # Turns a reminder request into a time and a task
 ├── turn.py            # One assistant turn: ask, run tools, check the reply
 ├── artist.py          # Draws: @draw, storybook pictures, meme pictures
 ├── webroot.py         # Stores the pages and images the bot links to

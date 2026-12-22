@@ -17,6 +17,7 @@ from supybot import ircdb, world
 from .. import delivery
 from ..executor import RecursiveSubmitError
 from ..identity import Caller
+from ..messages import format_channel_history
 from .avatar import _VerseToolResult, build_story_world_context
 from .engine import ambient_intent
 from .stores import find_avatar
@@ -161,9 +162,7 @@ class Storybooks:
         try:
             _personal, channel_history = self._host._gather_history(caller)
             if channel_history:
-                scene_context = self._host.llm_service._format_channel_history(channel_history)[
-                    :2000
-                ]
+                scene_context = format_channel_history(channel_history)[:2000]
         except Exception:
             self._host.log.exception(
                 "storybook scene-context gather failed (non-fatal) channel=%s", channel
