@@ -8,6 +8,7 @@ still has to answer, and every step's usage is booked.
 from __future__ import annotations
 
 import pytest
+from llm.meme_picker import pick_template
 from llm.prompts import MEME_SEARCH_NOTE
 
 from .conftest import make_completion_response, make_tool_call
@@ -32,7 +33,7 @@ class TestWithoutSearch:
             service, "_timed_completion", return_value=make_completion_response(_ANSWER)
         )
 
-        pick = service.meme_pick("waiting for CI", catalog_brief="drake | ...", channel="#t")
+        pick = pick_template(service, "waiting for CI", catalog_brief="drake | ...", channel="#t")
 
         assert pick.content == _ANSWER and pick.error is None
         kwargs = completion.call_args.kwargs
@@ -46,8 +47,12 @@ class TestWithoutSearch:
             service, "_timed_completion", return_value=make_completion_response(_ANSWER)
         )
 
-        service.meme_pick(
-            "bob at work", catalog_brief="drake | ...", channel="#t", context="CANON: Bob is a cat"
+        pick_template(
+            service,
+            "bob at work",
+            catalog_brief="drake | ...",
+            channel="#t",
+            context="CANON: Bob is a cat",
         )
 
         user_turn = completion.call_args.kwargs["messages"][1]["content"]
@@ -70,8 +75,8 @@ class TestSearchLoop:
             searched.append(query)
             return "skeleton | Waiting Skeleton | 2 | ..."
 
-        pick = service.meme_pick(
-            "waiting for CI", catalog_brief="drake | ...", channel="#t", search=search
+        pick = pick_template(
+            service, "waiting for CI", catalog_brief="drake | ...", channel="#t", search=search
         )
 
         assert pick.content == _ANSWER
@@ -98,8 +103,8 @@ class TestSearchLoop:
             service, "_timed_completion", return_value=make_completion_response(_ANSWER)
         )
 
-        pick = service.meme_pick(
-            "drake", catalog_brief="drake | ...", channel="#t", search=lambda q: ""
+        pick = pick_template(
+            service, "drake", catalog_brief="drake | ...", channel="#t", search=lambda q: ""
         )
 
         assert pick.content == _ANSWER
@@ -117,8 +122,12 @@ class TestSearchLoop:
         )
         searched: list[str] = []
 
-        pick = service.meme_pick(
-            "x", catalog_brief="", channel="#t", search=lambda q: searched.append(q) or "rows"
+        pick = pick_template(
+            service,
+            "x",
+            catalog_brief="",
+            channel="#t",
+            search=lambda q: searched.append(q) or "rows",
         )
 
         assert pick.content == _ANSWER
@@ -147,8 +156,12 @@ class TestSearchLoop:
         )
         searched: list[str] = []
 
-        service.meme_pick(
-            "x", catalog_brief="", channel="#t", search=lambda q: searched.append(q) or "rows"
+        pick_template(
+            service,
+            "x",
+            catalog_brief="",
+            channel="#t",
+            search=lambda q: searched.append(q) or "rows",
         )
 
         assert searched == ["a", "b"]
@@ -166,8 +179,12 @@ class TestSearchLoop:
         )
         searched: list[str] = []
 
-        pick = service.meme_pick(
-            "x", catalog_brief="", channel="#t", search=lambda q: searched.append(q) or "rows"
+        pick = pick_template(
+            service,
+            "x",
+            catalog_brief="",
+            channel="#t",
+            search=lambda q: searched.append(q) or "rows",
         )
 
         assert searched == [""] and pick.content == _ANSWER
@@ -182,7 +199,7 @@ class TestSearchLoop:
             ],
         )
 
-        pick = service.meme_pick("x", catalog_brief="", channel="#t", search=lambda q: "rows")
+        pick = pick_template(service, "x", catalog_brief="", channel="#t", search=lambda q: "rows")
 
         assert pick.content is None and pick.error
         assert pick.prompt_tokens == 10

@@ -15,7 +15,7 @@ from typing import Any
 import pytest
 from llm import meme, meme_render
 from llm.identity import Caller
-from llm.service import MemePick
+from llm.meme_picker import MemePick
 from PIL import Image, ImageFile
 
 from .conftest import huge_png, make_registry_side_effect
@@ -75,7 +75,7 @@ def meme_plugin(plugin_env, mocker, tmp_path):
     )
     # The picker declines unless a test says otherwise, so a resolver miss
     # still reads as the did-you-mean list.
-    plugin.llm_service.meme_pick.return_value = MemePick(
+    plugin.pick_template.return_value = MemePick(
         '{"template": null, "reason": "Nothing fits."}', "test-model"
     )
     return plugin, mock_irc, mock_msg
@@ -177,7 +177,7 @@ class TestMemeCommand:
         mock_irc.error.assert_called_once()
         assert mock_irc.error.call_args.args[0] == "Meme templates are unavailable right now."
         dossier.assert_not_called()
-        plugin.llm_service.meme_pick.assert_not_called()
+        plugin.pick_template.assert_not_called()
         plugin.llm_service._begin_typing.assert_not_called()
 
     def test_requires_an_account(self, meme_plugin) -> None:
@@ -194,7 +194,7 @@ class TestPickerInCommand:
 
     def test_unnamed_request_is_picked_and_rendered(self, meme_plugin, rendered) -> None:
         plugin, mock_irc, mock_msg = meme_plugin
-        plugin.llm_service.meme_pick.return_value = MemePick(
+        plugin.pick_template.return_value = MemePick(
             '{"template": "drake", "lines": ["waiting for ci", "pushing anyway"]}',
             "test-model",
             prompt_tokens=5000,
@@ -204,12 +204,9 @@ class TestPickerInCommand:
 
         plugin.meme(mock_irc, mock_msg, ["waiting for CI"])
 
-        request = plugin.llm_service.meme_pick.call_args.args[0]
+        request = plugin.pick_template.call_args.args[1]
         assert request == "waiting for CI"
-        assert (
-            "drake | Drakeposting | 2"
-            in plugin.llm_service.meme_pick.call_args.kwargs["catalog_brief"]
-        )
+        assert "drake | Drakeposting | 2" in plugin.pick_template.call_args.kwargs["catalog_brief"]
         assert rendered.call_args.args[2] == ["waiting for ci", "pushing anyway"]
         assert _saved(plugin).startswith(b"\x89PNG")
         assert (
@@ -225,7 +222,7 @@ class TestPickerInCommand:
 
         plugin.meme(mock_irc, mock_msg, ["something about girlfriends"])
 
-        search = plugin.llm_service.meme_pick.call_args.kwargs["search"]
+        search = plugin.pick_template.call_args.kwargs["search"]
         assert search("boyfriend").startswith("db | Distracted Boyfriend | 3")
         assert "No templates match" in search("zzzz")
 
@@ -234,7 +231,7 @@ class TestPickerInCommand:
 
         plugin.meme(mock_irc, mock_msg, ["how did you get so strong | i do one push-up"])
 
-        assert plugin.llm_service.meme_pick.call_args.args[0] == (
+        assert plugin.pick_template.call_args.args[1] == (
             "how did you get so strong | i do one push-up"
         )
         error = mock_irc.error.call_args.args[0]
@@ -243,13 +240,13 @@ class TestPickerInCommand:
     def test_sentence_that_fuzzy_matches_a_name_is_a_request(self, meme_plugin) -> None:
         """Six of seven words overlap Drakeposting's keywords; still a request."""
         plugin, mock_irc, mock_msg = meme_plugin
-        plugin.llm_service.meme_pick.return_value = MemePick(
+        plugin.pick_template.return_value = MemePick(
             '{"template": "drake", "lines": ["left on unread", "flamethrowers"]}', "test-model"
         )
 
         plugin.meme(mock_irc, mock_msg, ["left on unread or left on read flamethrowers"])
 
-        assert plugin.llm_service.meme_pick.call_args.args[0] == (
+        assert plugin.pick_template.call_args.args[1] == (
             "left on unread or left on read flamethrowers"
         )
         assert mock_irc.reply.call_args.args[0].endswith("drake | left on unread | flamethrowers")
@@ -259,7 +256,7 @@ class TestPickerInCommand:
 
         plugin.meme(mock_irc, mock_msg, ["distracted | me | new | old"])
 
-        plugin.llm_service.meme_pick.assert_not_called()
+        plugin.pick_template.assert_not_called()
         assert mock_irc.reply.call_args.args[0] == _HOSTED
 
     def test_named_template_never_asks_the_picker(self, meme_plugin) -> None:
@@ -268,14 +265,14 @@ class TestPickerInCommand:
         plugin.meme(mock_irc, mock_msg, ["drake | a | b"])
         plugin.meme(mock_irc, mock_msg, ["drake"])
 
-        plugin.llm_service.meme_pick.assert_not_called()
+        plugin.pick_template.assert_not_called()
 
     def test_template_name_alone_teaches_the_format(self, meme_plugin) -> None:
         plugin, mock_irc, mock_msg = meme_plugin
 
         plugin.meme(mock_irc, mock_msg, ["distracted boyfriend"])
 
-        plugin.llm_service.meme_pick.assert_not_called()
+        plugin.pick_template.assert_not_called()
         err = mock_irc.error.call_args.args[0]
         assert err.startswith("Give the captions") and "3 captions" in err
 
@@ -295,13 +292,13 @@ class TestPickerInCommand:
 
         plugin.meme(mock_irc, mock_msg, ["woman-cat"])
 
-        plugin.llm_service.meme_pick.assert_not_called()
+        plugin.pick_template.assert_not_called()
         err = mock_irc.error.call_args.args[0]
         assert err.startswith("Give the captions") and "you ate my lunch" in err
 
     def test_invented_id_never_renders(self, meme_plugin) -> None:
         plugin, mock_irc, mock_msg = meme_plugin
-        plugin.llm_service.meme_pick.return_value = MemePick(
+        plugin.pick_template.return_value = MemePick(
             '{"template": "gigachad", "lines": ["a", "b"]}', "test-model"
         )
 
@@ -312,7 +309,7 @@ class TestPickerInCommand:
 
     def test_picker_failure_is_reported_and_booked(self, meme_plugin) -> None:
         plugin, mock_irc, mock_msg = meme_plugin
-        plugin.llm_service.meme_pick.return_value = MemePick(
+        plugin.pick_template.return_value = MemePick(
             None, "test-model", error="The meme picker is not answering."
         )
 
@@ -350,13 +347,13 @@ class TestMakeMemeTool:
     def test_brief_goes_to_the_picker(self, meme_plugin) -> None:
         plugin, _, _ = meme_plugin
         _, handlers = plugin._memes.build_tool(Caller.from_msg(meme_plugin[2]))
-        plugin.llm_service.meme_pick.return_value = MemePick(
+        plugin.pick_template.return_value = MemePick(
             '{"template": "drake", "lines": ["a", "b"]}', "test-model"
         )
 
         payload = json.loads(handlers["make_meme"]({"brief": "a meme about ci"}).content)
 
-        assert plugin.llm_service.meme_pick.call_args.args[0] == "a meme about ci"
+        assert plugin.pick_template.call_args.args[1] == "a meme about ci"
         assert payload == {"status": "ok", "message": f"{_HOSTED} — drake | a | b"}
 
     def test_brief_miss_has_no_did_you_mean(self, meme_plugin) -> None:
@@ -374,7 +371,7 @@ class TestMakeMemeTool:
         payload = json.loads(handlers["make_meme"]({}).content)
 
         assert "error" in payload
-        plugin.llm_service.meme_pick.assert_not_called()
+        plugin.pick_template.assert_not_called()
 
     def test_handler_tolerates_junk_arguments(self, meme_plugin) -> None:
         plugin, _, _ = meme_plugin

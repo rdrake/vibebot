@@ -7,8 +7,9 @@ from typing import TYPE_CHECKING
 
 import pytest
 from llm import delivery
+from llm.reminder_parser import ReminderParseResult
 from llm.scheduled_tasks import ScheduledTasks
-from llm.service import LLMService, ReminderParseResult
+from llm.service import LLMService
 from llm.unattended import UnattendedTurns
 
 if TYPE_CHECKING:
@@ -59,9 +60,8 @@ def test_schedule_llm_task_creates_db_row_and_schedules_event(
     msg = _msg_mock(mocker)
     irc = _irc_mock(mocker)
 
-    mocker.patch.object(
-        llm_service,
-        "parse_reminder",
+    mocker.patch(
+        "llm.reminder_parser.parse_reminder",
         return_value=ReminderParseResult(
             action="schedule",
             seconds=60,
@@ -108,9 +108,8 @@ def test_schedule_llm_task_recurrence_seconds(llm_service, db, mocker: MockerFix
     the FIRST fire at parser.seconds."""
     msg = _msg_mock(mocker)
     irc = _irc_mock(mocker)
-    mocker.patch.object(
-        llm_service,
-        "parse_reminder",
+    mocker.patch(
+        "llm.reminder_parser.parse_reminder",
         return_value=ReminderParseResult(
             action="schedule",
             seconds=60,
@@ -147,9 +146,8 @@ def test_schedule_llm_task_recurrence_rrule(llm_service, db, mocker: MockerFixtu
     """B1: RRULE recurrence stored as-is; recurrence_seconds remains null."""
     msg = _msg_mock(mocker)
     irc = _irc_mock(mocker)
-    mocker.patch.object(
-        llm_service,
-        "parse_reminder",
+    mocker.patch(
+        "llm.reminder_parser.parse_reminder",
         return_value=ReminderParseResult(
             action="schedule",
             seconds=3600,
@@ -214,9 +212,8 @@ def test_schedule_llm_task_enforces_per_creator_limit(llm_service, db, mocker: M
         )
     llm_service.plugin.registryValue.side_effect = lambda k, ch=None: None
 
-    mocker.patch.object(
-        llm_service,
-        "parse_reminder",
+    mocker.patch(
+        "llm.reminder_parser.parse_reminder",
         return_value=ReminderParseResult(
             action="schedule",
             seconds=60,
@@ -248,9 +245,8 @@ def test_schedule_llm_task_clarify_returns_clarify_envelope(llm_service, mocker:
     the parser's clarification text instead of scheduling."""
     msg = _msg_mock(mocker)
     irc = _irc_mock(mocker)
-    mocker.patch.object(
-        llm_service,
-        "parse_reminder",
+    mocker.patch(
+        "llm.reminder_parser.parse_reminder",
         return_value=ReminderParseResult(
             action="clarify",
             confirmation="When should I run that?",
@@ -428,9 +424,8 @@ def test_fired_task_cannot_schedule_a_nested_task(llm_service, db, mocker: Mocke
     within the fired @ask, schedule_llm_task refuses (llm_schedule_depth=1)."""
     msg = _msg_mock(mocker)
     irc = _irc_mock(mocker)
-    mocker.patch.object(
-        llm_service,
-        "parse_reminder",
+    mocker.patch(
+        "llm.reminder_parser.parse_reminder",
         return_value=ReminderParseResult(
             action="schedule",
             seconds=60,
@@ -467,7 +462,7 @@ def test_fired_task_cannot_schedule_a_nested_task(llm_service, db, mocker: Mocke
     plugin = llm_service.plugin
     plugin._check_rate_limit.return_value = False
     plugin._gather_history.return_value = ([], [])
-    plugin._get_user_memories.return_value = []
+    plugin._memories.facts.return_value = []
     mocker.patch.object(plugin.db, "get_instruction", return_value="")
     plugin.reminders.tool_callbacks.return_value = {}
     # The fire plumbing lives in UnattendedTurns.run (shared
@@ -541,9 +536,8 @@ def _registry(values):
 
 
 def _patch_parser(llm_service, mocker: MockerFixture):
-    mocker.patch.object(
-        llm_service,
-        "parse_reminder",
+    mocker.patch(
+        "llm.reminder_parser.parse_reminder",
         return_value=ReminderParseResult(
             action="schedule",
             seconds=60,
@@ -756,7 +750,7 @@ def test_reply_target_overrides_dispatch_target(llm_service, db, mocker: MockerF
     plugin = llm_service.plugin
     plugin._check_rate_limit.return_value = False
     plugin._gather_history.return_value = ([], [])
-    plugin._get_user_memories.return_value = []
+    plugin._memories.facts.return_value = []
     mocker.patch.object(plugin.db, "get_instruction", return_value="")
     plugin.reminders.tool_callbacks.return_value = {}
 
@@ -827,7 +821,7 @@ def _fire_with_answer(
     plugin = llm_service.plugin
     plugin._check_rate_limit.return_value = False
     plugin._gather_history.return_value = ([], [])
-    plugin._get_user_memories.return_value = []
+    plugin._memories.facts.return_value = []
     mocker.patch.object(plugin.db, "get_instruction", return_value=instruction)
     plugin.reminders.tool_callbacks.return_value = {}
 
@@ -947,9 +941,8 @@ class TestScheduleLlmTaskFailurePaths:
 
         msg = _msg_mock(mocker)
         irc = _irc_mock(mocker)
-        mocker.patch.object(
-            llm_service,
-            "parse_reminder",
+        mocker.patch(
+            "llm.reminder_parser.parse_reminder",
             return_value=ReminderParseResult(
                 action="schedule",
                 seconds=60,
@@ -1212,9 +1205,8 @@ def test_a_recurring_task_fires_exactly_five_times(llm_service, db, mocker: Mock
     then deleted. Counted from the task as schedule_llm_task stores it."""
     from llm.agenda import Agenda, Kind, Outcome
 
-    mocker.patch.object(
-        llm_service,
-        "parse_reminder",
+    mocker.patch(
+        "llm.reminder_parser.parse_reminder",
         return_value=ReminderParseResult(
             action="schedule",
             seconds=60,

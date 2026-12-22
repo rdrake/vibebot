@@ -40,6 +40,7 @@ from .conftest import (
     make_reminder_row,
     make_tool_call,
     plugin_init_patches,
+    stub_model_calls,
 )
 
 if TYPE_CHECKING:
@@ -2878,6 +2879,7 @@ class TestReminderMetaHelpers:
 
         plugin_init_patches(mocker)
         plugin = LLM(mock_irc)
+        stub_model_calls(plugin, mocker)
         plugin.registryValue = mocker.Mock(side_effect=make_registry_side_effect())
         plugin.llm_service = mocker.MagicMock()
         plugin.llm_service.sanitize_output.side_effect = lambda s: s
@@ -2891,9 +2893,9 @@ class TestReminderMetaHelpers:
         self, plugin, mocker: MockerFixture, mock_irc: MagicMock
     ) -> None:
         """GIVEN valid reminder text WHEN set_for_assistant THEN returns confirmation."""
-        from llm.service import ReminderParseResult
+        from llm.reminder_parser import ReminderParseResult
 
-        plugin.llm_service.parse_reminder.return_value = ReminderParseResult(
+        plugin.parse_reminder.return_value = ReminderParseResult(
             action="schedule",
             seconds=3600,
             message="check the build",
@@ -2923,9 +2925,9 @@ class TestReminderMetaHelpers:
         a redundant ack), passes the question on, and reacts neither ⏰ nor ❌.
         On 2026-10-19 a question read as success showed ⏰ and the user never
         saw it."""
-        from llm.service import ReminderParseResult
+        from llm.reminder_parser import ReminderParseResult
 
-        plugin.llm_service.parse_reminder.return_value = ReminderParseResult(
+        plugin.parse_reminder.return_value = ReminderParseResult(
             action="clarify",
             confirmation="When exactly should I remind you?",
         )
@@ -2948,9 +2950,9 @@ class TestReminderMetaHelpers:
     ) -> None:
         """GIVEN clarify action WHEN @remind runs THEN the question is the reply,
         with no ⏰ (nothing was set) and no ❌ (nothing failed)."""
-        from llm.service import ReminderParseResult
+        from llm.reminder_parser import ReminderParseResult
 
-        plugin.llm_service.parse_reminder.return_value = ReminderParseResult(
+        plugin.parse_reminder.return_value = ReminderParseResult(
             action="clarify",
             confirmation="When exactly should I remind you?",
         )
@@ -3009,6 +3011,7 @@ class TestDrawForMeta:
 
         plugin_init_patches(mocker)
         plugin = LLM(mock_irc)
+        stub_model_calls(plugin, mocker)
         plugin.registryValue = mocker.Mock(side_effect=make_registry_side_effect())
         plugin.llm_service = mocker.MagicMock()
         plugin.db = mocker.MagicMock()
@@ -3265,6 +3268,7 @@ class TestInvalidCommandRouting:
     def plugin(self, mocker: MockerFixture, mock_irc: MagicMock):  # type: ignore[no-untyped-def]
         plugin_init_patches(mocker)
         plugin = LLM(mock_irc)
+        stub_model_calls(plugin, mocker)
         plugin.registryValue = mocker.Mock(side_effect=make_registry_side_effect())
         plugin.llm_service = mocker.MagicMock()
         plugin.db = mocker.MagicMock()
@@ -4244,6 +4248,7 @@ class TestOverlayReadsViaProfiles:
         mocker.patch.object(LLM, "registryValue", side_effect=spy)
         plugin_init_patches(mocker)
         plugin = LLM(mock_irc)
+        stub_model_calls(plugin, mocker)
         plugin.llm_service.sanitize_output.side_effect = lambda x: x
 
         mock_world = mocker.patch("llm.agenda_runner.world")
@@ -4253,7 +4258,7 @@ class TestOverlayReadsViaProfiles:
 
         mocker.patch.object(plugin, "_check_rate_limit", return_value=False)
         mocker.patch.object(plugin, "_gather_history", return_value=([], []))
-        mocker.patch.object(plugin, "_get_user_memories", return_value=[])
+        mocker.patch.object(plugin._memories, "facts", return_value=[])
         plugin.db.get_instruction.return_value = ""
         plugin.llm_service.assistant_completion.return_value = AssistantResult(
             content="done", spend=Spend.ZERO
@@ -4295,6 +4300,7 @@ class TestReminderActionFireDepth:
         mocker.patch.object(LLM, "registryValue", side_effect=make_registry_side_effect())
         plugin_init_patches(mocker)
         plugin = LLM(mock_irc)
+        stub_model_calls(plugin, mocker)
         plugin.llm_service.sanitize_output.side_effect = lambda x: x
 
         mock_world = mocker.patch("llm.agenda_runner.world")
@@ -4304,7 +4310,7 @@ class TestReminderActionFireDepth:
 
         mocker.patch.object(plugin, "_check_rate_limit", return_value=False)
         mocker.patch.object(plugin, "_gather_history", return_value=([], []))
-        mocker.patch.object(plugin, "_get_user_memories", return_value=[])
+        mocker.patch.object(plugin._memories, "facts", return_value=[])
         plugin.db.get_instruction.return_value = ""
         plugin.llm_service.assistant_completion.return_value = AssistantResult(
             content="done", spend=Spend.ZERO

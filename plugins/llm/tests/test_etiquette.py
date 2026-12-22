@@ -14,6 +14,7 @@ import time
 from typing import TYPE_CHECKING
 
 import pytest
+from llm.messages import context_message, speaker_message, topic_message
 
 if TYPE_CHECKING:
     from unittest.mock import Mock
@@ -89,7 +90,7 @@ class TestResponseAppropriateness:
         irc = self._make_mock_irc(channels={"#tech": ch_state})
         msg = self._make_mock_msg(channel="#tech")
 
-        result = self.service._build_context_message(irc, msg)
+        result = context_message(self.service, irc, msg)
 
         assert result is not None
         assert result["role"] == "user"
@@ -101,7 +102,7 @@ class TestResponseAppropriateness:
         irc = self._make_mock_irc()
         msg = self._make_mock_msg(channel="testbot", nick="someuser")
 
-        result = self.service._build_context_message(irc, msg)
+        result = context_message(self.service, irc, msg)
 
         assert result is not None
         # PM has no channel info (target is bot's nick, not a channel)
@@ -117,8 +118,8 @@ class TestResponseAppropriateness:
         irc = self._make_mock_irc(channels={"#python": ch_state})
         msg = self._make_mock_msg(channel="#python")
 
-        ctx = self.service._build_context_message(irc, msg)
-        topic_msg = self.service._build_topic_message(irc, msg)
+        ctx = context_message(self.service, irc, msg)
+        topic_msg = topic_message(irc, msg)
 
         # Topic no longer lives in the context message.
         assert ctx is not None
@@ -134,12 +135,12 @@ class TestResponseAppropriateness:
         irc = self._make_mock_irc()
         msg = self._make_mock_msg(nick="someuser")
 
-        # Speaker info lives in _build_speaker_message, kept out of the
+        # Speaker info lives in speaker_message, kept out of the
         # cacheable context prefix.
-        ctx = self.service._build_context_message(irc, msg)
+        ctx = context_message(self.service, irc, msg)
         assert ctx is not None
         assert "Speaking with" not in ctx["content"]
 
-        speaker = self.service._build_speaker_message(irc, msg)
+        speaker = speaker_message(irc, msg)
         assert speaker is not None
         assert "Speaking with: someuser" in speaker["content"]

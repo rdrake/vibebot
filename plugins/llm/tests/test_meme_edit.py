@@ -147,7 +147,7 @@ _ENTRIES = [
 
 @pytest.fixture
 def meme_plugin(plugin_env, mocker, tmp_path):
-    from llm.service import MemePick
+    from llm.meme_picker import MemePick
 
     plugin, mock_irc, mock_msg = plugin_env
     mock_irc.state.nickToAccount.return_value = "test_account"
@@ -157,7 +157,7 @@ def meme_plugin(plugin_env, mocker, tmp_path):
     plugin.llm_service.artist.edit.return_value = ImageResult(
         content=EDITED, cost=0.022, model="xai/grok-imagine-image", url=EDITED
     )
-    plugin.llm_service.meme_pick.return_value = MemePick(
+    plugin.pick_template.return_value = MemePick(
         '{"template": null, "reason": "Nothing fits."}', "test-model"
     )
     return plugin, mock_irc, mock_msg
@@ -169,10 +169,10 @@ class TestPictureFromThePicker:
     captions are on it."""
 
     def test_picker_draw_edits_the_captioned_meme(self, meme_plugin) -> None:
-        from llm.service import MemePick
+        from llm.meme_picker import MemePick
 
         plugin, mock_irc, mock_msg = meme_plugin
-        plugin.llm_service.meme_pick.return_value = MemePick(
+        plugin.pick_template.return_value = MemePick(
             '{"template": "spirit", "lines": ["My Dad", "Includes:", "- Nothing"], '
             '"draw": "a tired dad asleep in a lawn chair"}',
             "test-model",
@@ -194,10 +194,10 @@ class TestPictureFromThePicker:
         assert plugin.llm_service.web.save_image.call_args.args[0].startswith(b"\x89PNG")
 
     def test_refused_edit_keeps_the_captioned_meme(self, meme_plugin) -> None:
-        from llm.service import MemePick
+        from llm.meme_picker import MemePick
 
         plugin, mock_irc, mock_msg = meme_plugin
-        plugin.llm_service.meme_pick.return_value = MemePick(
+        plugin.pick_template.return_value = MemePick(
             '{"template": "drake", "lines": ["a", "b"], "draw": "x"}', "test-model"
         )
         plugin.llm_service.artist.edit.return_value = ImageResult(
@@ -214,10 +214,10 @@ class TestPictureFromThePicker:
         assert plugin.db.log_usage.call_args.kwargs["status"] == "error"
 
     def test_no_draw_from_the_picker_means_no_edit(self, meme_plugin) -> None:
-        from llm.service import MemePick
+        from llm.meme_picker import MemePick
 
         plugin, mock_irc, mock_msg = meme_plugin
-        plugin.llm_service.meme_pick.return_value = MemePick(
+        plugin.pick_template.return_value = MemePick(
             '{"template": "drake", "lines": ["a", "b"]}', "test-model"
         )
 
@@ -230,7 +230,7 @@ class TestPictureFromThePicker:
 
         plugin.meme(mock_irc, mock_msg, ["drake | a | b"])
 
-        plugin.llm_service.meme_pick.assert_not_called()
+        plugin.pick_template.assert_not_called()
         plugin.llm_service.artist.edit.assert_not_called()
 
     def test_tool_draw_parameter(self, meme_plugin) -> None:
@@ -250,13 +250,13 @@ class TestPictureFromThePicker:
     def test_the_users_picture_beats_the_pickers(self, meme_plugin, picker_draw) -> None:
         """A picture instruction the user gave is kept; the picker's only
         fills in when there is none."""
-        from llm.service import MemePick
+        from llm.meme_picker import MemePick
 
         plugin, _, mock_msg = meme_plugin
         pick = {"template": "drake", "lines": ["a", "b"]}
         if picker_draw:
             pick["draw"] = picker_draw
-        plugin.llm_service.meme_pick.return_value = MemePick(json.dumps(pick), "test-model")
+        plugin.pick_template.return_value = MemePick(json.dumps(pick), "test-model")
         _, handlers = plugin._memes.build_tool(Caller.from_msg(mock_msg))
 
         handlers["make_meme"]({"brief": "drake on ci", "draw": "make drake a sysadmin"})
@@ -264,10 +264,10 @@ class TestPictureFromThePicker:
         assert plugin.llm_service.artist.edit.call_args.args == (CAPTIONED, "make drake a sysadmin")
 
     def test_a_picked_meme_that_fails_to_render_is_an_error(self, meme_plugin) -> None:
-        from llm.service import MemePick
+        from llm.meme_picker import MemePick
 
         plugin, mock_irc, mock_msg = meme_plugin
-        plugin.llm_service.meme_pick.return_value = MemePick(
+        plugin.pick_template.return_value = MemePick(
             '{"template": "drake", "lines": ["a", "b"]}', "test-model"
         )
         plugin.llm_service.web.save_image.return_value = None
@@ -283,7 +283,7 @@ class TestPictureFromThePicker:
 
         handlers["make_meme"]({"brief": "spirit costume", "draw": "an Irish republican"})
 
-        request = plugin.llm_service.meme_pick.call_args.args[0]
+        request = plugin.pick_template.call_args.args[1]
         assert request == "spirit costume\nPicture: an Irish republican"
 
 
@@ -297,7 +297,7 @@ class TestSharedGrounding:
 
         plugin.meme(mock_irc, mock_msg, ["spirit costume of Poilievre"])
 
-        kwargs = plugin.llm_service.meme_pick.call_args.kwargs
+        kwargs = plugin.pick_template.call_args.kwargs
         assert kwargs["context"] == "CANON: the stinky lads\n\n- Poilievre — glasses"
         plugin._subject_dossier_for.assert_called_once()
         assert plugin._subject_dossier_for.call_args.args[2] == "spirit costume of Poilievre"
@@ -330,7 +330,7 @@ class TestMemeExecutorPermit:
         plugin._llm_executor = executor
         mocker.patch.object(plugin, "_subject_dossier_for", return_value="- x — y")
         running_at_pick: list[int] = []
-        plugin.llm_service.meme_pick.side_effect = lambda *a, **k: (
+        plugin.pick_template.side_effect = lambda *a, **k: (
             running_at_pick.append(executor.running()) or meme_pick_decline()
         )
 
@@ -347,7 +347,7 @@ class TestMemeExecutorPermit:
 
 
 def meme_pick_decline():
-    from llm.service import MemePick
+    from llm.meme_picker import MemePick
 
     return MemePick('{"template": null, "reason": "Nothing fits."}', "test-model")
 
@@ -364,7 +364,7 @@ def _picture_png(colour: str) -> bytes:
 def slot_plugin(plugin_env, mocker, tmp_path):
     """A two-slot template (left and right halves) with real masks."""
     from llm.artist import MemePicture
-    from llm.service import MemePick
+    from llm.meme_picker import MemePick
     from PIL import Image
 
     plugin, mock_irc, mock_msg = plugin_env
@@ -394,7 +394,7 @@ def slot_plugin(plugin_env, mocker, tmp_path):
     plugin.llm_service.artist.picture.side_effect = lambda draw, aspect_ratio: MemePicture(
         pictures[draw], 0.02, "xai/grok-imagine-image"
     )
-    plugin.llm_service.meme_pick.return_value = MemePick(
+    plugin.pick_template.return_value = MemePick(
         '{"template": "www", "lines": ["cat", "dog"], "draw": "a cat | a dog"}', "test-model"
     )
     return plugin, mock_irc, mock_msg
@@ -459,10 +459,10 @@ class TestSlotPictures:
     ) -> None:
         """One description for both slots, refused: blank areas, and the reply says why."""
         from llm.artist import MemePicture
-        from llm.service import MemePick
+        from llm.meme_picker import MemePick
 
         plugin, mock_irc, mock_msg = slot_plugin
-        plugin.llm_service.meme_pick.return_value = MemePick(
+        plugin.pick_template.return_value = MemePick(
             '{"template": "www", "lines": ["x", "y"], "draw": "a cat"}', "test-model"
         )
         plugin.llm_service.artist.picture.side_effect = lambda draw, aspect_ratio: MemePicture(
@@ -479,10 +479,10 @@ class TestSlotPictures:
 
     def test_one_description_is_one_picture_reused_for_every_slot(self, slot_plugin) -> None:
         """'They're the same picture' needs the same picture, generated once."""
-        from llm.service import MemePick
+        from llm.meme_picker import MemePick
 
         plugin, mock_irc, mock_msg = slot_plugin
-        plugin.llm_service.meme_pick.return_value = MemePick(
+        plugin.pick_template.return_value = MemePick(
             '{"template": "www", "lines": ["x", "y"], "draw": "a cat"}', "test-model"
         )
 

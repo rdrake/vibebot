@@ -436,7 +436,7 @@ class LLMDatabase:
             # Multi-stage memory: facts pass through ``memory_candidates``
             # and are promoted to ``memories`` once enough mentions
             # accumulate. Untouched rows decay via TTL. See
-            # _schedule_memory_extraction in plugin.py.
+            # memories.py.
             conn.executescript("""
                 CREATE TABLE IF NOT EXISTS memory_candidates (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,

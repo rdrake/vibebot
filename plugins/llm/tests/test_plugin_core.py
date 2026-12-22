@@ -13,7 +13,7 @@ from llm.delivery import Delivery
 from llm.identity import Caller, Identity
 from llm.turn import AssistantResult, Spend
 
-from .conftest import make_caller, make_registry_side_effect, make_reminder_row
+from .conftest import make_caller, make_registry_side_effect, make_reminder_row, stub_model_calls
 
 if TYPE_CHECKING:
     from unittest.mock import MagicMock
@@ -1096,7 +1096,7 @@ class TestMemoryExtractionMigration:
         runs: facts would land under the raw nick, which nothing reads."""
         plugin, irc, msg = plugin_env
         caller = make_caller(irc, msg, "testnick", account=account, channel="#test")
-        extract = mocker.patch.object(plugin, "_schedule_memory_extraction")
+        extract = mocker.patch.object(plugin._memories, "learn")
         result = mocker.MagicMock(error=None, content="reply", cost=0.0)
 
         plugin._store_context_and_log_usage(caller, "ask", "hi", "reply", result, irc)
@@ -1109,7 +1109,7 @@ class TestMemoryExtractionMigration:
         plugin._llm_executor.closing = True
         add_event = mocker.patch("llm.plugin.schedule.addEvent")
 
-        plugin._schedule_memory_extraction("alice", "#chan", "user msg", "bot reply")
+        plugin._memories.learn("alice", "#chan", "user msg", "bot reply")
         callback = add_event.call_args[0][0]
         callback()
         plugin._llm_executor.submit.assert_not_called()
@@ -2341,7 +2341,7 @@ class TestExtractActionFloodSafety:
 
 
 class TestMemoryExtractionBackground:
-    """Coverage for _schedule_memory_extraction's inner _extract_memories_bg."""
+    """Learning facts from an exchange, in the background."""
 
     @pytest.fixture
     def plugin_and_callback(self, mock_irc, mocker: MockerFixture):
@@ -2353,6 +2353,7 @@ class TestMemoryExtractionBackground:
         mocker.patch.object(LLM, "registryValue", side_effect=make_registry_side_effect())
         plugin_init_patches(mocker)
         plugin = LLM(mock_irc)
+        stub_model_calls(plugin, mocker)
 
         add_event = mocker.patch("llm.plugin.schedule.addEvent")
         return plugin, add_event
@@ -2365,15 +2366,15 @@ class TestMemoryExtractionBackground:
     ) -> None:
         """At the per-user cap nothing more can be promoted, so no background
         extraction call is scheduled at all."""
-        from llm.plugin import _MEMORY_MAX_PER_USER
+        from llm.memories import MAX_PER_USER
 
         plugin, add_event = plugin_and_callback
-        plugin.db.get_memories.return_value = self._existing_rows(mocker, _MEMORY_MAX_PER_USER)
+        plugin.db.get_memories.return_value = self._existing_rows(mocker, MAX_PER_USER)
 
-        plugin._schedule_memory_extraction("alice", "#test", "user", "bot")
+        plugin._memories.learn("alice", "#test", "user", "bot")
 
         add_event.assert_not_called()
-        plugin.llm_service.extract_memories.assert_not_called()
+        plugin.extract_memories.assert_not_called()
 
     def test_prune_drops_only_stale_candidates(self, plugin_and_callback, test_db) -> None:
         """Candidates accumulate across sightings for two weeks; only ones
@@ -2388,7 +2389,7 @@ class TestMemoryExtractionBackground:
             )
         real_db, plugin.db = plugin.db, test_db
         try:
-            plugin._prune_stale_memory_candidates("alice")
+            plugin._memories._prune("alice")
         finally:
             plugin.db = real_db
 
@@ -2396,7 +2397,7 @@ class TestMemoryExtractionBackground:
 
     def test_race_abort_when_rows_changed(self, plugin_and_callback, mocker: MockerFixture) -> None:
         """If memory rows changed during extraction, no new memories are saved."""
-        from llm.service import ExtractionResult
+        from llm.memories import ExtractionResult
 
         plugin, add_event = plugin_and_callback
         snapshot = self._existing_rows(mocker, 2)
@@ -2405,9 +2406,9 @@ class TestMemoryExtractionBackground:
             snapshot,
             [mocker.MagicMock(id=99, fact="injected")],
         ]
-        plugin.llm_service.extract_memories.return_value = ExtractionResult(add=["new fact"])
+        plugin.extract_memories.return_value = ExtractionResult(add=["new fact"])
 
-        plugin._schedule_memory_extraction("alice", "#test", "user", "bot")
+        plugin._memories.learn("alice", "#test", "user", "bot")
         bg_callback = add_event.call_args.args[0]
         bg_callback()
 
@@ -2417,31 +2418,30 @@ class TestMemoryExtractionBackground:
         self, plugin_and_callback, mocker: MockerFixture
     ) -> None:
         """Promotion respects the per-user cap; extra candidates stay candidates."""
+        from llm.memories import MAX_PER_USER, PROMOTION_THRESHOLD, ExtractionResult
         from llm.persistence import MemoryCandidate
-        from llm.plugin import _MEMORY_MAX_PER_USER, _MEMORY_PROMOTION_THRESHOLD
-        from llm.service import ExtractionResult
 
         plugin, add_event = plugin_and_callback
         # Existing rows are one short of the cap, so only ONE promotion fits.
-        snapshot = self._existing_rows(mocker, _MEMORY_MAX_PER_USER - 1)
+        snapshot = self._existing_rows(mocker, MAX_PER_USER - 1)
         plugin.db.get_memories.side_effect = [snapshot, snapshot]
         plugin.db.get_memory_candidates.return_value = [
             MemoryCandidate(
                 id=i + 1,
                 nick="alice",
                 fact=fact,
-                mentions=_MEMORY_PROMOTION_THRESHOLD - 1,
+                mentions=PROMOTION_THRESHOLD - 1,
                 first_seen=100.0,
                 last_seen=100.0,
                 source_channel="#test",
             )
             for i, fact in enumerate(["one", "two", "three"])
         ]
-        plugin.db.reinforce_memory_candidate.return_value = _MEMORY_PROMOTION_THRESHOLD
+        plugin.db.reinforce_memory_candidate.return_value = PROMOTION_THRESHOLD
         plugin.db.increment_memory_saves.return_value = 0
-        plugin.llm_service.extract_memories.return_value = ExtractionResult(reinforce=[0, 1, 2])
+        plugin.extract_memories.return_value = ExtractionResult(reinforce=[0, 1, 2])
 
-        plugin._schedule_memory_extraction("alice", "#test", "user", "bot")
+        plugin._memories.learn("alice", "#test", "user", "bot")
         bg_callback = add_event.call_args.args[0]
         bg_callback()
 
@@ -2451,10 +2451,9 @@ class TestMemoryExtractionBackground:
     def test_cleanup_triggers_when_save_counter_reaches_interval(
         self, plugin_and_callback, mocker: MockerFixture
     ) -> None:
-        """When increment_memory_saves crosses the cleanup interval, _run_memory_cleanup runs."""
+        """When increment_memory_saves crosses the cleanup interval, tidy runs."""
+        from llm.memories import CLEANUP_INTERVAL, PROMOTION_THRESHOLD, ExtractionResult
         from llm.persistence import MemoryCandidate
-        from llm.plugin import _MEMORY_CLEANUP_INTERVAL, _MEMORY_PROMOTION_THRESHOLD
-        from llm.service import ExtractionResult
 
         plugin, add_event = plugin_and_callback
         snapshot = self._existing_rows(mocker, 2)
@@ -2464,18 +2463,18 @@ class TestMemoryExtractionBackground:
                 id=7,
                 nick="alice",
                 fact="a fresh fact",
-                mentions=_MEMORY_PROMOTION_THRESHOLD - 1,
+                mentions=PROMOTION_THRESHOLD - 1,
                 first_seen=100.0,
                 last_seen=100.0,
                 source_channel="#test",
             )
         ]
-        plugin.db.reinforce_memory_candidate.return_value = _MEMORY_PROMOTION_THRESHOLD
-        plugin.llm_service.extract_memories.return_value = ExtractionResult(reinforce=[0])
-        plugin.db.increment_memory_saves.return_value = _MEMORY_CLEANUP_INTERVAL
-        cleanup_spy = mocker.patch.object(plugin, "_run_memory_cleanup")
+        plugin.db.reinforce_memory_candidate.return_value = PROMOTION_THRESHOLD
+        plugin.extract_memories.return_value = ExtractionResult(reinforce=[0])
+        plugin.db.increment_memory_saves.return_value = CLEANUP_INTERVAL
+        cleanup_spy = mocker.patch.object(plugin._memories, "tidy")
 
-        plugin._schedule_memory_extraction("alice", "#test", "user", "bot")
+        plugin._memories.learn("alice", "#test", "user", "bot")
         bg_callback = add_event.call_args.args[0]
         bg_callback()
 
@@ -2486,15 +2485,15 @@ class TestMemoryExtractionBackground:
         self, plugin_and_callback, mocker: MockerFixture
     ) -> None:
         """Default threshold>1: an unfamiliar fact is staged as a candidate."""
-        from llm.service import ExtractionResult
+        from llm.memories import ExtractionResult
 
         plugin, add_event = plugin_and_callback
         snapshot = self._existing_rows(mocker, 0)
         plugin.db.get_memories.side_effect = [snapshot, snapshot]
         plugin.db.get_memory_candidates.return_value = []
-        plugin.llm_service.extract_memories.return_value = ExtractionResult(add=["uses Arch Linux"])
+        plugin.extract_memories.return_value = ExtractionResult(add=["uses Arch Linux"])
 
-        plugin._schedule_memory_extraction("alice", "#test", "user", "bot")
+        plugin._memories.learn("alice", "#test", "user", "bot")
         add_event.call_args.args[0]()
 
         plugin.db.add_memory_candidate.assert_called_once_with("alice", "uses Arch Linux", "#test")
@@ -2504,9 +2503,8 @@ class TestMemoryExtractionBackground:
         self, plugin_and_callback, mocker: MockerFixture
     ) -> None:
         """A reinforcement that doesn't cross the threshold stays a candidate."""
+        from llm.memories import PROMOTION_THRESHOLD, ExtractionResult
         from llm.persistence import MemoryCandidate
-        from llm.plugin import _MEMORY_PROMOTION_THRESHOLD
-        from llm.service import ExtractionResult
 
         plugin, add_event = plugin_and_callback
         snapshot = self._existing_rows(mocker, 0)
@@ -2521,10 +2519,10 @@ class TestMemoryExtractionBackground:
             source_channel="#test",
         )
         plugin.db.get_memory_candidates.return_value = [candidate]
-        plugin.db.reinforce_memory_candidate.return_value = _MEMORY_PROMOTION_THRESHOLD - 1
-        plugin.llm_service.extract_memories.return_value = ExtractionResult(reinforce=[0])
+        plugin.db.reinforce_memory_candidate.return_value = PROMOTION_THRESHOLD - 1
+        plugin.extract_memories.return_value = ExtractionResult(reinforce=[0])
 
-        plugin._schedule_memory_extraction("alice", "#test", "user", "bot")
+        plugin._memories.learn("alice", "#test", "user", "bot")
         add_event.call_args.args[0]()
 
         plugin.db.reinforce_memory_candidate.assert_called_once_with(42, "alice")
@@ -2535,8 +2533,8 @@ class TestMemoryExtractionBackground:
         self, plugin_and_callback, mocker: MockerFixture
     ) -> None:
         """Reaching the threshold moves the candidate into memories."""
+        from llm.memories import ExtractionResult
         from llm.persistence import MemoryCandidate
-        from llm.service import ExtractionResult
 
         plugin, add_event = plugin_and_callback
         snapshot = self._existing_rows(mocker, 0)
@@ -2552,9 +2550,9 @@ class TestMemoryExtractionBackground:
         )
         plugin.db.get_memory_candidates.return_value = [candidate]
         plugin.db.reinforce_memory_candidate.return_value = 2  # crosses default threshold
-        plugin.llm_service.extract_memories.return_value = ExtractionResult(reinforce=[0])
+        plugin.extract_memories.return_value = ExtractionResult(reinforce=[0])
 
-        plugin._schedule_memory_extraction("alice", "#test", "user", "bot")
+        plugin._memories.learn("alice", "#test", "user", "bot")
         add_event.call_args.args[0]()
 
         plugin.db.save_memory.assert_called_once_with("alice", "lives in Berlin", "#origin")
@@ -2564,8 +2562,8 @@ class TestMemoryExtractionBackground:
         self, plugin_and_callback, mocker: MockerFixture
     ) -> None:
         """If candidate row IDs change mid-call, reinforce indices abort."""
+        from llm.memories import ExtractionResult
         from llm.persistence import MemoryCandidate
-        from llm.service import ExtractionResult
 
         plugin, add_event = plugin_and_callback
         snapshot = self._existing_rows(mocker, 0)
@@ -2573,9 +2571,9 @@ class TestMemoryExtractionBackground:
         before = MemoryCandidate(1, "alice", "x", 1, 100.0, 100.0, "#test")
         after = MemoryCandidate(2, "alice", "x", 1, 100.0, 100.0, "#test")
         plugin.db.get_memory_candidates.side_effect = [[before], [after]]
-        plugin.llm_service.extract_memories.return_value = ExtractionResult(reinforce=[0])
+        plugin.extract_memories.return_value = ExtractionResult(reinforce=[0])
 
-        plugin._schedule_memory_extraction("alice", "#test", "user", "bot")
+        plugin._memories.learn("alice", "#test", "user", "bot")
         add_event.call_args.args[0]()
 
         plugin.db.reinforce_memory_candidate.assert_not_called()
@@ -2642,7 +2640,7 @@ def test_unattended_assistant_reads_state_under_account_key(mocker: MockerFixtur
 
     plugin = mocker.MagicMock()
     plugin._gather_history.return_value = ([], [])
-    plugin._get_user_memories.return_value = []
+    plugin._memories.facts.return_value = []
     plugin.db.get_instruction.return_value = ""
     plugin.reminders.tool_callbacks.return_value = {}
 
@@ -2658,7 +2656,7 @@ def test_unattended_assistant_reads_state_under_account_key(mocker: MockerFixtur
     )
 
     plugin._gather_history.assert_called_once_with(Caller(Identity("alice_away", "alice"), "#test"))
-    plugin._get_user_memories.assert_called_once_with("alice")
+    plugin._memories.facts.assert_called_once_with("alice")
     plugin.db.get_instruction.assert_called_once_with("alice")
 
 

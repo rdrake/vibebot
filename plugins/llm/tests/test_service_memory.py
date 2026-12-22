@@ -6,7 +6,7 @@ import logging
 from typing import TYPE_CHECKING
 
 import pytest
-from llm.service import MergeOp
+from llm.memories import MergeOp, extract_memories, plan_cleanup
 
 from .conftest import make_completion_response
 
@@ -79,8 +79,8 @@ class TestMemoryExtraction:
         mock_chat = mocker.patch("llm.service.provider.chat")
         mock_response = make_completion_response('{"add": ["likes Python", "lives in Toronto"]}')
         mock_chat.return_value = mock_response
-        result = service.extract_memories(
-            "user1", "#test", "I love Python and live in Toronto", "Cool!", []
+        result = extract_memories(
+            service, "user1", "#test", "I love Python and live in Toronto", "Cool!", []
         )
         assert result.add == ["likes Python", "lives in Toronto"]
 
@@ -92,7 +92,7 @@ class TestMemoryExtraction:
         )
         mock_chat = mocker.patch("llm.service.provider.chat")
         mock_chat.return_value = make_completion_response('{"add": []}')
-        service.extract_memories("user1", "#test", "hello", "hi", [])
+        extract_memories(service, "user1", "#test", "hello", "hi", [])
         assert mock_chat.call_args.kwargs["model"] == "xai/grok-4-fast"
 
     def test_extract_memories_falls_back_to_assistant_model(
@@ -101,7 +101,7 @@ class TestMemoryExtraction:
         service, _ = make_service(assistantModel="xai/grok-4.3", memoryModel="")
         mock_chat = mocker.patch("llm.service.provider.chat")
         mock_chat.return_value = make_completion_response('{"add": []}')
-        service.extract_memories("user1", "#test", "hello", "hi", [])
+        extract_memories(service, "user1", "#test", "hello", "hi", [])
         assert mock_chat.call_args.kwargs["model"] == "xai/grok-4.3"
 
     def test_extract_memories_sends_a_strict_mode_schema(
@@ -113,7 +113,7 @@ class TestMemoryExtraction:
         service, _ = make_service()
         mock_chat = mocker.patch("llm.service.provider.chat")
         mock_chat.return_value = make_completion_response('{"add": [], "reinforce": []}')
-        service.extract_memories("user1", "#test", "hello", "hi", [])
+        extract_memories(service, "user1", "#test", "hello", "hi", [])
 
         schema = mock_chat.call_args.kwargs["json_reply"]
         objects = []
@@ -141,7 +141,7 @@ class TestMemoryExtraction:
         mock_chat.side_effect = RuntimeError("boom")
 
         with caplog.at_level(logging.ERROR, logger="LLM"):
-            result = service.extract_memories("user1", "#test", "hi", "hello", [])
+            result = extract_memories(service, "user1", "#test", "hi", "hello", [])
 
         assert result.add == []
         assert result.error is not None
@@ -173,7 +173,7 @@ class TestMemoryExtraction:
         mock_chat = mocker.patch("llm.service.provider.chat")
         mock_response = make_completion_response("not json at all")
         mock_chat.return_value = mock_response
-        result = service.extract_memories("user1", "#test", "hi", "hello", [])
+        result = extract_memories(service, "user1", "#test", "hi", "hello", [])
         assert result.add == []
 
     def test_extract_memories_returns_reinforce_indices(
@@ -184,7 +184,8 @@ class TestMemoryExtraction:
         mock_chat = mocker.patch("llm.service.provider.chat")
         mock_response = make_completion_response('{"add": ["new fact"], "reinforce": [0, 2]}')
         mock_chat.return_value = mock_response
-        result = service.extract_memories(
+        result = extract_memories(
+            service,
             "user1",
             "#test",
             "hi",
@@ -203,8 +204,8 @@ class TestMemoryExtraction:
         mock_chat = mocker.patch("llm.service.provider.chat")
         mock_response = make_completion_response('{"add": [], "reinforce": [0, 5, -1, 1]}')
         mock_chat.return_value = mock_response
-        result = service.extract_memories(
-            "user1", "#test", "hi", "hello", [], existing_candidates=["a", "b"]
+        result = extract_memories(
+            service, "user1", "#test", "hi", "hello", [], existing_candidates=["a", "b"]
         )
         assert result.reinforce == [0, 1]
 
@@ -223,11 +224,12 @@ class TestMemoryExtraction:
         mock_response = make_completion_response('{"add": [], "reinforce": []}')
         mock_chat.return_value = mock_response
 
-        service.extract_memories("alice", "#test", "hi", "hello", ["knows Python", "uses Arch"])
+        extract_memories(service, "alice", "#test", "hi", "hello", ["knows Python", "uses Arch"])
         first_system = mock_chat.call_args.kwargs["messages"][0]
         mock_chat.reset_mock()
 
-        service.extract_memories(
+        extract_memories(
+            service,
             "bob",
             "#test",
             "yo",
@@ -252,7 +254,8 @@ class TestMemoryExtraction:
         mock_response = make_completion_response('{"add": [], "reinforce": []}')
         mock_chat.return_value = mock_response
 
-        service.extract_memories(
+        extract_memories(
+            service,
             "alice",
             "#test",
             "i moved to berlin",
@@ -290,9 +293,9 @@ class TestMemoryCleanup:
             MemoryRow(13, "user1", "works at Acme", "#test", 200.0),
             MemoryRow(14, "user1", "asked about weather", "#test", 100.0),
         ]
-        result = service.cleanup_memories("user1", "#test", rows)
+        result = plan_cleanup(service, "user1", "#test", rows)
         assert result.drop == [4]
-        from llm.service import MergeOp
+        from llm.memories import MergeOp
 
         assert result.merge == [MergeOp([1, 2], "likes Python")]
 
@@ -308,7 +311,7 @@ class TestMemoryCleanup:
             MemoryRow(10, "user1", "fact a", "#test", 100.0),
             MemoryRow(11, "user1", "fact b", "#test", 200.0),
         ]
-        result = service.cleanup_memories("user1", "#test", rows)
+        result = plan_cleanup(service, "user1", "#test", rows)
         assert result.drop == []
         assert result.merge == []
         assert result.error is not None
@@ -326,7 +329,7 @@ class TestMemoryCleanup:
             MemoryRow(10, "user1", "fact a", "#test", 100.0),
             MemoryRow(11, "user1", "fact b", "#test", 200.0),
         ]
-        result = service.cleanup_memories("user1", "#test", rows)
+        result = plan_cleanup(service, "user1", "#test", rows)
         # Garbage output must fail in the json.loads except-branch, not in a
         # later structural validation branch.
         assert result.error is not None
@@ -349,7 +352,7 @@ class TestMemoryCleanup:
             MemoryRow(10, "user1", "fact a", "#test", 100.0),
             MemoryRow(11, "user1", "fact b", "#test", 200.0),
         ]
-        result = service.cleanup_memories("user1", "#test", rows)
+        result = plan_cleanup(service, "user1", "#test", rows)
         # Must reject via the surviving-count guard specifically (not some other
         # validation branch): all indices dropped -> zero survivors.
         assert result.error == "Cleanup would leave user with zero memories"
@@ -373,7 +376,7 @@ class TestMemoryCleanup:
             MemoryRow(10, "user1", "likes Python", "#test", 200.0),
             MemoryRow(11, "user1", "works at Acme", "#test", 100.0),
         ]
-        service.cleanup_memories("user1", "#test", rows)
+        plan_cleanup(service, "user1", "#test", rows)
 
         call_args = mock_chat.call_args
         messages = call_args.kwargs["messages"]
@@ -383,7 +386,7 @@ class TestMemoryCleanup:
 
 
 class TestCleanupMemoriesValidation:
-    """Tests for cleanup_memories validation logic at lines 2694-2723."""
+    """Tests for what plan_cleanup accepts from the model."""
 
     @pytest.fixture(autouse=True)
     def setup(self, make_service, mocker: MockerFixture) -> None:
@@ -411,35 +414,35 @@ class TestCleanupMemoriesValidation:
         """A merge replaces its sources with one fact, so merging two duplicates
         out of two memories leaves one memory and is allowed."""
         self._mock_cleanup_response({"drop": [], "merge": [{"indices": [0, 1], "text": "x"}]})
-        result = self.service.cleanup_memories("u", "#c", self._make_rows(2))
+        result = plan_cleanup(self.service, "u", "#c", self._make_rows(2))
         assert result.error is None
         assert result.merge == [MergeOp([0, 1], "x")]
 
     def test_a_cleanup_that_leaves_exactly_one_memory_is_allowed(self) -> None:
         """Only a cleanup that would leave zero memories is refused."""
         self._mock_cleanup_response({"drop": [0, 1], "merge": []})
-        result = self.service.cleanup_memories("u", "#c", self._make_rows(3))
+        result = plan_cleanup(self.service, "u", "#c", self._make_rows(3))
         assert result.error is None
         assert result.drop == [0, 1]
 
     def test_not_a_dict(self) -> None:
         """GIVEN LLM returns a JSON string WHEN cleanup validates THEN error contains 'not a JSON object'."""
         self._mock_cleanup_response("just a string")
-        result = self.service.cleanup_memories("u", "#c", self._make_rows(3))
+        result = plan_cleanup(self.service, "u", "#c", self._make_rows(3))
         assert result.error is not None
         assert "not a JSON object" in result.error
 
     def test_drop_not_list(self) -> None:
         """GIVEN drop is not a list WHEN cleanup validates THEN error contains 'must be arrays'."""
         self._mock_cleanup_response({"drop": "x", "merge": []})
-        result = self.service.cleanup_memories("u", "#c", self._make_rows(3))
+        result = plan_cleanup(self.service, "u", "#c", self._make_rows(3))
         assert result.error is not None
         assert "must be arrays" in result.error
 
     def test_invalid_drop_index(self) -> None:
         """GIVEN drop index out of range WHEN cleanup validates THEN error contains 'Invalid drop index'."""
         self._mock_cleanup_response({"drop": [99], "merge": []})
-        result = self.service.cleanup_memories("u", "#c", self._make_rows(3))
+        result = plan_cleanup(self.service, "u", "#c", self._make_rows(3))
         assert result.error is not None
         assert "Invalid drop index" in result.error
 
@@ -449,7 +452,7 @@ class TestCleanupMemoriesValidation:
         ``True`` is an ``int`` in Python; accepting it would delete index 1.
         """
         self._mock_cleanup_response({"drop": [True], "merge": []})
-        result = self.service.cleanup_memories("u", "#c", self._make_rows(3))
+        result = plan_cleanup(self.service, "u", "#c", self._make_rows(3))
         assert result.error is not None
         assert "Invalid drop index" in result.error
 
@@ -458,21 +461,21 @@ class TestCleanupMemoriesValidation:
         self._mock_cleanup_response(
             {"drop": [], "merge": [{"indices": [False, True], "text": "m"}]}
         )
-        result = self.service.cleanup_memories("u", "#c", self._make_rows(3))
+        result = plan_cleanup(self.service, "u", "#c", self._make_rows(3))
         assert result.error is not None
         assert "Merge index out of range" in result.error
 
     def test_non_dict_merge_entry(self) -> None:
         """GIVEN merge entry is a string WHEN cleanup validates THEN error contains 'Invalid merge entry'."""
         self._mock_cleanup_response({"drop": [], "merge": ["x"]})
-        result = self.service.cleanup_memories("u", "#c", self._make_rows(3))
+        result = plan_cleanup(self.service, "u", "#c", self._make_rows(3))
         assert result.error is not None
         assert "Invalid merge entry" in result.error
 
     def test_merge_with_zero_indices(self) -> None:
         """GIVEN merge entry with empty indices WHEN cleanup validates THEN error contains 'at least'."""
         self._mock_cleanup_response({"drop": [], "merge": [{"indices": [], "text": "merged"}]})
-        result = self.service.cleanup_memories("u", "#c", self._make_rows(3))
+        result = plan_cleanup(self.service, "u", "#c", self._make_rows(3))
         assert result.error is not None
         assert "at least" in result.error
 
@@ -481,27 +484,27 @@ class TestCleanupMemoriesValidation:
         contains 'at least' — a single-index merge is degenerate and the
         error message already promises at least 2."""
         self._mock_cleanup_response({"drop": [], "merge": [{"indices": [0], "text": "merged"}]})
-        result = self.service.cleanup_memories("u", "#c", self._make_rows(3))
+        result = plan_cleanup(self.service, "u", "#c", self._make_rows(3))
         assert result.error is not None
         assert "at least" in result.error
 
     def test_empty_merge_text(self) -> None:
         """GIVEN merge entry with empty text WHEN cleanup validates THEN error contains 'non-empty'."""
         self._mock_cleanup_response({"drop": [], "merge": [{"indices": [0, 1], "text": ""}]})
-        result = self.service.cleanup_memories("u", "#c", self._make_rows(3))
+        result = plan_cleanup(self.service, "u", "#c", self._make_rows(3))
         assert result.error is not None
         assert "non-empty" in result.error
 
     def test_duplicate_indices(self) -> None:
         """GIVEN index appears in both drop and merge WHEN cleanup validates THEN error contains 'Duplicate'."""
         self._mock_cleanup_response({"drop": [0], "merge": [{"indices": [0, 1], "text": "merged"}]})
-        result = self.service.cleanup_memories("u", "#c", self._make_rows(3))
+        result = plan_cleanup(self.service, "u", "#c", self._make_rows(3))
         assert result.error is not None
         assert "Duplicate" in result.error
 
     def test_merge_index_out_of_range(self) -> None:
         """GIVEN merge index exceeds memory count WHEN cleanup validates THEN error contains 'out of range'."""
         self._mock_cleanup_response({"drop": [], "merge": [{"indices": [0, 99], "text": "merged"}]})
-        result = self.service.cleanup_memories("u", "#c", self._make_rows(3))
+        result = plan_cleanup(self.service, "u", "#c", self._make_rows(3))
         assert result.error is not None
         assert "out of range" in result.error

@@ -6,7 +6,7 @@ This module owns:
   LLM call routed through ``service.assistant_completion``: chat, draw, verse,
   and remind_action. Each is formatted with ``.format(bot_nick=...)``.
 - Two **internal prompts** — used by the memory pipeline in
-  ``service.extract_memories`` and ``service.cleanup_memories``. These are
+  ``memories.py``. These are
   used as raw constants (no placeholders).
 - One shared building block — ``IRC_OUTPUT_FORMAT`` — embedded by every
   Q&A-style framework prompt (chat, draw, remind_action). Verse owns

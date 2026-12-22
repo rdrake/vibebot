@@ -11,7 +11,11 @@ src/llm/
 ├── plugin.py           # IRC protocol layer: command wrappers, routing, doPrivmsg
 ├── addressing.py       # Is a line meant for the bot?
 ├── delivery.py         # Line shaping and thread-safe sending
-├── service.py          # Completions, media, sanitization, output shaping, storybook generation
+├── service.py          # One model call: model, key, cache lane, logs, errors, clean text
+├── messages.py         # The message list of a turn, ordered for caching
+├── memories.py         # Learns, promotes, prunes and tidies facts about users
+├── reminder_parser.py  # Turns a reminder request into a time and a task
+├── subject_research.py # What the real people in a picture request look like
 ├── turn.py             # One assistant turn: ask, run tools, check the reply
 ├── provider.py         # Stdlib HTTP to Anthropic and xAI: wire formats, prices, errors
 ├── assistant.py        # Tool-using chat profile and tool specs
@@ -30,6 +34,7 @@ src/llm/
 ├── meme.py             # @meme request parsing and the bundled template catalogue
 ├── meme_render.py      # Draws captions onto a template with Pillow
 ├── meme_topics.py      # Topic tags for meme templates
+├── meme_picker.py      # Asks a model which meme template fits
 ├── meme_maker.py       # Picks, illustrates and hosts a meme; the make_meme tool
 ├── ircquery.py         # LIST / NAMES / WHOIS reply correlation
 ├── irc_lookup.py       # Sends those queries; the irc_lookup tool

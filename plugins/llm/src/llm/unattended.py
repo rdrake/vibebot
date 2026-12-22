@@ -19,6 +19,7 @@ if TYPE_CHECKING:
     from supybot.ircmsgs import IrcMsg
 
     from .context import ConversationContext
+    from .memories import Memories
     from .persistence import LLMDatabase
     from .reminders import Reminders
     from .service import LLMService
@@ -33,15 +34,14 @@ class TurnHost(Protocol):
     context: ConversationContext
     llm_service: LLMService
     reminders: Reminders
+    _memories: Memories
 
     def registryValue(  # noqa: N802
         self, name: str, channel: str | None = None
     ) -> Any: ...
     def _check_rate_limit(self, *args: Any, **kwargs: Any) -> bool: ...
     def _gather_history(self, caller: Caller) -> tuple[Any, Any]: ...
-    def _get_user_memories(self, key: str) -> list[Any]: ...
     def _draw_for_assistant(self, irc: Any, msg: Any, prompt: str, **kwargs: Any) -> Any: ...
-    def _run_memory_cleanup(self, nick: str, channel: str) -> Any: ...
     def _usage_status(self, result: AssistantResult, *, delivered: bool) -> tuple[str, str]: ...
 
 
@@ -109,7 +109,7 @@ class UnattendedTurns:
         channel = caller.reply_target
         history, channel_history = self._host._gather_history(caller)
         personal_key = caller.identity.personal_key
-        memories = self._host._get_user_memories(personal_key) if personal_key else []
+        memories = self._host._memories.facts(personal_key) if personal_key else []
         user_instruction = self._host.db.get_instruction(personal_key) if personal_key else None
         overlay = PROFILES[PROFILE_REMIND_ACTION].overlay_setting
         system_prompt = self._host.registryValue(overlay, channel) if overlay else ""
@@ -131,7 +131,7 @@ class UnattendedTurns:
             draw_fn=lambda p, _irc=irc, _msg=msg, **kw: self._host._draw_for_assistant(
                 _irc, _msg, p, **kw
             ),
-            cleanup_fn=lambda n: self._host._run_memory_cleanup(n, channel),
+            cleanup_fn=lambda n: self._host._memories.tidy(n, channel),
             exclude_tools=exclude_tools,
             **self._host.reminders.tool_callbacks(
                 caller=caller,

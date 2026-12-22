@@ -19,8 +19,9 @@ from llm import provider, statuspage
 from llm.identity import Caller, Identity
 from llm.persistence import LLMDatabase, ReminderRow
 from llm.plugin import LLM
-from llm.service import LLMService, SubjectDossier
+from llm.service import LLMService
 from llm.status_monitor import StatusAnnouncer, StatusPages
+from llm.subject_research import SubjectDossier
 from llm.turn import AssistantResult, Spend
 from llm.typing_holds import TypingHolds
 from supybot import ircutils
@@ -552,6 +553,15 @@ def mock_irc(mocker: MockerFixture) -> MagicMock:
     return irc
 
 
+def stub_model_calls(plugin: Any, mocker: MockerFixture) -> None:
+    """Replace each feature's own model call, and hang the mock on ``plugin``."""
+    plugin.parse_reminder = mocker.patch("llm.reminder_parser.parse_reminder")
+    plugin.extract_memories = mocker.patch("llm.memories.extract_memories")
+    plugin.plan_cleanup = mocker.patch("llm.memories.plan_cleanup")
+    plugin.pick_template = mocker.patch("llm.meme_picker.pick_template")
+    plugin.research_subjects = mocker.patch("llm.plugin.research_subjects")
+
+
 @pytest.fixture
 def plugin_env(mocker: MockerFixture, tmp_path: Path):
     """Create an LLM plugin instance wired to mocked dependencies.
@@ -603,10 +613,11 @@ def plugin_env(mocker: MockerFixture, tmp_path: Path):
     # Draw is available unless a test says otherwise.
     plugin.llm_service.artist.unavailable_reason.return_value = None
     plugin._storybooks.writer = mocker.MagicMock()
+    stub_model_calls(plugin, mocker)
     # Subject research finds nobody real unless a test says otherwise: no
     # dossier block reaches the planner and no usage row is booked, so draw
     # and meme tests see the one planner call they assert on.
-    plugin.llm_service.subject_dossier.return_value = SubjectDossier(text="")
+    plugin.research_subjects.return_value = SubjectDossier(text="")
 
     # No @tz set, and no CTCP TIME probe: a real one would wait on a client
     # that is not there. Probe tests call ClientClock._probe directly.
@@ -963,7 +974,7 @@ class StatusHarness:
         self.host._llm_executor.closing = False
         mocker.patch("llm.status_monitor.resolves_to_public", return_value=True)
         self.host.llm_service.sanitize_output.side_effect = lambda text: text or ""
-        self.rewrite = self.host.llm_service.status_announce_completion
+        self.rewrite = mocker.patch("llm.status_monitor.rewrite_announcement")
         self.rewrite.return_value = None
         self.queue = self.host.delivery.queue
         self.queue.return_value = True

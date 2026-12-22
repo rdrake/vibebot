@@ -9,7 +9,7 @@ from unittest.mock import MagicMock
 import pytest
 from llm import delivery, status_monitor, statuspage
 from llm.service import LLMService
-from llm.status_monitor import rewrite_facts, rewrite_ok
+from llm.status_monitor import rewrite_announcement, rewrite_facts, rewrite_ok
 
 from .conftest import make_completion_response
 
@@ -615,7 +615,7 @@ class TestIrcForChannel:
 
 
 class TestStatusAnnounceCompletion:
-    """LLMService.status_announce_completion: tool-less one-shot rewrite.
+    """rewrite_announcement: tool-less one-shot rewrite.
 
     Mirrors TestParseReminderService's mock_plugin/service fixture pair
     (test_reminders.py) — the established shape for unit-testing a one-shot
@@ -641,14 +641,14 @@ class TestStatusAnnounceCompletion:
         """include_tools=False is what makes this tool-less."""
         mock_completion = mocker.patch("llm.service.provider.chat")
         mock_completion.return_value = make_completion_response("Claude API is degraded.")
-        service.status_announce_completion(facts={"name": "x"}, channel="#test")
+        rewrite_announcement(service, facts={"name": "x"}, channel="#test")
         assert "tools" not in mock_completion.call_args.kwargs
 
     def test_facts_arrive_as_the_json_user_block(self, service, mocker):
         mock_completion = mocker.patch("llm.service.provider.chat")
         mock_completion.return_value = make_completion_response("Claude API is degraded.")
         facts = {"name": "Elevated errors", "service": "Claude", "url": "https://status.claude.com"}
-        service.status_announce_completion(facts=facts, channel="#test")
+        rewrite_announcement(service, facts=facts, channel="#test")
         messages = mock_completion.call_args.kwargs["messages"]
         user_msg = next(m for m in messages if m["role"] == "user")
         assert json.loads(user_msg["content"]) == facts
@@ -656,7 +656,7 @@ class TestStatusAnnounceCompletion:
     def test_none_content_returns_none(self, service, mocker):
         mock_completion = mocker.patch("llm.service.provider.chat")
         mock_completion.return_value = make_completion_response(None)
-        result = service.status_announce_completion(facts={"name": "x"}, channel="#test")
+        result = rewrite_announcement(service, facts={"name": "x"}, channel="#test")
         assert result is None
 
     def test_truncated_completion_returns_none(self, service, mocker):
@@ -672,7 +672,7 @@ class TestStatusAnnounceCompletion:
         mock_completion.return_value = make_completion_response(
             "Claude incident opened", finish_reason="length"
         )
-        result = service.status_announce_completion(facts={"name": "x"}, channel="#test")
+        result = rewrite_announcement(service, facts={"name": "x"}, channel="#test")
         assert result is None
 
     def test_complete_completion_is_returned(self, service, mocker):
@@ -680,7 +680,7 @@ class TestStatusAnnounceCompletion:
         mock_completion.return_value = make_completion_response(
             "Claude API is degraded.", finish_reason="stop"
         )
-        result = service.status_announce_completion(facts={"name": "x"}, channel="#test")
+        result = rewrite_announcement(service, facts={"name": "x"}, channel="#test")
         assert result == "Claude API is degraded."
 
     def test_the_cap_leaves_room_for_thinking_plus_a_sentence(self, service, mocker):
@@ -690,7 +690,7 @@ class TestStatusAnnounceCompletion:
         with the cap, so the cap has to clear that, not the sentence."""
         mock_completion = mocker.patch("llm.service.provider.chat")
         mock_completion.return_value = make_completion_response("Claude API is degraded.")
-        service.status_announce_completion(facts={"name": "x"}, channel="#test")
+        rewrite_announcement(service, facts={"name": "x"}, channel="#test")
         assert mock_completion.call_args.kwargs["max_tokens"] >= 600
 
 

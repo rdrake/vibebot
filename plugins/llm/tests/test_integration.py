@@ -11,9 +11,9 @@ import time
 from typing import TYPE_CHECKING
 
 import pytest
-from llm.service import SubjectDossier
+from llm.subject_research import SubjectDossier
 
-from .conftest import assistant_result
+from .conftest import assistant_result, stub_model_calls
 
 if TYPE_CHECKING:
     from pathlib import Path
@@ -37,6 +37,7 @@ class TestDoPrivmsgIntegration:
         mocker.patch.object(LLM, "registryValue", side_effect=registry_side_effect)
         plugin_init_patches(mocker)
         plugin = LLM(mock_irc)
+        stub_model_calls(plugin, mocker)
         plugin.registryValue = mocker.MagicMock(side_effect=registry_side_effect)
 
         return plugin, mock_irc
@@ -168,12 +169,13 @@ class TestRateLimitFullFlow:
         mocker.patch("llm.plugin.schedule.addEvent")
 
         plugin = LLM(mock_irc)
+        stub_model_calls(plugin, mocker)
         plugin.registryValue = mocker.MagicMock(side_effect=registry)
         plugin._MetaSynchronized_rlock = threading.RLock()
         plugin.llm_service.sanitize_output.side_effect = lambda x: x
         plugin.llm_service.artist.unavailable_reason.return_value = None
         # Subject research finds nobody real, so it books no usage row.
-        plugin.llm_service.subject_dossier.return_value = SubjectDossier(text="")
+        plugin.research_subjects.return_value = SubjectDossier(text="")
 
         return plugin, mock_irc
 
@@ -268,6 +270,7 @@ class TestMemoryIntegration:
         mocker.patch("llm.plugin.schedule.addEvent")
 
         plugin = LLM(mock_irc)
+        stub_model_calls(plugin, mocker)
         plugin.registryValue = mocker.MagicMock(side_effect=registry)
         plugin._MetaSynchronized_rlock = threading.RLock()
         plugin.llm_service.sanitize_output.side_effect = lambda x: x
@@ -376,6 +379,7 @@ class TestMemoriesCommand:
         mocker.patch("llm.plugin.schedule.addEvent")
 
         plugin = LLM(mock_irc)
+        stub_model_calls(plugin, mocker)
         plugin.registryValue = mocker.MagicMock(side_effect=registry)
         plugin._MetaSynchronized_rlock = threading.RLock()
 
@@ -587,7 +591,7 @@ class TestMemoriesCommand:
 
     def test_memories_cleanup_own(self, plugin_with_real_db: tuple, mocker: MockerFixture) -> None:
         """GIVEN user with memories WHEN memories cleanup THEN summary shown."""
-        from llm.service import CleanupResult
+        from llm.memories import CleanupResult
 
         plugin, mock_irc = plugin_with_real_db
         mock_msg = self._make_msg(mocker)
@@ -596,8 +600,8 @@ class TestMemoriesCommand:
         plugin.db.save_memory("testuser", "fact b", "#test")
         plugin.db.save_memory("testuser", "stale fact", "#test")
 
-        plugin.llm_service.cleanup_memories = mocker.MagicMock(
-            return_value=CleanupResult(drop=[0], merge=[])
+        plugin.plan_cleanup = mocker.patch(
+            "llm.memories.plan_cleanup", return_value=CleanupResult(drop=[0], merge=[])
         )
 
         plugin.memories(mock_irc, mock_msg, ["cleanup"])
@@ -611,7 +615,7 @@ class TestMemoriesCommand:
         self, plugin_with_real_db: tuple, mocker: MockerFixture
     ) -> None:
         """GIVEN memories WHEN memories cleanup THEN the LLM call holds a permit."""
-        from llm.service import CleanupResult
+        from llm.memories import CleanupResult
 
         plugin, mock_irc = plugin_with_real_db
         plugin.db.save_memory("testuser", "fact a", "#test")
@@ -622,7 +626,7 @@ class TestMemoriesCommand:
             running.append(plugin._llm_executor.running())
             return CleanupResult(drop=[], merge=[])
 
-        plugin.llm_service.cleanup_memories = mocker.MagicMock(side_effect=_cleanup)
+        plugin.plan_cleanup = mocker.patch("llm.memories.plan_cleanup", side_effect=_cleanup)
 
         plugin.memories(mock_irc, self._make_msg(mocker), ["cleanup"])
 
@@ -638,18 +642,20 @@ class TestMemoriesCommand:
         preflight = mocker.patch.object(
             plugin, "_run_preflight", return_value=mocker.MagicMock(blocked=True)
         )
-        plugin.llm_service.cleanup_memories = mocker.MagicMock()
+        plugin.plan_cleanup = mocker.patch(
+            "llm.memories.plan_cleanup",
+        )
 
         plugin.memories(mock_irc, self._make_msg(mocker), ["cleanup"])
 
         assert preflight.call_args.args[3] == "ask"
-        plugin.llm_service.cleanup_memories.assert_not_called()
+        plugin.plan_cleanup.assert_not_called()
 
     def test_memories_cleanup_other_user_owner(
         self, plugin_with_real_db: tuple, mocker: MockerFixture
     ) -> None:
         """GIVEN owner WHEN memories cleanup <nick> THEN cleanup runs for that user."""
-        from llm.service import CleanupResult
+        from llm.memories import CleanupResult
 
         plugin, mock_irc = plugin_with_real_db
         mock_msg = self._make_msg(mocker)
@@ -660,8 +666,8 @@ class TestMemoriesCommand:
         mock_irc.state.nickToAccount.side_effect = lambda nick: nick
 
         mocker.patch("llm.plugin.ircdb.checkCapability", return_value=True)
-        plugin.llm_service.cleanup_memories = mocker.MagicMock(
-            return_value=CleanupResult(drop=[], merge=[])
+        plugin.plan_cleanup = mocker.patch(
+            "llm.memories.plan_cleanup", return_value=CleanupResult(drop=[], merge=[])
         )
 
         plugin.memories(mock_irc, mock_msg, ["cleanup otheruser"])
@@ -760,6 +766,7 @@ class TestMemoryCleanup:
         mocker.patch("llm.plugin.schedule.addEvent")
 
         plugin = LLM(mock_irc)
+        stub_model_calls(plugin, mocker)
         plugin.registryValue = mocker.MagicMock(side_effect=registry)
         plugin._MetaSynchronized_rlock = threading.RLock()
 
@@ -769,7 +776,7 @@ class TestMemoryCleanup:
 
     def test_cleanup_applies_drop(self, plugin_with_real_db: tuple, mocker: MockerFixture) -> None:
         """GIVEN cleanup returns drop WHEN applied THEN memories are deleted."""
-        from llm.service import CleanupResult
+        from llm.memories import CleanupResult
 
         plugin, mock_irc = plugin_with_real_db
 
@@ -777,11 +784,11 @@ class TestMemoryCleanup:
         plugin.db.save_memory("testuser", "stale fact", "#test")
 
         # Memories are newest-first: [0]="stale fact", [1]="useful fact"
-        plugin.llm_service.cleanup_memories = mocker.MagicMock(
-            return_value=CleanupResult(drop=[0], merge=[])
+        plugin.plan_cleanup = mocker.patch(
+            "llm.memories.plan_cleanup", return_value=CleanupResult(drop=[0], merge=[])
         )
 
-        summary = plugin._run_memory_cleanup("testuser", "#test")
+        summary = plugin._memories.tidy("testuser", "#test")
 
         rows = plugin.db.get_memories("testuser")
         assert len(rows) == 1
@@ -792,18 +799,21 @@ class TestMemoryCleanup:
 
     def test_cleanup_applies_merge(self, plugin_with_real_db: tuple, mocker: MockerFixture) -> None:
         """GIVEN cleanup returns merge WHEN applied THEN memories are merged."""
-        from llm.service import CleanupResult, MergeOp
+        from llm.memories import CleanupResult, MergeOp
 
         plugin, mock_irc = plugin_with_real_db
 
         plugin.db.save_memory("testuser", "likes Python programming", "#test")
         plugin.db.save_memory("testuser", "enjoys writing Python", "#test")
 
-        plugin.llm_service.cleanup_memories = mocker.MagicMock(
-            return_value=CleanupResult(drop=[], merge=[MergeOp([0, 1], "likes Python programming")])
+        plugin.plan_cleanup = mocker.patch(
+            "llm.memories.plan_cleanup",
+            return_value=CleanupResult(
+                drop=[], merge=[MergeOp([0, 1], "likes Python programming")]
+            ),
         )
 
-        summary = plugin._run_memory_cleanup("testuser", "#test")
+        summary = plugin._memories.tidy("testuser", "#test")
 
         rows = plugin.db.get_memories("testuser")
         assert len(rows) == 1
@@ -814,7 +824,7 @@ class TestMemoryCleanup:
         self, plugin_with_real_db: tuple, mocker: MockerFixture
     ) -> None:
         """GIVEN cleanup returns 3-way merge WHEN applied THEN memories consolidated."""
-        from llm.service import CleanupResult, MergeOp
+        from llm.memories import CleanupResult, MergeOp
 
         plugin, mock_irc = plugin_with_real_db
 
@@ -823,13 +833,14 @@ class TestMemoryCleanup:
         plugin.db.save_memory("testuser", "uses Fedora", "#test")
 
         # Memories newest-first: [0]=Fedora, [1]=Debian, [2]=Arch
-        plugin.llm_service.cleanup_memories = mocker.MagicMock(
+        plugin.plan_cleanup = mocker.patch(
+            "llm.memories.plan_cleanup",
             return_value=CleanupResult(
                 drop=[], merge=[MergeOp([0, 1, 2], "uses Linux (Arch, Debian, Fedora)")]
-            )
+            ),
         )
 
-        summary = plugin._run_memory_cleanup("testuser", "#test")
+        summary = plugin._memories.tidy("testuser", "#test")
 
         rows = plugin.db.get_memories("testuser")
         assert len(rows) == 1
@@ -840,18 +851,18 @@ class TestMemoryCleanup:
         self, plugin_with_real_db: tuple, mocker: MockerFixture
     ) -> None:
         """GIVEN cleanup returns error WHEN applied THEN no DB changes."""
-        from llm.service import CleanupResult
+        from llm.memories import CleanupResult
 
         plugin, mock_irc = plugin_with_real_db
 
         plugin.db.save_memory("testuser", "fact a", "#test")
         plugin.db.save_memory("testuser", "fact b", "#test")
 
-        plugin.llm_service.cleanup_memories = mocker.MagicMock(
-            return_value=CleanupResult(error="LLM returned garbage")
+        plugin.plan_cleanup = mocker.patch(
+            "llm.memories.plan_cleanup", return_value=CleanupResult(error="LLM returned garbage")
         )
 
-        summary = plugin._run_memory_cleanup("testuser", "#test")
+        summary = plugin._memories.tidy("testuser", "#test")
 
         rows = plugin.db.get_memories("testuser")
         assert len(rows) == 2
@@ -862,7 +873,7 @@ class TestMemoryCleanup:
         self, plugin_with_real_db: tuple, mocker: MockerFixture
     ) -> None:
         """GIVEN memory count changes during cleanup WHEN applying THEN abort."""
-        from llm.service import CleanupResult
+        from llm.memories import CleanupResult
 
         plugin, mock_irc = plugin_with_real_db
 
@@ -873,9 +884,11 @@ class TestMemoryCleanup:
             plugin.db.save_memory("testuser", "new fact during cleanup", "#test")
             return CleanupResult(drop=[1], merge=[])
 
-        plugin.llm_service.cleanup_memories = mocker.MagicMock(side_effect=cleanup_with_side_effect)
+        plugin.plan_cleanup = mocker.patch(
+            "llm.memories.plan_cleanup", side_effect=cleanup_with_side_effect
+        )
 
-        summary = plugin._run_memory_cleanup("testuser", "#test")
+        summary = plugin._memories.tidy("testuser", "#test")
 
         rows = plugin.db.get_memories("testuser")
         assert len(rows) == 3
@@ -890,7 +903,7 @@ class TestMemoryCleanup:
         LLM call leaves len() unchanged but shifts indices, which would
         otherwise let cleanup mis-target rows.
         """
-        from llm.service import CleanupResult
+        from llm.memories import CleanupResult
 
         plugin, mock_irc = plugin_with_real_db
 
@@ -911,9 +924,11 @@ class TestMemoryCleanup:
             plugin.db.save_memory("testuser", "fact c", "#test")
             return CleanupResult(drop=[target_index], merge=[])
 
-        plugin.llm_service.cleanup_memories = mocker.MagicMock(side_effect=cleanup_with_swap)
+        plugin.plan_cleanup = mocker.patch(
+            "llm.memories.plan_cleanup", side_effect=cleanup_with_swap
+        )
 
-        summary = plugin._run_memory_cleanup("testuser", "#test")
+        summary = plugin._memories.tidy("testuser", "#test")
 
         rows = plugin.db.get_memories("testuser")
         facts = {r.fact for r in rows}
