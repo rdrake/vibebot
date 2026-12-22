@@ -551,18 +551,15 @@ class TestInvalidCommand:
         # _dispatch_addressed_async's worker checks _llm_executor.closing
         # before doing any work; closing=False so the dispatch proceeds.
         plugin._llm_executor = mocker.MagicMock(closing=False)
-        # Stub out verse routing — TestInvalidCommand asserts only that the
-        # chat path delegates to _ask_impl. Verse routing is covered by
-        # TestVerseRouting / TestAskCommand fixtures.
-        plugin._verse_route_for = mocker.MagicMock(return_value=None)
-        # Likewise stub the chat-path canon retrieval + record handler + sticky
-        # roleplay check (each covered by its own tests; __init__ is a no-op here
-        # so the sticky lock/dict don't exist).
-        plugin._verse_context_for = mocker.MagicMock(return_value=None)
-        plugin._verse_chat_record_handler = mocker.MagicMock(return_value=None)
-        plugin._roleplay_sticky_active = mocker.MagicMock(return_value=False)
-        plugin._ambient_inline_story = mocker.MagicMock(return_value=False)
-        plugin._ambient_storybook_brief = mocker.MagicMock(return_value=None)
+        # A channel with no verse in play; its own tests cover the rest.
+        plugin._verse = mocker.MagicMock()
+        plugin._verse.route_for.return_value = None
+        plugin._verse.context_for.return_value = None
+        plugin._verse.chat_record_handler.return_value = None
+        plugin._verse.roleplay_active.return_value = False
+        plugin._verse.wants_inline_story.return_value = False
+        plugin._storybooks = mocker.MagicMock()
+        plugin._storybooks.ambient_brief.return_value = None
         # The no-op __init__ skips the dedup guard.
         plugin._recent_dispatches = addressing.RecentLines()
 
@@ -651,7 +648,7 @@ class TestInvalidCommand:
         plugin._ask_impl = mocker.MagicMock()
         plugin.invalidCommand(mock_irc, mock_msg, ["hello", "there"])
 
-        assert plugin._verse_route_for.call_args.kwargs["force_roleplay"] is False
+        assert plugin._verse.route_for.call_args.kwargs["force_roleplay"] is False
 
     def test_invalid_command_blocked_preflight_dispatches_nothing(
         self, plugin_with_mocks: tuple, mocker: MockerFixture
@@ -684,8 +681,8 @@ class TestInvalidCommand:
         for the explicit @ask command, so unprefixed messages in a verse
         channel produced narration without canon. Fixed by routing every
         addressed-text entry point through _dispatch_with_verse_routing."""
-        from llm.plugin import VerseRoute
         from llm.profile import PROFILE_VERSE
+        from llm.verse.engine import VerseRoute
 
         plugin, mock_irc, mock_msg = plugin_with_mocks
 
@@ -699,12 +696,12 @@ class TestInvalidCommand:
             tools=[{"type": "function"}],
             store=mocker.MagicMock(),
         )
-        plugin._verse_route_for = mocker.MagicMock(return_value=fake_route)
+        plugin._verse.route_for = mocker.MagicMock(return_value=fake_route)
         plugin._ask_impl = mocker.MagicMock()
 
         plugin.invalidCommand(mock_irc, mock_msg, ["diarrhoea", "dan", "did", "X"])
 
-        plugin._verse_route_for.assert_called_once()
+        plugin._verse.route_for.assert_called_once()
         plugin._ask_impl.assert_called_once()
         kwargs = plugin._ask_impl.call_args.kwargs
         assert kwargs["profile_override"] == PROFILE_VERSE
@@ -723,7 +720,7 @@ class TestInvalidCommand:
         plugin.registryValue = mocker.MagicMock(
             side_effect=lambda key, *a: True if key == "verseEnabled" else 8
         )
-        plugin._verse_route_for = mocker.MagicMock(return_value=None)
+        plugin._verse.route_for = mocker.MagicMock(return_value=None)
         plugin._ask_impl = mocker.MagicMock()
         preflight = PreflightResult(False, Caller(Identity("forest", None), "#afternet"))
 
@@ -750,7 +747,7 @@ class TestInvalidCommand:
         plugin.registryValue = mocker.MagicMock(
             side_effect=lambda key, *a: False if key == "verseEnabled" else 8
         )
-        plugin._verse_route_for = mocker.MagicMock(return_value=None)
+        plugin._verse.route_for = mocker.MagicMock(return_value=None)
         plugin._ask_impl = mocker.MagicMock()
         preflight = PreflightResult(False, Caller(Identity("forest", None), "#linux"))
 
@@ -777,7 +774,7 @@ class TestInvalidCommand:
         plugin.registryValue = mocker.MagicMock(
             side_effect=lambda key, *a: True if key == "verseEnabled" else 8
         )
-        plugin._verse_route_for = mocker.MagicMock(return_value=None)
+        plugin._verse.route_for = mocker.MagicMock(return_value=None)
         plugin._ask_impl = mocker.MagicMock()
         preflight = PreflightResult(False, Caller(Identity("forest", None), "#afternet"))
 
@@ -809,10 +806,10 @@ class TestInvalidCommand:
         plugin.registryValue = mocker.MagicMock(
             side_effect=lambda key, *a: True if key == "verseEnabled" else 8
         )
-        plugin._verse_route_for = mocker.MagicMock(return_value=None)
+        plugin._verse.route_for = mocker.MagicMock(return_value=None)
         plugin._ask_impl = mocker.MagicMock()
-        plugin._ambient_storybook_brief = mocker.MagicMock(return_value="brief")
-        plugin._submit_storybook_job = mocker.MagicMock()
+        plugin._storybooks.ambient_brief = mocker.MagicMock(return_value="brief")
+        plugin._storybooks.submit = mocker.MagicMock()
         preflight = PreflightResult(False, Caller(Identity("forest", "forest"), "#afternet"))
 
         plugin._dispatch_with_verse_routing(
@@ -823,8 +820,8 @@ class TestInvalidCommand:
             entry_route="addressed",
         )
 
-        plugin._submit_storybook_job.assert_not_called()
-        plugin._ambient_storybook_brief.assert_not_called()
+        plugin._storybooks.submit.assert_not_called()
+        plugin._storybooks.ambient_brief.assert_not_called()
         # Still answered, with the marker stripped.
         plugin._ask_impl.assert_called_once()
         assert plugin._ask_impl.call_args.args[2] == "illustrate the stinky lads"
@@ -840,9 +837,9 @@ class TestInvalidCommand:
         plugin.registryValue = mocker.MagicMock(
             side_effect=lambda key, *a: True if key == "verseEnabled" else 8
         )
-        plugin._verse_route_for = mocker.MagicMock(return_value=None)
+        plugin._verse.route_for = mocker.MagicMock(return_value=None)
         plugin._ask_impl = mocker.MagicMock()
-        plugin._ambient_inline_story = mocker.MagicMock(return_value=True)
+        plugin._verse.wants_inline_story = mocker.MagicMock(return_value=True)
         preflight = PreflightResult(False, Caller(Identity("forest", "forest"), "#afternet"))
 
         plugin._dispatch_with_verse_routing(
@@ -853,8 +850,8 @@ class TestInvalidCommand:
             entry_route="addressed",
         )
 
-        plugin._ambient_inline_story.assert_not_called()
-        assert plugin._verse_route_for.call_args.kwargs["force_roleplay"] is False
+        plugin._verse.wants_inline_story.assert_not_called()
+        assert plugin._verse.route_for.call_args.kwargs["force_roleplay"] is False
 
 
 class TestRouteAddressedGates:

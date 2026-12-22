@@ -21,7 +21,7 @@ class TestVerseditCommand:
     def verse_env(self, plugin_env, tmp_path, mocker):
         plugin, irc, msg = plugin_env
         store = VerseStore(tmp_path / "verse", "#afnet")
-        mocker.patch.object(plugin, "_get_or_create_verse_store", return_value=store)
+        mocker.patch.object(plugin._verse.stores, "open", return_value=store)
 
         def _registry(key, *args):
             if key == "verseEnabled":

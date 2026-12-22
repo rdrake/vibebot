@@ -8,7 +8,6 @@ import json
 import logging
 import mimetypes
 import re
-import secrets
 import subprocess
 import threading
 import time
@@ -58,7 +57,7 @@ from .assistant import PENDING_TASK_TOOLS
 from .config import migrate_command_prefixes
 from .context import ContextConfig, ConversationContext, Role
 from .delivery import irc_has_caps
-from .executor import LLMExecutor, RecursiveSubmitError
+from .executor import LLMExecutor
 from .identity import UNAUTHENTICATED_KEY_PREFIX, Caller, Identity
 from .irc_lookup import network_of
 from .persistence import (
@@ -82,27 +81,17 @@ from .usertz import (
     UserTz,
     parse_zone,
 )
-from .verse.aging import AgingOutcome
-from .verse.avatar import (
-    _VerseToolResult,
-    build_story_world_context,
-    build_verse_context_block,
-    build_verse_system_prompt,
-    dispatch_verse_edit,
-    is_ooc,
-    make_verse_denial_handlers,
-    make_verse_extra_handlers,
-    make_verse_tool_specs,
-    strip_ooc,
-)
-from .verse.compaction import CompactionOutcome
-from .verse.store import VerseStore, db_path_for_channel
+from .verse import operator, upkeep
+from .verse.avatar import _VerseToolResult, is_ooc, make_verse_denial_handlers, strip_ooc
+from .verse.engine import VerseEngine, VerseRoute
+from .verse.stores import VerseStores, avatar_place, find_avatar, scene_line
+from .verse.storybooks import Storybooks
+from .verse.upkeep import VerseUpkeep
 
 if TYPE_CHECKING:
     from supybot.ircmsgs import IrcMsg
 
     from .assistant import ToolCallbackResult, ToolResult
-
 _ = PluginInternationalization("LLM")
 
 # Icon shown when Google grounding/search was used in the response
@@ -241,36 +230,6 @@ _MEMORY_PROMOTION_THRESHOLD = 2
 _MEMORY_CANDIDATE_TTL_DAYS = 14
 _MEMORY_CLEANUP_INTERVAL = 3
 
-# Verse. The cap on verse_record's `actors` array sets the advertised tool
-# spec's maxItems, and dispatch enforces it.
-_VERSE_AUTO_ENTITY_MAX_NAMES_PER_CALL = 8
-# Sliding inactivity timeout for sticky `@rp on` roleplay.
-_VERSE_ROLEPLAY_STICKY_TTL_SECONDS = 900
-_VERSE_STORYBOOK_MAX_PER_TURN = 1  # verse_storybook calls honoured per completion
-# Daily compaction: local time it fires, the event age it prunes past, the
-# event count below which a verse is left alone, the model that writes the lore
-# digest, and the days of no reference before an auto-created NPC retires.
-_VERSE_COMPACTION_DAILY_AT = "03:00"
-_VERSE_EVENT_RETENTION_DAYS = 30
-_VERSE_COMPACTION_MIN_KEEP_EVENTS = 20
-_VERSE_COMPACTION_MODEL = "anthropic/claude-haiku-5-5"
-_VERSE_AUTO_ENTITY_RETIRE_DAYS = 14
-
-# Explicit image-intent cues: an ambient verse-mention asking for a single
-# PICTURE, so it draws an image instead of a story. ("illustrate" is deliberately
-# excluded here — that reads as an illustrated STORY, see _ILLUSTRATE_INTENT_RE.)
-_DRAW_INTENT_RE = re.compile(
-    r"\b(draw|sketch|paint|render|picture of|image of|a pic of|drawing of)\b",
-    re.IGNORECASE,
-)
-
-# Explicit request for an ILLUSTRATED tale — opens the generous multi-image
-# storybook rather than the prose-first ambient default.
-_ILLUSTRATE_INTENT_RE = re.compile(
-    r"\b(illustrat\w*|comic|storybook|picture\s*book|with\s+(?:pictures|pics|art|illustrations))\b",
-    re.IGNORECASE,
-)
-
 # A message shaped like a question (interrogative opener, or ends in "?"). Used
 # on the chat path to spot a genuine question so a real-world one — asked in a
 # channel whose overlay says "tell the tallest tales, go mental" — gets a
@@ -298,24 +257,6 @@ _FACTUAL_CHAT_OVERLAY = (
     "— never claim to be a user from the channel."
 )
 
-# Slice 2 canon layer: appended to the chat-path canon block when
-# verseChatRecordEnabled + an opted-in avatar. Invites the model to persist a
-# genuinely new durable fact to canon, sparingly, so canon grows from ordinary
-# chat and not only @rp roleplay. Kept terse to avoid over-eager recording.
-_VERSE_CHAT_RECORD_NUDGE = (
-    "If this exchange establishes a genuinely NEW, durable fact about these "
-    "characters or the world (not small talk, opinions, or one-off banter), you "
-    "may call verse_record ONCE to save it to canon. When in doubt, don't."
-)
-
-# Appended to the canon block on the CHAT answer path (not the draw path): a
-# grounded reply should have the world's flavour, not read as a dry fact recital
-# — this is what the "livelier grounded answer" is asking for.
-_VERSE_CHAT_FLAVOUR_NUDGE = (
-    "Answer in this world's voice — vivid and a little larger-than-life — not a "
-    "flat recital of these facts."
-)
-
 
 class PreflightResult(NamedTuple):
     """Result of the shared command preflight check.
@@ -328,17 +269,6 @@ class PreflightResult(NamedTuple):
 
     blocked: bool
     caller: Caller
-
-
-class VerseRoute(NamedTuple):
-    """Result of _verse_route_for.  Populated when the message should be
-    handled by the verse engine (verseEnabled, llm.verse capability, avatar
-    exists, not OOC)."""
-
-    avatar_id: int
-    system_prompt: str
-    tools: list[dict]
-    store: VerseStore
 
 
 @dataclass(frozen=True)
@@ -821,38 +751,6 @@ def _patch_request_caps() -> None:
         irclib.Irc.REQUEST_CAPABILITIES = set(irclib.Irc.REQUEST_CAPABILITIES) | experimental
 
 
-def _format_compaction_outcome(
-    co: CompactionOutcome,
-    ao: AgingOutcome | None,
-    *,
-    min_keep_events: int,
-) -> str:
-    """Render a single human-readable line covering both compaction and
-    (optional) aging counts.
-
-    The two halves used to be separate INFO log records — operators had
-    to correlate them by channel name. Folding them into one message
-    keeps a daily-pass channel summary on a single line.
-
-    ``ao=None`` is for callers (``@versecompact``) that compact one
-    channel without running aging; the aged clause is omitted.
-    """
-    if co.state == "compacted":
-        head = f"compacted {co.total_events} events"
-    elif co.state == "skipped_below_floor":
-        head = f"skipped (only {co.total_events} events; floor is {min_keep_events})"
-    elif co.state == "skipped_no_events":
-        head = f"skipped (no events past retention; total {co.total_events})"
-    elif co.state == "skipped_disabled":
-        head = "skipped (retention disabled)"
-    else:  # forward-compat: unknown future state strings
-        head = co.state
-    if ao is None:
-        return head
-    aged_kept = ao.scanned - ao.retired
-    return f"{head}; aged {ao.retired} entities (kept {aged_kept})"
-
-
 def _format_ago(seconds: float) -> str:
     """Compact age for @model: 45s, 12m, 3h, 2d."""
     seconds = max(0, int(seconds))
@@ -961,12 +859,6 @@ class LLM(callbacks.Plugin):
         # addressing.RecentLines).
         self._recent_dispatches = addressing.RecentLines()
 
-        # Sticky @rp roleplay sessions: (channel, account-or-nick) -> expiry epoch
-        # (inf = never auto-expire). While present+unexpired, the ambient path
-        # treats the caller's plain messages as roleplay turns. Slice 3.
-        self._roleplay_sticky: dict[tuple[str, str], float] = {}
-        self._roleplay_sticky_lock = threading.Lock()
-
         # Every send from a worker thread goes through this.
         self.delivery = delivery.Delivery(self)
         # Reminders and scheduled LLM tasks: the rows are the schedule, and
@@ -985,14 +877,11 @@ class LLM(callbacks.Plugin):
         self._filehost_token_lock = threading.Lock()
         self._bot_avatar_lock = threading.Lock()
 
-        # Per-channel VerseStore cache (keyed by channel name).
-        self._verse_stores: dict[str, VerseStore] = {}
-        self._verse_stores_lock = threading.Lock()
-
-        # In-memory versepurge confirmation tokens: channel -> (token, expires_at).
-        # Resets on plugin reload/bot restart (by design; documented in operator guide).
-        self._versepurge_tokens: dict[str, tuple[str, float]] = {}
-        self._versepurge_tokens_lock = threading.Lock()
+        stores = VerseStores(Path(conf.supybot.directories.data()) / "verse")
+        self._verse = VerseEngine(self, stores)
+        self._storybooks = Storybooks(self, self._verse)
+        self._verse_upkeep = VerseUpkeep(self, self._verse)
+        self._purge_tokens = operator.PurgeTokens()
 
         # Arm the agenda wakeup from the persisted rows. Overdue reminders
         # and tasks come due on its first tick, never inside __init__.
@@ -1039,9 +928,7 @@ class LLM(callbacks.Plugin):
         self._storms = aurora.StormAnnouncer(self, feeds)
         self._storms.poller.arm()
 
-        # Daily verse compaction timer, fired at _VERSE_COMPACTION_DAILY_AT.
-        self._compaction_timer_name = "llm_verse_compact"
-        self._register_compaction_timer()
+        self._verse_upkeep.arm()
 
     def die(self) -> None:
         """Clean up when plugin is unloaded."""
@@ -1078,9 +965,8 @@ class LLM(callbacks.Plugin):
             agenda_runner.WAKEUP_EVENT,
         ):
             drop_event(name)
-        # Daily compaction timer teardown (PR 3 / E3).
-        if hasattr(self, "_compaction_timer_name"):
-            self._cancel_compaction_timer()
+        if hasattr(self, "_verse_upkeep"):
+            self._verse_upkeep.cancel()
 
         # Only unhook HTTP callback if we registered
         if self._http_callback is not None:
@@ -2996,157 +2882,6 @@ class LLM(callbacks.Plugin):
             capabilities=capabilities,
         )
 
-    def _verse_triggered(
-        self,
-        channel: str,
-        store: VerseStore,
-        avatar_id: int,
-        message_text: str,
-    ) -> bool:
-        """True when ``message_text`` should drop into verse mode.
-
-        Two signals, either sufficient:
-        1. The message names a known active in-universe entity (character,
-           place, or item) other than the speaker's own avatar. Reuses
-           ``store.match_entities_in_text`` (whole-word, alias-aware,
-           capitalized-stoplist rules).
-        2. The channel's ``verseTriggerRegex`` (case-insensitive ``re.search``)
-           matches. Empty regex disables this signal; a malformed regex is
-           ignored rather than raised into the message path.
-        """
-        if any(e.id != avatar_id for e in store.match_entities_in_text(message_text)):
-            return True
-        pattern = self.registryValue("verseTriggerRegex", channel)
-        if pattern:
-            try:
-                if re.search(pattern, message_text, re.IGNORECASE):
-                    return True
-            except re.error:
-                pass
-        return False
-
-    @staticmethod
-    def _find_caller_avatar(store, account: str | None, nick: str) -> int | None:
-        """Resolve a caller's avatar entity id: account link wins, then nick."""
-        return (
-            store.find_avatar_by_account(account) if account else None
-        ) or store.find_avatar_by_nick(nick)
-
-    def _verse_route_for(
-        self,
-        channel: str,
-        nick: str,
-        account: str | None,
-        message_text: str,
-        prefix: str | None = None,
-        *,
-        force_roleplay: bool = False,
-    ) -> VerseRoute | None:
-        """Return a VerseRoute when the message should enter verse ROLEPLAY mode,
-        or None to fall through to the normal chat path.
-
-        Gates (applied in order):
-        1. verseEnabled must be True for the channel.
-        2. User must hold the llm.verse capability.
-        3. OOC messages (wrapped in ((...)) or with a leading //) bypass the
-           verse engine.
-        4. The caller must have an avatar in the verse.
-        5. Roleplay is entered EXPLICITLY (``force_roleplay=True``: the @rp
-           command, a live sticky @rp session, or the one-shot ambient-prose
-           promotion) — a bare keyword/entity mention no longer arms roleplay
-           mode on its own. Mentions instead inject canon *facts* into the chat
-           turn (see ``build_verse_context_block`` in
-           ``_dispatch_with_verse_routing``). This separates the canon layer
-           (read/write, cheap) from the roleplay persona (explicit, heavy).
-        """
-        if not ircutils.isChannel(channel) or not self.registryValue("verseEnabled", channel):
-            return None
-        # Prefer the real msg.prefix: hostmask-authed accounts can resolve to
-        # a different user than a synthetic nick!*@* pattern would. The
-        # synthetic fallback remains for direct calls (test harness).
-        hostmask = prefix or f"{nick}!*@*"
-        if not ircdb.checkCapability(hostmask, "llm.verse"):
-            return None  # capability fallthrough — quiet
-        if is_ooc(message_text):
-            return None
-        # Avatar lookup: account takes priority, then nick.
-        store = self._get_or_create_verse_store(channel)
-        avatar_id = self._find_caller_avatar(store, account, nick)
-        if avatar_id is None:
-            return None  # User opted into the channel but isn't in the verse → chat path.
-        # Explicit-only: roleplay mode is entered by the @rp command, not by
-        # a bare mention. Without the explicit signal, fall through to chat
-        # (where the mention still injects canon facts).
-        if not force_roleplay:
-            return None
-        # Personal data: only an authenticated caller has a persona.
-        persona = (self.db.get_avatar_persona(account) or "") if account else ""
-        system_prompt = build_verse_system_prompt(
-            store,
-            avatar_id,
-            persona,
-            roster_max_chars=self.registryValue("verseRosterMaxChars", channel),
-            message_text=message_text,
-            style_exemplars=self.registryValue("verseStyleExemplars", channel),
-        )
-        tools = make_verse_tool_specs(
-            max_actors=_VERSE_AUTO_ENTITY_MAX_NAMES_PER_CALL,
-            storybook=bool(self.registryValue("verseStorybookEnabled", channel)),
-        )
-        return VerseRoute(avatar_id, system_prompt, tools, store)
-
-    def _verse_context_for(
-        self, preflight: PreflightResult, text: str, *, for_chat: bool = False
-    ) -> str | None:
-        """Facts-only canon block to inject into a NORMAL chat turn, or None.
-
-        The retrieval side of the canon layer: when a verse-channel message
-        references canon (an entity mention or the channel's trigger keyword),
-        return the compact lore block (``build_verse_context_block``) so an
-        ordinary chat answer is grounded in canon — WITHOUT entering roleplay
-        mode. Returns None when the channel has no verse or nothing is
-        referenced. Best-effort: a failure here never breaks the chat turn.
-
-        ``for_chat`` appends a flavour nudge so a grounded ANSWER reads in the
-        world's voice; left False for the ``@draw`` grounding path, where an
-        "answer in voice" instruction has no business in an image prompt.
-        """
-        channel = preflight.caller.channel
-        if channel is None or not self.registryValue("verseEnabled", channel):
-            return None
-        try:
-            store = self._get_or_create_verse_store(channel)
-            avatar_id = self._find_caller_avatar(
-                store, preflight.caller.identity.account, preflight.caller.identity.raw_nick
-            )
-            # Retrieval trigger: only inject when the message actually references
-            # canon. -1 stands in for a non-avatar speaker (no self to exclude),
-            # so lore grounding works for opted-out users too.
-            if not self._verse_triggered(
-                channel, store, avatar_id if avatar_id is not None else -1, text
-            ):
-                return None
-            block = build_verse_context_block(
-                store,
-                text,
-                avatar_id=avatar_id,
-                roster_max_chars=self.registryValue("verseRosterMaxChars", channel),
-            )
-            if not block:
-                return None
-            # Slice 2 nudge: when chat-path canon recording is enabled for an
-            # opted-in avatar, invite the model to save a genuinely new durable
-            # fact (sparingly) via verse_record. Only when the handler is
-            # actually wired (see _verse_chat_record_handler) — same gate.
-            if avatar_id is not None and self.registryValue("verseChatRecordEnabled", channel):
-                block = f"{block}\n{_VERSE_CHAT_RECORD_NUDGE}"
-            if for_chat:
-                block = f"{block}\n{_VERSE_CHAT_FLAVOUR_NUDGE}"
-            return block
-        except Exception:
-            self.log.exception("verse context injection failed (non-fatal) channel=%s", channel)
-            return None
-
     def _verse_grounded_overlay(self, profile: str, channel: str, verse_context: str) -> str:
         """Lore block layered onto a profile's channel overlay, for the overlay slot.
 
@@ -3210,31 +2945,6 @@ class LLM(callbacks.Plugin):
         return "\n".join([SUBJECT_DOSSIER_BLOCK_HEADER, dossier.text, SUBJECT_DOSSIER_BLOCK_FOOTER])
 
     @staticmethod
-    def _ambient_verse_intent(text: str) -> str:
-        """Classify an ambient verse-mention by requested OUTPUT.
-
-        A canon mention is ALWAYS a story cue — the trigger word exists to get a
-        tale, so we never try to guess that some phrasing "only" wants a short
-        answer. There are exactly two exceptions, both of which are the user
-        explicitly asking for pictures:
-        - "illustrate" — an explicit request for an illustrated tale → the full
-                         multi-image storybook, told from the same canon.
-        - "draw"       — an explicit single-picture request → canon-grounded
-                         image, no tale.
-        - "story"      — EVERYTHING else, including questions ("who is X",
-                         "what have the lads done today") → a full prose tale.
-
-        Illustrate is checked first so "draw the story with pictures" opens the
-        storybook rather than being read as a single-picture request.
-        """
-        t = (text or "").strip()
-        if _ILLUSTRATE_INTENT_RE.search(t):
-            return "illustrate"
-        if _DRAW_INTENT_RE.search(t):
-            return "draw"
-        return "story"
-
-    @staticmethod
     def _looks_like_question(text: str) -> bool:
         """True when the message reads as a question (interrogative opener or a
         trailing '?'). Used to route a real-world question to a straight,
@@ -3246,423 +2956,7 @@ class LLM(callbacks.Plugin):
             return False
         return bool(_QUESTION_SHAPE_RE.match(t)) or t.endswith("?")
 
-    def _ambient_storybook_brief(
-        self, msg: IrcMsg, preflight: PreflightResult, text: str
-    ) -> str | None:
-        """Brief to fire an illustrated storybook for an ambient mention that
-        EXPLICITLY asks to be illustrated, or None to fall through.
-
-        Returns ``text`` only when ALL hold: storybook enabled, the message is
-        an explicit "illustrate"/comic/storybook request ("illustrate") — every
-        other canon mention is a prose-first inline tale (see
-        ``_ambient_inline_story``), NOT an image page — it references canon
-        (``_verse_triggered``), and the @story-style spend gates pass (account +
-        llm.draw + not on cooldown). Any miss → None → the caller uses the chat
-        path (draw drawn), still verse-grounded. The cooldown check reserves the
-        slot, matching the verse_storybook tool handler.
-        """
-        channel = preflight.caller.channel
-        if channel is None or not self.registryValue("verseStorybookEnabled", channel):
-            return None
-        if self._ambient_verse_intent(text) != "illustrate":
-            return None
-        try:
-            store = self._get_or_create_verse_store(channel)
-            avatar_id = self._find_caller_avatar(
-                store, preflight.caller.identity.account, preflight.caller.identity.raw_nick
-            )
-            if not self._verse_triggered(
-                channel, store, avatar_id if avatar_id is not None else -1, text
-            ):
-                return None
-        except Exception:
-            self.log.exception("ambient storybook trigger check failed channel=%s", channel)
-            return None
-        # Spend gates, mirroring _storybook_handler: authenticated + llm.draw +
-        # per-account cooldown (reserve-at-start). A miss falls through to chat.
-        account = preflight.caller.identity.account
-        if not account:
-            return None
-        if not ircdb.checkCapability(msg.prefix, "llm.draw"):
-            return None
-        cooldown = int(self.registryValue("verseStorybookCooldownSeconds", channel) or 0)
-        if self._storybook_cooldown_active(account, cooldown):
-            return None
-        return text
-
-    def _ambient_inline_story(self, preflight: PreflightResult, text: str) -> bool:
-        """True when an ambient mention should become an INLINE prose tale.
-
-        The prose-first ambient story, and the DEFAULT for any canon mention: a
-        message that references canon, from an avatar-holder, is answered as a
-        multi-paragraph tale posted straight in the channel (the verse
-        completion) — no image, no pastebin page. Questions included: we do not
-        try to guess that some phrasing wants a short answer instead. The only
-        exceptions are the two explicit picture asks — "illustrate" (opens the
-        image storybook) and "draw" (single canon-grounded picture) — which keep
-        their own paths.
-
-        The caller uses this to promote the turn to a one-shot verse-prose route
-        (``force_roleplay`` for this call only — it does NOT arm sticky @rp).
-        Requires an avatar because the prose is told in that avatar's voice; a
-        non-avatar speaker falls through to grounded chat instead. Best-effort:
-        any failure returns False (→ the caller's normal chat/draw paths stand).
-        """
-        channel = preflight.caller.channel
-        if channel is None or not self.registryValue("verseEnabled", channel):
-            return False
-        if self._ambient_verse_intent(text) != "story":
-            return False
-        try:
-            store = self._get_or_create_verse_store(channel)
-            avatar_id = self._find_caller_avatar(
-                store, preflight.caller.identity.account, preflight.caller.identity.raw_nick
-            )
-            if avatar_id is None:
-                return False
-            return self._verse_triggered(channel, store, avatar_id, text)
-        except Exception:
-            self.log.exception("ambient inline-story check failed channel=%s", channel)
-            return False
-
-    def _verse_chat_record_handler(
-        self, preflight: PreflightResult
-    ) -> Callable[[dict], _VerseToolResult] | None:
-        """Live ``verse_record`` handler for the CHAT path, or None.
-
-        Slice 2 of the canon layer: when ``verseChatRecordEnabled`` is on and the
-        caller is an opted-in avatar, canon may accrue from ordinary
-        (non-roleplay) chat — the model can call verse_record to save a durable
-        fact, bound to the caller's avatar. Off by default, so chat-path
-        verse_record stays denied and canon only grows during @rp roleplay.
-        Best-effort: returns None on any failure (→ the denial handler stands).
-        """
-        channel = preflight.caller.channel
-        if channel is None or not self.registryValue("verseEnabled", channel):
-            return None
-        if not self.registryValue("verseChatRecordEnabled", channel):
-            return None
-        try:
-            store = self._get_or_create_verse_store(channel)
-            avatar_id = self._find_caller_avatar(
-                store, preflight.caller.identity.account, preflight.caller.identity.raw_nick
-            )
-            if avatar_id is None:
-                return None
-            handlers = make_verse_extra_handlers(
-                store, avatar_id, max_actors=_VERSE_AUTO_ENTITY_MAX_NAMES_PER_CALL
-            )
-            return handlers.get("verse_record")
-        except Exception:
-            self.log.exception(
-                "verse chat-record handler build failed (non-fatal) channel=%s", channel
-            )
-            return None
-
     # --- Slice 3: sticky @rp roleplay sessions -----------------------------
-
-    def _roleplay_sticky_set(self, preflight: PreflightResult, on: bool) -> None:
-        """Turn sticky @rp roleplay on/off for this caller+channel.
-
-        On: store an expiry ``_VERSE_ROLEPLAY_STICKY_TTL_SECONDS`` in the
-        future. Off: drop the entry.
-        """
-        # Storage key: stable across nick changes once authenticated.
-        channel = preflight.caller.reply_target
-        key = (channel, preflight.caller.identity.key)
-        with self._roleplay_sticky_lock:
-            if not on:
-                self._roleplay_sticky.pop(key, None)
-                return
-            self._roleplay_sticky[key] = time.time() + _VERSE_ROLEPLAY_STICKY_TTL_SECONDS
-
-    def _roleplay_sticky_active(self, preflight: PreflightResult) -> bool:
-        """True when sticky roleplay is live for this caller+channel.
-
-        Sliding window: an active check refreshes the expiry, so ambient
-        roleplay persists while you're talking and lapses only after
-        ``_VERSE_ROLEPLAY_STICKY_TTL_SECONDS`` of silence. Expired entries are
-        evicted lazily here.
-        """
-        # Storage key: stable across nick changes once authenticated.
-        channel = preflight.caller.reply_target
-        key = (channel, preflight.caller.identity.key)
-        now = time.time()
-        with self._roleplay_sticky_lock:
-            exp = self._roleplay_sticky.get(key)
-            if exp is None:
-                return False
-            if exp <= now:  # lapsed
-                self._roleplay_sticky.pop(key, None)
-                return False
-            self._roleplay_sticky[key] = now + _VERSE_ROLEPLAY_STICKY_TTL_SECONDS
-            return True
-
-    def _build_verse_handlers_for_route(self, route: VerseRoute) -> dict:
-        """Build verse handlers for an existing ``VerseRoute``."""
-        return make_verse_extra_handlers(
-            route.store, route.avatar_id, max_actors=_VERSE_AUTO_ENTITY_MAX_NAMES_PER_CALL
-        )
-
-    def _storybook_cooldown_active(self, account: str | None, cooldown: int) -> bool:
-        """Single-slot per-account storybook cooldown (reserve-at-start).
-
-        Shared by the verse_storybook tool and the @story command via the
-        ``verse_storybook:<account>`` rate-bucket key, so both paths draw from
-        ONE cooldown window and can't be stacked to double image spend. Reuses
-        ``_rate_buckets``/``_rate_buckets_lock`` (the machinery behind
-        ``_is_rate_limited``). Records the hit immediately when not limited; no
-        account or non-positive cooldown disables limiting.
-        """
-        if cooldown <= 0 or not account:
-            return False
-        key = f"verse_storybook:{account}"
-        now = time.time()
-        with self._rate_buckets_lock:
-            bucket = self._rate_buckets.get(key)
-            if bucket and (now - bucket[-1]) < cooldown:
-                return True
-            if bucket is None:
-                bucket = collections.deque(maxlen=1)
-                self._rate_buckets[key] = bucket
-            bucket.append(now)
-            return False
-
-    def _submit_storybook_job(
-        self,
-        *,
-        caller: Caller,
-        persona: str,
-        brief: str,
-        max_images: int | None = None,
-    ) -> None:
-        """Fire a background job that renders a storybook for ``brief`` and
-        posts the resulting link to the caller's reply target (the channel, or
-        their IRC nick in a PM). Fire-and-return — never raises
-        to the caller. Shared by the verse_storybook tool and the @story command.
-
-        Delivery looks up the live IRC connection via ``world.ircs`` (not a
-        captured, possibly-stale ``irc``), as reminder delivery does.
-        """
-        # Record a canon event so an illustrated turn isn't invisible to verse
-        # retention (the tool/@story paths short-circuit before any verse record
-        # step). Only for verse channels — @story works anywhere, and a bare
-        # @story in a non-verse channel or PM must not lazily create a verse DB.
-        # Best-effort: never break delivery if the store/avatar lookup fails.
-        # Also captures the canon roster so the story generator (which runs
-        # outside the verse completion) uses established characters by name
-        # instead of inventing them.
-        channel = caller.reply_target
-        nick, account = caller.identity.raw_nick, caller.identity.account
-        world_context = ""
-        try:
-            if caller.channel and self.registryValue("verseEnabled", channel):
-                store = self._get_or_create_verse_store(channel)
-                world_context = build_story_world_context(
-                    store, roster_max_chars=self.registryValue("verseRosterMaxChars", channel)
-                )
-                avatar_id = self._find_caller_avatar(store, account, nick)
-                if avatar_id is not None:
-                    store.record_user_event(
-                        actor_id=avatar_id,
-                        summary=(brief.strip()[:200] or "told an illustrated tale"),
-                        actor_names=[],
-                    )
-        except Exception:
-            self.log.exception("storybook canon-record failed (non-fatal) channel=%s", channel)
-
-        # Recent channel scene so a thin brief can draw on what actually
-        # happened. Channel history only (shared, who-said-what) — the caller's
-        # personal history isn't relevant to a shared tale. Best-effort + capped;
-        # never block delivery on it. Empty when context is off for the channel.
-        scene_context = ""
-        try:
-            _personal, channel_history = self._gather_history(caller)
-            if channel_history:
-                scene_context = self.llm_service._format_channel_history(channel_history)[:2000]
-        except Exception:
-            self.log.exception(
-                "storybook scene-context gather failed (non-fatal) channel=%s", channel
-            )
-
-        def _deliver(text: str) -> None:
-            collapsed = delivery.collapse_lines(text) or text
-            if not caller.is_private:
-                for irc_conn in world.ircs:
-                    if channel in irc_conn.state.channels:
-                        self.delivery.queue(irc_conn, delivery.privmsg(channel, collapsed))
-                        return
-                return
-            # PM: the reply target is the requester's nick, never in
-            # state.channels — deliver on the first available connection.
-            for irc_conn in world.ircs:
-                if self.delivery.queue(irc_conn, delivery.privmsg(nick, collapsed)):
-                    return
-
-        def _job(b: str) -> None:
-            try:
-                res = self.llm_service.generate_storybook(
-                    b,
-                    channel=channel,
-                    persona=persona,
-                    world_context=world_context,
-                    scene_context=scene_context,
-                    max_images=max_images,
-                )
-                if res is not None:
-                    # @story's command wrapper returns before generation, so the
-                    # shared _store_context_and_log_usage path never sees the
-                    # spend — log the (image-dominated) usage here instead.
-                    try:
-                        self.db.log_usage(
-                            nick=caller.identity.key,
-                            channel=channel,
-                            command="story",
-                            model=res.model,
-                            prompt_tokens=res.prompt_tokens,
-                            completion_tokens=res.completion_tokens,
-                            cost=res.cost,
-                            prompt=b[:200],
-                        )
-                    except Exception:
-                        self.log.exception("storybook usage logging failed nick=%s", nick)
-                    _deliver(f"the tale is told — {res.title}: {res.url}")
-                else:
-                    _deliver("the tale slipped away before it could be illustrated.")
-            except Exception:
-                self.log.exception("storybook job failed channel=%s nick=%s", channel, nick)
-
-        try:
-            self._llm_executor.submit("verse_storybook", _job, brief)
-        except RecursiveSubmitError:
-            _job(brief)
-
-    def _storybook_handler(
-        self,
-        *,
-        irc: callbacks.Irc,
-        msg: IrcMsg,
-        caller: Caller,
-        persona: str,
-    ) -> Callable[[dict], _VerseToolResult]:
-        """Build the ``verse_storybook`` tool handler for one completion.
-
-        Returns a synchronous ``Callable[[dict], _VerseToolResult]`` matching
-        the verse handler contract. The returned closure captures the caller
-        context plus a mutable per-turn counter (scoped to this one handler
-        instance → one completion).
-
-        Gating: this factory is only invoked when ``verseStorybookEnabled``
-        is True for the channel (see ``_ask_impl`` merge site), so when the
-        flag is off the handler is never built and the tool is never even
-        advertised. The flag-off verse path is byte-identical to before.
-
-        On invocation the handler enforces, in order: per-turn cap → account
-        gate → ``llm.draw`` capability → per-account cooldown. On success it
-        fires a background job (which generates the storybook and posts the
-        URL to the channel) and immediately returns a "generating" ack so the
-        verse model can acknowledge in character without blocking the loop.
-        """
-        # Per-turn counter, captured by reference via a single-element list so
-        # the inner closure can mutate it. Scoped to this handler instance.
-        channel = caller.reply_target
-        account = caller.identity.account
-        turn_count = [0]
-        cooldown = int(self.registryValue("verseStorybookCooldownSeconds", channel) or 0)
-
-        def _err(message: str) -> _VerseToolResult:
-            return _VerseToolResult(content=json.dumps({"status": "error", "error": message}))
-
-        def _call(args: dict) -> _VerseToolResult:
-            # 1. Per-turn cap.
-            if turn_count[0] >= _VERSE_STORYBOOK_MAX_PER_TURN:
-                return _err("already told a tale this turn")
-            # 2. Account gate.
-            if not account:
-                return _err("you must be authenticated to weave a storybook")
-            # 3. Capability gate (image spend).
-            if not ircdb.checkCapability(msg.prefix, "llm.draw"):
-                return _err("you lack the standing to summon illustrations")
-            # 4. Per-account cooldown (reserve-at-start).
-            if self._storybook_cooldown_active(account, cooldown):
-                return _err("the muse needs a moment")
-
-            # Reserve the per-turn slot only once we're actually firing.
-            turn_count[0] += 1
-            brief = ""
-            if isinstance(args, dict):
-                raw = args.get("brief")
-                if isinstance(raw, str):
-                    brief = raw
-            self._submit_storybook_job(caller=caller, persona=persona, brief=brief)
-            return _VerseToolResult(
-                content=json.dumps(
-                    {
-                        "status": "ok",
-                        "note": (
-                            "The illustrated page is rendering in the background and "
-                            "its link will be posted automatically the moment it is "
-                            "ready. Do NOT announce that a story is coming, do NOT "
-                            "mention drawing/rendering/waiting, and do NOT promise a "
-                            "link. Just stay in character — reply with a brief beat or "
-                            "say nothing further."
-                        ),
-                    }
-                )
-            )
-
-        _call.__name__ = "_verse_handler_verse_storybook"
-        return _call
-
-    def _verse_edit_handler(
-        self,
-        *,
-        msg: IrcMsg,
-        store: VerseStore,
-        account: str | None,
-    ) -> Callable[[dict], _VerseToolResult]:
-        """Build the ``verse_edit`` tool handler for one completion.
-
-        The handler is bound to the TRIGGERING user's IRC prefix (``msg.prefix``)
-        so the ``llm.verse.edit`` capability check reflects who actually drove
-        this verse turn — NOT the avatar that happens to be active in the
-        channel. This is the security-load-bearing gate: an unauthorized caller
-        gets a refusal and nothing is written to the store.
-
-        ``dispatch_verse_edit`` (the pure handler) enforces the
-        constructive-ops whitelist and payload validation; this wrapper only
-        resolves authorization and adapts the result dict to the
-        ``_VerseToolResult`` JSON the assistant loop expects. A refused/error
-        result is re-emitted with an ``error`` key so the loop's success
-        detector (service.py: "error" not in parsed) counts it as a failure.
-        """
-        authorized = ircdb.checkCapability(msg.prefix, "llm.verse.edit")
-
-        def _call(args: dict) -> _VerseToolResult:
-            op = args.get("op") if isinstance(args, dict) else None
-            payload = args.get("payload") if isinstance(args, dict) else None
-            if not isinstance(payload, dict):
-                payload = {}
-            result = dispatch_verse_edit(
-                store,
-                op=op,
-                payload=payload,
-                authorized=authorized,
-                account=account or "anon",
-            )
-            if result.get("status") != "ok":
-                return _VerseToolResult(
-                    content=json.dumps(
-                        {
-                            "status": result.get("status", "error"),
-                            "error": result.get("detail", "verse_edit failed"),
-                        }
-                    )
-                )
-            return _VerseToolResult(content=json.dumps(result))
-
-        _call.__name__ = "_verse_handler_verse_edit"
-        return _call
 
     def _draw_for_assistant(
         self, irc: callbacks.Irc, msg: IrcMsg, prompt: str, *, aspect: str | None = None
@@ -4499,7 +3793,7 @@ class LLM(callbacks.Plugin):
             return
         toggle = text.strip().lower()
         if toggle in ("on", "off"):
-            self._roleplay_sticky_set(pf, toggle == "on")
+            self._verse.set_roleplay(pf.caller, toggle == "on")
             if toggle == "on":
                 irc.reply(
                     "Roleplay mode ON — just talk and I'll answer in character. "
@@ -4548,16 +3842,16 @@ class LLM(callbacks.Plugin):
         channel = caller.reply_target
         stop_typing = self.llm_service._begin_typing(irc, msg)
         try:
-            # Slice 3: sticky @rp promotes ambient "just talk" messages to
+            # Sticky @rp promotes ambient "just talk" messages to
             # roleplay turns while a session is live (explicit @ask/@rp untouched).
             if (
                 not force_roleplay
                 and entry_route in _AMBIENT_ENTRY_ROUTES
-                and self._roleplay_sticky_active(preflight)
+                and self._verse.roleplay_active(caller)
             ):
                 force_roleplay = True
             # OOC opt-out (((like this)) or a leading //) means "skip the verse
-            # engine for this message". _verse_route_for enforces that for
+            # engine for this message". route_for enforces that for
             # roleplay, but the two ambient OUTPUT paths below run before/around
             # it, so they have to honour the marker themselves — otherwise
             # `// illustrate the lads` still spends a whole storybook. Gated on
@@ -4576,10 +3870,10 @@ class LLM(callbacks.Plugin):
                 not force_roleplay
                 and not ooc
                 and entry_route in _AMBIENT_ENTRY_ROUTES
-                and self._ambient_inline_story(preflight, text)
+                and self._verse.wants_inline_story(caller, text)
             ):
                 force_roleplay = True
-            route = self._verse_route_for(
+            route = self._verse.route_for(
                 channel,
                 caller.identity.raw_nick,
                 caller.identity.account,
@@ -4600,15 +3894,10 @@ class LLM(callbacks.Plugin):
                 # (force_roleplay); a draw request returns None here and falls
                 # through to chat (drawn), still verse-grounded.
                 if verse_enabled and not ooc and entry_route in _AMBIENT_ENTRY_ROUTES:
-                    brief = self._ambient_storybook_brief(msg, preflight, text)
+                    brief = self._storybooks.ambient_brief(msg, caller, text)
                     if brief is not None:
-                        # A brief means an authenticated account (its spend
-                        # gate), so the personal key is set.
-                        personal_key = caller.identity.personal_key
-                        persona = (
-                            (self.db.get_avatar_persona(personal_key) or "") if personal_key else ""
-                        )
-                        self._submit_storybook_job(
+                        persona = self._verse.persona(caller.identity)
+                        self._storybooks.submit(
                             caller=caller,
                             persona=persona,
                             brief=brief,
@@ -4625,11 +3914,8 @@ class LLM(callbacks.Plugin):
                 # on opt-in state, which fragments xAI's automatic prompt
                 # cache per-user instead of per-channel.
                 if verse_enabled:
-                    verse_specs = make_verse_tool_specs(
-                        max_actors=_VERSE_AUTO_ENTITY_MAX_NAMES_PER_CALL,
-                        storybook=bool(self.registryValue("verseStorybookEnabled", channel)),
-                    )
-                    verse_context = self._verse_context_for(preflight, text, for_chat=True)
+                    verse_specs = self._verse.tool_specs(channel)
+                    verse_context = self._verse.context_for(preflight.caller, text, for_chat=True)
                     # A real-world question with NO canon reference (verse_context
                     # is None) is a genuine ask, not a story cue — answer it
                     # straight instead of letting the "tell the tallest tales"
@@ -4649,7 +3935,7 @@ class LLM(callbacks.Plugin):
                         entry_route=entry_route,
                         extra_tools_override=verse_specs,
                         verse_context=verse_context,
-                        verse_record_handler=self._verse_chat_record_handler(preflight),
+                        verse_record_handler=self._verse.chat_record_handler(caller),
                         overlay_override=overlay_override,
                     )
                     return
@@ -4837,7 +4123,7 @@ class LLM(callbacks.Plugin):
                 # cacheable prefix byte-stable across opted-in/non-opted-in
                 # users — the cohort split that was costing prompt-cache hits.
                 if verse_route is not None:
-                    verse_handlers = self._build_verse_handlers_for_route(verse_route)
+                    verse_handlers = self._verse.handlers_for(verse_route)
                     combined_handlers: dict | None = {
                         **(bridge_handlers or {}),
                         **verse_handlers,
@@ -4849,7 +4135,7 @@ class LLM(callbacks.Plugin):
                     # verse route (make_verse_tool_specs), so the handler must
                     # always be present here — an unauthorized caller is refused
                     # inside dispatch_verse_edit, not by withholding the tool.
-                    combined_handlers["verse_edit"] = self._verse_edit_handler(
+                    combined_handlers["verse_edit"] = self._verse.edit_handler(
                         msg=msg,
                         store=verse_route.store,
                         account=caller.identity.account,
@@ -4860,11 +4146,8 @@ class LLM(callbacks.Plugin):
                     # advertised and this key is never reached. The persona is
                     # the clean character voice (NOT the system_prompt overlay).
                     if self.registryValue("verseStorybookEnabled", channel):
-                        persona = (
-                            (self.db.get_avatar_persona(personal_key) or "") if personal_key else ""
-                        )
-                        combined_handlers["verse_storybook"] = self._storybook_handler(
-                            irc=irc,
+                        persona = self._verse.persona(caller.identity)
+                        combined_handlers["verse_storybook"] = self._storybooks.tool_handler(
                             msg=msg,
                             caller=caller,
                             persona=persona,
@@ -4983,7 +4266,7 @@ class LLM(callbacks.Plugin):
             # assistant_completion) so "@draw the stinky lads" depicts the
             # canon cast, not literal words.
             overlay_parts: list[str] = []
-            verse_ctx = self._verse_context_for(pf, text)
+            verse_ctx = self._verse.context_for(pf.caller, text)
             if verse_ctx:
                 overlay_parts.append(self._verse_grounded_overlay(PROFILE_DRAW, channel, verse_ctx))
             # Subject research: canon covers what the channel invented, this
@@ -5145,7 +4428,7 @@ class LLM(callbacks.Plugin):
         Caller holds the executor permit (``meme`` takes it).
         """
         parts: list[str] = []
-        verse_ctx = self._verse_context_for(pf, text)
+        verse_ctx = self._verse.context_for(pf.caller, text)
         if verse_ctx:
             parts.append(verse_ctx)
         dossier_block = self._subject_dossier_for(
@@ -5330,18 +4613,15 @@ class LLM(callbacks.Plugin):
             return
 
         # Per-account cooldown (shared with verse_storybook), reserve-at-start.
-        cooldown = int(self.registryValue("verseStorybookCooldownSeconds", channel) or 0)
-        if self._storybook_cooldown_active(caller.identity.account, cooldown):
+        if not self._storybooks.reserve(caller.identity.account, channel):
             self.delivery.error(irc, _("Storybook cooldown is active — try again in a bit."))
             return
 
         # Fire-and-return: the page is rendered + posted asynchronously, so the
         # user gets the link when it's ready with no interim chatter (mirrors
         # the verse_storybook UX). Persona is the caller's avatar voice if set.
-        # require_account above: the personal key is set.
-        personal_key = caller.identity.personal_key
-        persona = (self.db.get_avatar_persona(personal_key) or "") if personal_key else ""
-        self._submit_storybook_job(caller=caller, persona=persona, brief=brief)
+        persona = self._verse.persona(caller.identity)
+        self._storybooks.submit(caller=caller, persona=persona, brief=brief)
 
     story = wrap(story, [("checkCapability", "llm.draw"), "text"])
 
@@ -5644,8 +4924,8 @@ class LLM(callbacks.Plugin):
         # immediately. The user_avatar_personas table remains the source of
         # truth for the verse system prompt.
         if channel and self.registryValue("verseEnabled", channel):
-            store = self._get_or_create_verse_store(channel)
-            avatar_id = self._find_caller_avatar(store, key, caller.identity.raw_nick)
+            store = self._verse.store(channel)
+            avatar_id = find_avatar(store, caller.identity)
             if avatar_id is not None:
                 entity = store.get_entity(avatar_id)
                 if entity is not None and entity.status == "active":
@@ -5908,178 +5188,6 @@ class LLM(callbacks.Plugin):
     # Verse subsystem
     # =========================================================================
 
-    # -------------------------------------------------------------------------
-    # Verse subsystem channel helpers
-    # -------------------------------------------------------------------------
-
-    def _verse_enabled_channels(self) -> list[str]:
-        """All channels with verseEnabled=True. Read from registry every call
-        (callers are not in hot paths)."""
-        out: list[str] = []
-        for ch in delivery.joined_channels():
-            if self.registryValue("verseEnabled", ch):
-                out.append(ch)
-        return out
-
-    # -------------------------------------------------------------------------
-    # Daily verse compaction timer (PR 3 / E3)
-    # -------------------------------------------------------------------------
-
-    def _register_compaction_timer(self) -> None:
-        """Arm the next single-shot compaction firing.
-
-        Idempotent: ``register_daily_timer`` cancels any existing event
-        with the same name first, so callers can re-arm without bothering
-        to cancel.
-        """
-        from llm.verse.compaction import register_daily_timer
-
-        try:
-            register_daily_timer(
-                schedule_module=schedule,
-                fire_at_local=_VERSE_COMPACTION_DAILY_AT,
-                callback=self._compaction_tick,
-                name=self._compaction_timer_name,
-            )
-        except Exception:
-            # On addEvent failure the timer is gone until next plugin
-            # reload — daily cadence makes this acceptable.
-            self.log.exception("verse: failed to register compaction timer")
-
-    def _cancel_compaction_timer(self) -> None:
-        from llm.verse.compaction import cancel_daily_timer
-
-        cancel_daily_timer(schedule_module=schedule, name=self._compaction_timer_name)
-
-    def _compaction_tick(self) -> None:
-        """One firing of the daily timer: offload the pass, then re-arm.
-
-        ``_run_compaction_pass`` makes one blocking LLM call per
-        verse-enabled channel. This callback fires on Limnoria's scheduler
-        thread — the IRC driver's main loop — which cannot flush the
-        outbound queue or answer PINGs while a callback runs. So the work is
-        handed to ``_llm_executor`` instead of running inline, and
-        ``_dispatch_addressed_async``
-        carries the full rationale for why blocking the driver thread is the
-        bug to avoid. The re-arm runs in ``finally`` so a failed submit never
-        kills the timer — the next day still gets a shot.
-        """
-        try:
-            if not self._llm_executor.closing:
-                self._llm_executor.submit("verse_compaction", self._run_compaction_pass)
-        except Exception:
-            self.log.exception("verse compaction submit failed")
-        finally:
-            self._register_compaction_timer()
-
-    def _compaction_settings(self):
-        """Shared settings for the daily pass and @versecompact.
-
-        Returns (min_keep, model, client).
-        """
-        from llm.verse import compaction as _compaction
-
-        return (
-            _VERSE_COMPACTION_MIN_KEEP_EVENTS,
-            _VERSE_COMPACTION_MODEL,
-            _compaction.ProviderVerseClient(),
-        )
-
-    def _log_compaction_usage(self, *, op: str, model: str, usage, channel: str) -> None:
-        # Renamed from the deleted loom subsystem's "loom"/"loom:" identity;
-        # historical rows were re-keyed in the same deploy so @usage stays
-        # coherent (UPDATE usage SET nick, command WHERE nick='loom').
-        self.db.log_usage(
-            nick="verse_compaction",
-            channel=channel,
-            command=f"compaction:{op}",
-            model=model,
-            prompt_tokens=usage.prompt_tokens,
-            completion_tokens=usage.completion_tokens,
-            cost=usage.cost,
-        )
-
-    def _compact_channel(
-        self, channel: str, *, min_keep: int, model: str, client, run_aging: bool
-    ) -> tuple[CompactionOutcome, AgingOutcome | None]:
-        """Aging (optional) + retention compaction for ONE channel.
-
-        Aging failures are logged and swallowed (independent of compaction);
-        compact_verse exceptions propagate for the caller to handle.
-        """
-        from llm.verse import compaction as _compaction
-        from llm.verse.aging import age_auto_created_entities
-
-        store = self._get_or_create_verse_store(channel)
-        aging_outcome: AgingOutcome | None = None
-        if run_aging:
-            # Aging runs BEFORE compaction. compact_verse's digest heartbeat
-            # bumps last_seen_ts=now() on every entity in the new digest, so
-            # running it first would refresh long-silent NPCs and defeat
-            # _VERSE_AUTO_ENTITY_RETIRE_DAYS.
-            try:
-                aging_outcome = age_auto_created_entities(
-                    store,
-                    retire_after_days=_VERSE_AUTO_ENTITY_RETIRE_DAYS,
-                    now=time.time,
-                )
-            except Exception:
-                self.log.exception("verse aging failed for %s; continuing", channel)
-        outcome = _compaction.compact_verse(
-            store,
-            retention_days=_VERSE_EVENT_RETENTION_DAYS,
-            min_keep_events=min_keep,
-            model=model,
-            client=client,
-            log_usage=lambda *, op, model, usage: self._log_compaction_usage(
-                op=op, model=model, usage=usage, channel=channel
-            ),
-            now=time.time,
-        )
-        return outcome, aging_outcome
-
-    def _run_compaction_pass(self) -> None:
-        """Walk every verse-enabled channel and compact it.
-
-        Per-channel failures are logged and swallowed so one bad verse
-        doesn't abort the rest of the pass.
-        """
-        min_keep, model, client = self._compaction_settings()
-        for channel in self._verse_enabled_channels():
-            # Defensive re-check — _verse_enabled_channels already filters,
-            # but the registry could flip mid-pass.
-            try:
-                if not self.registryValue("verseEnabled", channel):
-                    continue
-            except Exception:
-                continue
-            try:
-                outcome, aging_outcome = self._compact_channel(
-                    channel, min_keep=min_keep, model=model, client=client, run_aging=True
-                )
-            except Exception:
-                self.log.exception("verse compaction failed for %s; continuing", channel)
-                continue
-            msg = _format_compaction_outcome(outcome, aging_outcome, min_keep_events=min_keep)
-            self.log.info("compaction outcome for %s: %s", channel, msg)
-
-    def _get_or_create_verse_store(self, channel: str) -> VerseStore:
-        """Return the VerseStore for *channel*, creating it lazily on first access.
-
-        Thread-safe: guarded by ``_verse_stores_lock``.  The store itself is
-        safe to use outside the lock — it carries its own write lock.
-        """
-        key = ircutils.toLower(channel)
-        with self._verse_stores_lock:
-            store = self._verse_stores.get(key)
-            if store is None:
-                store = VerseStore(self._verse_data_dir(), channel)
-                self._verse_stores[key] = store
-            return store
-
-    def _verse_data_dir(self) -> Path:
-        return Path(conf.supybot.directories.data()) / "verse"
-
     def verseopt(
         self,
         irc: callbacks.Irc,
@@ -6110,11 +5218,10 @@ class LLM(callbacks.Plugin):
         identity = self._resolve_caller(irc, msg).identity
         nick = identity.raw_nick
         account = identity.account
-        personal_key = identity.personal_key
 
         if mode == "in":
-            persona_text = (self.db.get_avatar_persona(personal_key) or "") if personal_key else ""
-            store = self._get_or_create_verse_store(channel)
+            persona_text = self._verse.persona(identity)
+            store = self._verse.store(channel)
             result = store.opt_in_avatar(nick, account, persona_text)
             reply = result.scene_text
             if result.was_already_opted_in:
@@ -6122,8 +5229,8 @@ class LLM(callbacks.Plugin):
             irc.reply(reply, prefixNick=False)
 
         else:  # mode == "out"
-            store = self._get_or_create_verse_store(channel)
-            entity_id = self._find_caller_avatar(store, account, nick)
+            store = self._verse.store(channel)
+            entity_id = find_avatar(store, identity)
             if entity_id is None:
                 irc.reply("You don't have an avatar in this channel.", prefixNick=False)
                 return
@@ -6153,22 +5260,6 @@ class LLM(callbacks.Plugin):
             return None
         return channel
 
-    @staticmethod
-    def _avatar_place(store: VerseStore, entity_id: int):
-        """Return the active place the avatar is at, or None. The 'location'
-        attribute holds the place NAME (opt_in_avatar / verse_move)."""
-        location = store.get_attribute(entity_id, "location")
-        if location is None:
-            return None
-        return store.find_entity_by_name(location, kind="place", active_only=True)
-
-    def _avatar_scene_oneliner(self, store: VerseStore, entity_id: int) -> str:
-        """Build an IRC-friendly one-liner for the avatar's current location."""
-        place = self._avatar_place(store, entity_id)
-        if place is None:
-            return "You are nowhere in particular."
-        return f"You are at {place.name}. {place.summary}".rstrip()
-
     # ------------------------------------------------------------------
     # @verse — show caller's current scene one-liner
     # ------------------------------------------------------------------
@@ -6192,13 +5283,13 @@ class LLM(callbacks.Plugin):
             return
 
         identity = self._resolve_caller(irc, msg).identity
-        store = self._get_or_create_verse_store(channel)
-        entity_id = self._find_caller_avatar(store, identity.account, identity.raw_nick)
+        store = self._verse.store(channel)
+        entity_id = find_avatar(store, identity)
         if entity_id is None:
             irc.reply(self._NO_AVATAR_REPLY, prefixNick=False)
             return
 
-        irc.reply(self._avatar_scene_oneliner(store, entity_id), prefixNick=False)
+        irc.reply(scene_line(store, entity_id), prefixNick=False)
 
     verse = wrap(verse, [("checkCapability", "llm.verse")])
 
@@ -6226,16 +5317,16 @@ class LLM(callbacks.Plugin):
         if channel is None:
             return
 
-        store = self._get_or_create_verse_store(channel)
+        store = self._verse.store(channel)
 
         if target is None:
             # No target: show caller's scene (avatar required).
             identity = self._resolve_caller(irc, msg).identity
-            entity_id = self._find_caller_avatar(store, identity.account, identity.raw_nick)
+            entity_id = find_avatar(store, identity)
             if entity_id is None:
                 irc.reply(self._NO_AVATAR_REPLY, prefixNick=False)
                 return
-            irc.reply(self._avatar_scene_oneliner(store, entity_id), prefixNick=False)
+            irc.reply(scene_line(store, entity_id), prefixNick=False)
         else:
             # Target given: look up entity by name or alias (same resolution
             # as @canon, so "@look Archie" works on an alias too).
@@ -6269,7 +5360,7 @@ class LLM(callbacks.Plugin):
         if channel is None:
             return
 
-        store = self._get_or_create_verse_store(channel)
+        store = self._verse.store(channel)
         avatars = store.list_entities_by_kind("avatar", status="active")
         if not avatars:
             irc.reply("Nobody is opted in here yet.", prefixNick=False)
@@ -6277,7 +5368,7 @@ class LLM(callbacks.Plugin):
 
         parts: list[str] = []
         for avatar in avatars:
-            place = self._avatar_place(store, avatar.id)
+            place = avatar_place(store, avatar.id)
             parts.append(f"{avatar.name} (at {place.name})" if place else avatar.name)
 
         irc.reply(", ".join(parts), prefixNick=False)
@@ -6310,7 +5401,7 @@ class LLM(callbacks.Plugin):
         channel = self._check_verse_channel(irc, msg)
         if channel is None:
             return
-        store = self._get_or_create_verse_store(channel)
+        store = self._verse.store(channel)
         ent = store.find_entity_by_name_or_alias(name)
         if ent is None:
             irc.error(f"No such character: {name}", prefixNick=False)
@@ -6374,86 +5465,9 @@ class LLM(callbacks.Plugin):
             )
             return
 
-        store = self._get_or_create_verse_store(channel)
+        store = self._verse.store(channel)
 
-        # Collect all entities (all kinds, all statuses) with their attributes.
-        with store.read_connection() as conn:
-            entity_rows = conn.execute(
-                "SELECT id, kind, name, summary, status, created_at, updated_at"
-                " FROM entities ORDER BY id ASC"
-            ).fetchall()
-            avatar_link_rows = conn.execute(
-                "SELECT entity_id, nick, account FROM avatar_link ORDER BY entity_id ASC"
-            ).fetchall()
-            alias_rows = conn.execute(
-                "SELECT entity_id, alias FROM entity_alias ORDER BY entity_id ASC, alias ASC"
-            ).fetchall()
-
-        entities_out = []
-        for row in entity_rows:
-            eid = row[0]
-            entities_out.append(
-                {
-                    "id": eid,
-                    "kind": row[1],
-                    "name": row[2],
-                    "summary": row[3],
-                    "status": row[4],
-                    "created_at": row[5],
-                    "updated_at": row[6],
-                    "attributes": store.list_attributes(eid),
-                }
-            )
-
-        # Relations (all, no filter).
-        relations_raw = store.list_relations()
-        relations_out = [
-            {"id": r.id, "from_id": r.from_id, "to_id": r.to_id, "kind": r.kind, "note": r.note}
-            for r in relations_raw
-        ]
-
-        # Recent events (capped at 200 to keep IRC PMs manageable).
-        events_raw = store.recent_events(limit=200)
-        events_out = [
-            {
-                "id": ev.id,
-                "ts": ev.ts,
-                "summary": ev.summary,
-                "entity_ids": list(ev.entity_ids),
-                "source": ev.source,
-            }
-            for ev in events_raw
-        ]
-
-        avatar_links_out = [
-            {"entity_id": row[0], "nick": row[1], "account": row[2]} for row in avatar_link_rows
-        ]
-        aliases_out = [{"entity_id": row[0], "alias": row[1]} for row in alias_rows]
-
-        # Proposals are apply_direct's audit trail — export them so the dump
-        # is a faithful backup instead of a hardcoded empty list.
-        proposals_out = [
-            {
-                "id": pr.id,
-                "created_at": pr.created_at,
-                "op": pr.op,
-                "payload": pr.payload,
-                "provenance": pr.provenance,
-                "status": pr.status,
-            }
-            for pr in store.list_proposals(limit=1000)
-        ]
-
-        dump = {
-            "schema_version": 2,
-            "channel": channel,
-            "entities": entities_out,
-            "relations": relations_out,
-            "events": events_out,
-            "avatar_links": avatar_links_out,
-            "aliases": aliases_out,
-            "proposals": proposals_out,
-        }
+        dump = operator.dump(store, channel)
 
         # The dump is a single fat JSON line — for an active verse it can
         # easily exceed Limnoria's pagination. Publish to the bot's HTTP
@@ -6506,12 +5520,12 @@ class LLM(callbacks.Plugin):
         if not channel or not ircutils.isChannel(channel):
             irc.error("Specify a channel.", prefixNick=False)
             return
-        store = self._get_or_create_verse_store(channel)
+        store = self._verse.store(channel)
         tokens = rest.split(None, 1)
         verb = tokens[0].lower() if tokens else ""
         body = tokens[1] if len(tokens) > 1 else ""
         try:
-            reply = self._versedit_dispatch(store, verb, body)
+            reply = operator.edit(store, verb, body)
         except (LookupError, ValueError, PermissionError) as exc:
             irc.error(str(exc), prefixNick=False)
             return
@@ -6534,179 +5548,9 @@ class LLM(callbacks.Plugin):
         ],
     )
 
-    def _versedit_dispatch(self, store: VerseStore, verb: str, body: str) -> str:
-        if verb == "add":
-            kind_rest = body.split(None, 1)
-            if len(kind_rest) < 2:
-                raise ValueError("usage: versedit add <kind> <name> [:: summary]")
-            kind, name_part = kind_rest[0], kind_rest[1]
-            name, summary = (name_part.split("::", 1) + [""])[:2]
-            name, summary = name.strip(), summary.strip()
-            if kind not in ("avatar", "npc", "place", "faction", "item"):
-                raise ValueError("kind must be avatar|npc|place|faction|item")
-            if store.active_name_exists(name):
-                raise ValueError(f"an active entity named {name!r} already exists")
-            new_id = store.apply_direct(
-                op="add_entity",
-                payload={"kind": kind, "name": name, "summary": summary},
-                source="operator",
-                provenance="@versedit add",
-            )
-            return f"added {kind} #{new_id}: {name}"
-        if verb in ("pin", "unpin"):
-            eid = store.resolve_ref(body.strip())
-            store.apply_direct(
-                op="set_pinned",
-                payload={"entity_id": eid, "pinned": verb == "pin"},
-                source="operator",
-                provenance=f"@versedit {verb}",
-            )
-            return f"{verb}ned #{eid}"
-        if verb == "set":
-            parts = body.split(None, 2)
-            if len(parts) < 3:
-                raise ValueError("usage: versedit set <ref> <key> <value>")
-            eid = store.resolve_ref(parts[0])
-            store.apply_direct(
-                op="set_attribute",
-                payload={"entity_id": eid, "key": parts[1], "value": parts[2]},
-                source="operator",
-                provenance="@versedit set",
-            )
-            return f"set {parts[1]} on #{eid}"
-        if verb == "name":
-            ref, _, newname = body.partition(" ")
-            newname = newname.strip()
-            if not newname:
-                raise ValueError("usage: versedit name <ref> <new-name>")
-            eid = store.resolve_ref(ref)
-            if store.active_name_exists(newname):
-                raise ValueError(f"an active entity named {newname!r} already exists")
-            store.apply_direct(
-                op="update_entity",
-                payload={"entity_id": eid, "name": newname},
-                source="operator",
-                provenance="@versedit name",
-            )
-            return f"renamed #{eid} -> {newname}"
-        if verb == "desc":
-            ref, _, summary = body.partition("::")
-            eid = store.resolve_ref(ref.strip())
-            store.apply_direct(
-                op="update_entity",
-                payload={"entity_id": eid, "summary": summary.strip()},
-                source="operator",
-                provenance="@versedit desc",
-            )
-            return f"updated summary of #{eid}"
-        if verb in ("retire", "restore"):
-            eid = store.resolve_ref(body.strip())
-            status = "retired" if verb == "retire" else "active"
-            store.apply_direct(
-                op="set_status",
-                payload={"entity_id": eid, "status": status},
-                source="operator",
-                provenance=f"@versedit {verb}",
-            )
-            return f"{verb}d #{eid}"
-        if verb == "relate":
-            head, _, note = body.partition("::")
-            parts = head.split()
-            if len(parts) != 3:
-                raise ValueError("usage: versedit relate <ref> <kind> <ref> [:: note]")
-            from_id = store.resolve_ref(parts[0])
-            to_id = store.resolve_ref(parts[2])
-            rid = store.apply_direct(
-                op="add_relation",
-                payload={
-                    "from_id": from_id,
-                    "to_id": to_id,
-                    "kind": parts[1],
-                    "note": note.strip(),
-                },
-                source="operator",
-                provenance="@versedit relate",
-            )
-            return f"related #{from_id} -{parts[1]}-> #{to_id} (relation #{rid})"
-        if verb == "unrelate":
-            rid = int(body.strip())
-            store.apply_direct(
-                op="delete_relation",
-                payload={"relation_id": rid},
-                source="operator",
-                provenance="@versedit unrelate",
-            )
-            return f"deleted relation #{rid}"
-        if verb == "event":
-            summary, _, ids_part = body.partition("@")
-            entity_ids = (
-                [int(x) for x in ids_part.split(",") if x.strip().isdigit()] if ids_part else []
-            )
-            new_id = store.apply_direct(
-                op="add_event",
-                payload={"summary": summary.strip(), "entity_ids": entity_ids},
-                source="operator",
-                provenance="@versedit event",
-            )
-            return f"added event #{new_id}"
-        if verb == "editevent":
-            id_part, _, summary = body.partition("::")
-            ev_id = int(id_part.strip())
-            store.apply_direct(
-                op="edit_event",
-                payload={"event_id": ev_id, "summary": summary.strip()},
-                source="operator",
-                provenance="@versedit editevent",
-            )
-            return f"edited event #{ev_id}"
-        if verb == "delevent":
-            ev_id = int(body.strip())
-            store.apply_direct(
-                op="delete_event",
-                payload={"event_id": ev_id},
-                source="operator",
-                provenance="@versedit delevent",
-            )
-            return f"deleted event #{ev_id}"
-        if verb == "show":
-            eid = store.resolve_ref(body.strip())
-            ent = store.get_entity(eid)
-            if ent is None:
-                raise LookupError(f"entity #{eid} does not exist")
-            attrs = store.list_attributes(eid)
-            return f"#{eid} {ent.kind} {ent.name} [{ent.status}] — {ent.summary} | attrs={attrs}"
-        raise ValueError(f"unknown verb: {verb!r}")
-
     # ------------------------------------------------------------------
     # @versepurge #chan [token]  — wipe a channel's verse with 2-step confirm
     # ------------------------------------------------------------------
-
-    def _versepurge_check_token(
-        self,
-        channel: str,
-        presented: str,
-        now_func: Callable[[], float] = time.time,
-    ) -> bool:
-        """Return True and clear token if presented token is valid and unexpired.
-
-        Clears expired tokens on False return.  Uses secrets.compare_digest
-        to avoid timing side-channels.
-        """
-        # Lock the check-and-clear so two confirmations can't both consume
-        # the same token (the read, compare, and delete must be atomic).
-        with self._versepurge_tokens_lock:
-            entry = self._versepurge_tokens.get(channel)
-            if entry is None:
-                return False
-            stored_token, expires_at = entry
-            if now_func() >= expires_at:
-                # Expired — clear stale entry.
-                del self._versepurge_tokens[channel]
-                return False
-            if secrets.compare_digest(stored_token, presented):
-                del self._versepurge_tokens[channel]
-                return True
-            return False
 
     def versepurge(
         self,
@@ -6751,62 +5595,19 @@ class LLM(callbacks.Plugin):
                 return
 
         if token_presented is not None:
-            # Step 2: confirm purge.
-            if self._versepurge_check_token(channel, token_presented):
-                # Pop the store AND unlink its files under the SAME lock. The
-                # plugin is threaded=True, so verse @ask (a SupyThread) and
-                # executor workers hold their own thread-local conns — the
-                # scheduler thread is NOT the sole holder. Both this block and
-                # _get_or_create_verse_store take _verse_stores_lock, so holding
-                # it across the unlink prevents a concurrent cache-miss from
-                # reconstructing a store on the files mid-purge and leaving a
-                # half-written DB behind. (A worker that captured the store
-                # before the purge still holds its own conn; its in-flight write
-                # is best-effort and may be lost — acceptable for this admin-only,
-                # token-gated destructive command.)
-                # Stores open lazily, so after a restart the cache misses and
-                # the path must be computed from the channel.
-                with self._verse_stores_lock:
-                    store = self._verse_stores.pop(ircutils.toLower(channel), None)
-                    db_path = (
-                        Path(store.path)
-                        if store is not None
-                        else db_path_for_channel(self._verse_data_dir(), channel)
-                    )
-                    db_path.unlink(missing_ok=True)
-                    db_path.with_suffix(".db-wal").unlink(missing_ok=True)
-                    db_path.with_suffix(".db-shm").unlink(missing_ok=True)
-                irc.reply(f"Verse for {channel} purged.", prefixNick=False)
+            if self._purge_tokens.redeem(channel, token_presented):
+                self._verse.stores.purge(channel)
+                reply = f"Verse for {channel} purged."
             else:
-                irc.reply(
-                    f"Token expired or invalid. Run @versepurge {channel} again to start over.",
-                    prefixNick=False,
-                )
-        else:
-            # Step 1: issue (or reissue) token. Lock the read-modify-write so
-            # two concurrent issuances can't clobber each other's token.
-            new_token = secrets.token_hex(3)
-            with self._versepurge_tokens_lock:
-                existing = self._versepurge_tokens.get(channel)
-                reissued = False
-                if existing is not None:
-                    _, exp = existing
-                    if time.time() < exp:
-                        # Reissue while old token still valid — invalidate old one.
-                        reissued = True
-                    # Old token expired — fall through to fresh issue.
-                self._versepurge_tokens[channel] = (new_token, time.time() + 60.0)
-            if reissued:
-                irc.reply(
-                    f"Previous token invalidated. Confirm with @versepurge {channel}"
-                    f" {new_token} within 60s.",
-                    prefixNick=False,
-                )
-            else:
-                irc.reply(
-                    f"Confirm with @versepurge {channel} {new_token} within 60s.",
-                    prefixNick=False,
-                )
+                reply = f"Token expired or invalid. Run @versepurge {channel} again to start over."
+            irc.reply(reply, prefixNick=False)
+            return
+        new_token, replaced = self._purge_tokens.issue(channel)
+        prefix = "Previous token invalidated. " if replaced else ""
+        irc.reply(
+            f"{prefix}Confirm with @versepurge {channel} {new_token} within 60s.",
+            prefixNick=False,
+        )
 
     versepurge = wrap(versepurge, [("checkCapability", "llm.verse.gm"), optional("text")])
 
@@ -6824,7 +5625,7 @@ class LLM(callbacks.Plugin):
         """<channel>
 
         Manually run retention compaction for <channel>. Mirrors what the
-        daily timer does (``_run_compaction_pass``) but for one channel only.
+        daily timer does (``VerseUpkeep.run_pass``) but for one channel only.
         Requires capability llm.verse.gm.
         """
         if not self.registryValue("verseEnabled", channel):
@@ -6834,14 +5635,11 @@ class LLM(callbacks.Plugin):
             )
             return
 
-        min_keep, model, client = self._compaction_settings()
         try:
             # Inside the executor cap like every other blocking LLM call —
             # this used to be the only one that bypassed it.
             with self._allow_concurrent(), self._llm_executor.permit():
-                outcome, _ = self._compact_channel(
-                    channel, min_keep=min_keep, model=model, client=client, run_aging=False
-                )
+                outcome, _ = self._verse_upkeep.compact(channel, run_aging=False)
         except Exception as exc:
             self.log.exception("@versecompact failed for %s", channel)
             irc.error(
@@ -6850,7 +5648,7 @@ class LLM(callbacks.Plugin):
             )
             return
 
-        outcome_msg = _format_compaction_outcome(outcome, None, min_keep_events=min_keep)
+        outcome_msg = upkeep.format_outcome(outcome, None, min_keep_events=upkeep.MIN_KEEP_EVENTS)
         irc.reply(
             f"compaction outcome for {channel}: {outcome_msg}",
             prefixNick=False,

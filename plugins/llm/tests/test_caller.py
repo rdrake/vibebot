@@ -122,7 +122,7 @@ class TestDeliveryGoesToTheNick:
         mocker.patch("llm.plugin.world.ircs", [irc])
         queue = mocker.patch.object(plugin.delivery, "queue", return_value=True)
 
-        plugin._submit_storybook_job(caller=caller, persona="", brief="a tale")
+        plugin._storybooks.submit(caller=caller, persona="", brief="a tale")
 
         assert queue.call_args.args[1].args[0] == NICK
         assert plugin.db.log_usage.call_args.kwargs["nick"] == ACCOUNT
@@ -214,7 +214,7 @@ class TestPersonalDataNeedsAPersonalKey:
         used to look one up under the bot's own nick)."""
         plugin, irc, msg = plugin_env
         plugin.registryValue.side_effect = make_registry_side_effect({"verseEnabled": True})
-        get_store = mocker.patch.object(plugin, "_get_or_create_verse_store")
+        get_store = mocker.patch.object(plugin._verse.stores, "open")
         make_caller(irc, msg, NICK, account=ACCOUNT)
 
         plugin.avatar(irc, msg, ["a sly fox"])
@@ -234,9 +234,9 @@ class TestPersonalDataNeedsAPersonalKey:
             {"verseStorybookEnabled": True}
         )
         caller = make_caller(irc, msg, NICK, account=account, channel="#test")
-        mocker.patch.object(plugin, "_build_verse_handlers_for_route", return_value={})
-        mocker.patch.object(plugin, "_verse_edit_handler")
-        mocker.patch.object(plugin, "_storybook_handler")
+        mocker.patch.object(plugin._verse, "handlers_for", return_value={})
+        mocker.patch.object(plugin._verse, "edit_handler")
+        mocker.patch.object(plugin._storybooks, "tool_handler")
         mocker.patch.object(plugin, "_dispatch_assistant_reply", return_value=("", False))
         plugin.db.get_avatar_persona.return_value = "someone's persona"
         plugin.db.get_memories.return_value = []
