@@ -171,7 +171,7 @@ _IMAGE_MINTING_TOOLS = frozenset({"generate_image", "make_meme"})
 
 # Tools whose success IS the reply (an emoji on a message, a line taken
 # back): a step that called only these ends the turn with no text. See the
-# short-circuit in assistant_completion and _dispatch_assistant_reply.
+# short-circuit in assistant_completion and Answers._silent_note.
 SILENT_TOOLS = frozenset({"react", "delete_last_reply"})
 
 
@@ -230,7 +230,7 @@ class AssistantResult(NamedTuple):
     live_data_used: bool = False
 
     # Read-only views for consumers that take any result type and read the
-    # three spend fields by name (_store_context_and_log_usage).
+    # three spend fields by name (TurnLog.record).
     @property
     def prompt_tokens(self) -> int:
         return self.spend.prompt_tokens

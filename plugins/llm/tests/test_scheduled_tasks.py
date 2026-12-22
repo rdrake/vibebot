@@ -461,7 +461,7 @@ def test_fired_task_cannot_schedule_a_nested_task(llm_service, db, mocker: Mocke
 
     plugin = llm_service.plugin
     plugin.rate_limits.is_over.return_value = False
-    plugin._gather_history.return_value = ([], [])
+    plugin.turn_log.history.return_value = ([], [])
     plugin._memories.facts.return_value = []
     mocker.patch.object(plugin.db, "get_instruction", return_value="")
     plugin.reminders.tool_callbacks.return_value = {}
@@ -749,7 +749,7 @@ def test_reply_target_overrides_dispatch_target(llm_service, db, mocker: MockerF
 
     plugin = llm_service.plugin
     plugin.rate_limits.is_over.return_value = False
-    plugin._gather_history.return_value = ([], [])
+    plugin.turn_log.history.return_value = ([], [])
     plugin._memories.facts.return_value = []
     mocker.patch.object(plugin.db, "get_instruction", return_value="")
     plugin.reminders.tool_callbacks.return_value = {}
@@ -820,7 +820,7 @@ def _fire_with_answer(
     mocker.patch("llm.scheduled_tasks.ircdb.checkCapability", return_value=True)
     plugin = llm_service.plugin
     plugin.rate_limits.is_over.return_value = False
-    plugin._gather_history.return_value = ([], [])
+    plugin.turn_log.history.return_value = ([], [])
     plugin._memories.facts.return_value = []
     mocker.patch.object(plugin.db, "get_instruction", return_value=instruction)
     plugin.reminders.tool_callbacks.return_value = {}

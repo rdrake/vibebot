@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING
 import pytest
 from llm.identity import Caller, Identity
 from llm.turn import AssistantResult, Spend
+from llm.verse.engine import VerseRoute
 from llm.verse.story_writer import StorybookResult
 
 from .conftest import assistant_result, make_caller, make_registry_side_effect
@@ -88,9 +89,7 @@ class TestDeliveryGoesToTheNick:
         action = mocker.patch("llm.plugin.ircmsgs.action", return_value=mocker.sentinel.action)
         mocker.patch.object(plugin.delivery, "queue", return_value=True)
 
-        plugin._dispatch_assistant_reply(
-            irc, msg, _result("/me waves"), caller=caller, response="/me waves"
-        )
+        plugin.answers._send(irc, msg, _result("/me waves"), caller=caller, response="/me waves")
 
         assert action.call_args.args[0] == NICK
 
@@ -151,8 +150,8 @@ class TestPrivateMessagesAreKeyedPerSender:
         bob = Caller(Identity("bob", None), None)
         result = mocker.MagicMock(error=None, content="noted", cost=0.0)
 
-        plugin._store_context_and_log_usage(alice, "ask", "my secret", "noted", result, irc)
-        _personal, channel_history = plugin._gather_history(bob)
+        plugin.turn_log.record(alice, "ask", "my secret", "noted", result, bot_nick="testbot")
+        _personal, channel_history = plugin.turn_log.history(bob)
 
         assert not any("secret" in m["content"] for m in channel_history)
 
@@ -170,7 +169,7 @@ class TestPrivateMessagesAreKeyedPerSender:
         plugin.ask(irc, msg, ["my", "secret", "plan"])
         assert any(
             "secret" in m["content"]
-            for m in plugin._gather_history(Caller(Identity(NICK, ACCOUNT), None))[0]
+            for m in plugin.turn_log.history(Caller(Identity(NICK, ACCOUNT), None))[0]
         ), "the owner's own thread keeps the line"
 
         make_caller(irc, msg, NICK)
@@ -187,8 +186,8 @@ class TestPrivateMessagesAreKeyedPerSender:
         bob = Caller(Identity("bob", None), "#test")
         result = mocker.MagicMock(error=None, content="noted", cost=0.0)
 
-        plugin._store_context_and_log_usage(alice, "ask", "hello all", "noted", result, irc)
-        _personal, channel_history = plugin._gather_history(bob)
+        plugin.turn_log.record(alice, "ask", "hello all", "noted", result, bot_nick="testbot")
+        _personal, channel_history = plugin.turn_log.history(bob)
 
         assert any("hello all" in m["content"] for m in channel_history)
 
@@ -237,14 +236,13 @@ class TestPersonalDataNeedsAPersonalKey:
         mocker.patch.object(plugin._verse, "handlers_for", return_value={})
         mocker.patch.object(plugin._verse, "edit_handler")
         mocker.patch.object(plugin._storybooks, "tool_handler")
-        mocker.patch.object(plugin, "_dispatch_assistant_reply", return_value=("", False))
+        mocker.patch.object(plugin.answers, "_send", return_value=("", False))
         plugin.db.get_avatar_persona.return_value = "someone's persona"
         plugin.db.get_memories.return_value = []
         plugin.db.get_instruction.return_value = None
-        from llm.plugin import PreflightResult
+        scene = VerseRoute(avatar_id=1, system_prompt="", tools=[], store=mocker.MagicMock())
+        mocker.patch.object(plugin._verse, "route_for", return_value=scene)
 
-        plugin._ask_impl(
-            irc, msg, "hello", PreflightResult(False, caller), verse_route=mocker.MagicMock()
-        )
+        plugin.answers.ask(irc, msg, "hello", caller, entry_route="ask")
 
         assert plugin.db.get_avatar_persona.called is reads

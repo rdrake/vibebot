@@ -50,44 +50,50 @@ scheduled tasks. `@memories`, `@instruct`, `@tz`, `@usage`, `@avatar`,
 inline instead: `owner` for `@memories <nick>`, `@memories cleanup <nick>` and `@remind admin`,
 `admin` for a bare `@usage` by PM. Owner and admin accounts bypass rate limits.
 
+## How a question becomes an answer
+
+Follow one line, `vibebot, what's the weather in Oshawa?`, and you have read
+the core of the bot:
+
+1. **`plugin.py`** receives it (`doPrivmsg`). `addressing.py` decides whether
+   it is meant for the bot, `bot_guard.py` whether another bot is looping, and
+   `rate_limits.py` whether the sender has asked too often. The work then moves
+   to a worker thread, so the IRC connection stays responsive.
+2. **`answers.py`** decides what kind of turn it is (plain chat, chat in a
+   story channel, or a scene) and gathers the prompt, history, memories, and
+   tools for that kind.
+3. **`turn.py`** asks the model, runs the tools it calls, and asks again until
+   it has a reply. `reply_guards.py` catches bad ones: an echo, a refusal, an
+   invented image link.
+4. **`service.py`** makes each model call and cleans the text;
+   **`provider.py`** is the only file that talks to Anthropic and xAI.
+5. **`delivery.py`** turns the reply into IRC lines, or into a web page when it
+   is too long, and sends it.
+6. **`turn_log.py`** writes the usage row and the conversation history.
+
+Imports point one way along that list. Features sit beside it: each has a
+module that owns its prompt, its state, and its tool, and says what it needs
+from the plugin in a small `Host` protocol at the top of the file.
+
 ## Internal layout
 
-```
-plugins/llm/src/llm/
-├── plugin.py          # IRC command surface + Limnoria glue
-├── addressing.py      # Is a line meant for the bot?
-├── delivery.py        # Line shaping and thread-safe sending
-├── service.py         # One model call: model, key, cache lane, logs, errors, clean text
-├── messages.py        # The message list of a turn, ordered for caching
-├── memories.py        # Learns, promotes, prunes and tidies facts about users
-├── reminder_parser.py # Turns a reminder request into a time and a task
-├── turn.py            # One assistant turn: ask, run tools, check the reply
-├── artist.py          # Draws: @draw, storybook pictures, meme pictures
-├── webroot.py         # Stores the pages and images the bot links to
-├── pages.py           # Renders Markdown as a web page
-├── pictures.py        # Image formats, and fetching a linked image
-├── provider.py        # Stdlib HTTP to Anthropic and xAI
-├── assistant.py       # Tool schemas and per-route visibility (function calling)
-├── profile.py         # Route profiles: model, prompt, overlay, and caps per mode
-├── prompts.py         # Shared system-prompt fragments
-├── executor.py        # LLMExecutor: global concurrency cap
-├── persistence.py     # SQLite store (memories, reminders, schedules, usage)
-├── agenda.py          # When reminders and scheduled tasks fire: cadence, caps, restart
-├── agenda_runner.py   # The scheduler wakeup that fires what is due
-├── reminders.py       # Setting, listing and cancelling reminders
-├── scheduled_tasks.py # An @ask that runs later, once or on a repeat
-├── limnoria_bridge.py # Allowlisted "Limnoria as tools" surface
-├── statuspage.py      # Statuspage v2 fetching, parsing, and rendering
-├── status_monitor.py  # Status tool and incident announcer
-├── spaceweather.py    # Space-weather feeds, parsing and astronomy
-├── aurora.py          # Aurora tool and storm announcer
-├── polling.py         # Named timers and the background poller
-├── context.py         # Conversation history with TTL
-├── config.py          # Limnoria registry options
-├── apikeys.py         # Provider-scoped API keys and secret redaction
-├── tracing.py         # Per-request IDs threaded through the logs
-└── verse/             # Shared-story subsystem; start at verse/engine.py
-```
+Everything is in `plugins/llm/src/llm/`.
+
+| Part | Files |
+| --- | --- |
+| Commands and settings | `plugin.py`, `config.py`, `identity.py` |
+| Listening | `addressing.py`, `bot_guard.py`, `rate_limits.py`, `line_ids.py` |
+| Answering | `answers.py`, `messages.py`, `prompts.py`, `profile.py`, `turn.py`, `reply_guards.py`, `turn_log.py` |
+| Model calls | `service.py`, `provider.py`, `executor.py`, `apikeys.py`, `tracing.py` |
+| Sending | `delivery.py`, `typing_holds.py`, `webroot.py`, `pages.py`, `file_host.py` |
+| Tools the model can call | `assistant.py` (schemas and who sees them), `irc_lookup.py`, `message_tools.py`, `sign_on_watch.py`, `bot_avatar.py`, `limnoria_bridge.py`, `github.py`, `weather_tools.py`, `aurora.py`, `status_monitor.py` |
+| Server replies | `server_replies.py`, `ircquery.py` |
+| Later and repeated work | `agenda.py`, `agenda_runner.py`, `reminders.py`, `reminder_parser.py`, `scheduled_tasks.py`, `unattended.py`, `client_clock.py`, `usertz.py` |
+| Memory | `persistence.py`, `context.py`, `memories.py` |
+| Pictures and memes | `artist.py`, `pictures.py`, `subject_research.py`, `meme_maker.py`, `meme_picker.py`, `meme.py`, `meme_render.py`, `meme_topics.py` |
+| Feeds | `weather.py`, `spaceweather.py`, `statuspage.py`, `polling.py` |
+| Safe fetching | `safe_fetch.py`, `redirects.py` |
+| Shared story | `verse/`; start at `verse/engine.py` |
 
 ## Concurrency model
 

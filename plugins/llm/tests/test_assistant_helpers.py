@@ -19,7 +19,7 @@ if TYPE_CHECKING:
 
 
 def make_draw_plugin(mocker: MockerFixture):  # type: ignore[no-untyped-def]
-    """An LLM plugin with the service and db mocked, ready for _draw_for_assistant."""
+    """An LLM plugin with the service and db mocked, ready for draw_picture."""
     plugin_init_patches(mocker)
     plugin = LLM(mocker.MagicMock())
     plugin.registryValue = mocker.Mock(side_effect=make_registry_side_effect())

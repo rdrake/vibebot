@@ -7,8 +7,7 @@ import json
 import pytest
 from llm import message_tools
 from llm.identity import Caller, Identity
-from llm.plugin import AssistantResult
-from llm.turn import Spend
+from llm.turn import AssistantResult, Spend
 from supybot import ircmsgs
 
 from .conftest import make_registry_side_effect
@@ -205,7 +204,7 @@ class TestReactWiringAndDispatch:
             last_tool_message="reacted 👍 to bob's message",
         )
 
-        stored, should_log = plugin._dispatch_assistant_reply(
+        stored, should_log = plugin.answers._send(
             irc, msg, result, caller=Caller(Identity("testnick", None), "#test"), response=""
         )
 
@@ -222,7 +221,7 @@ class TestReactWiringAndDispatch:
         plugin, irc, msg = react_env
         result = self._result(content=text, last_successful_tool="")
 
-        _, should_log = plugin._dispatch_assistant_reply(
+        _, should_log = plugin.answers._send(
             irc, msg, result, caller=Caller(Identity("testnick", None), "#test"), response=text
         )
 
@@ -236,7 +235,7 @@ class TestReactWiringAndDispatch:
         text = "[citation needed] that's not how kernels work"
         result = self._result(content=text)
 
-        _, should_log = plugin._dispatch_assistant_reply(
+        _, should_log = plugin.answers._send(
             irc, msg, result, caller=Caller(Identity("testnick", None), "#test"), response=text
         )
 

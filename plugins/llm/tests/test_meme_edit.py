@@ -292,19 +292,19 @@ class TestSharedGrounding:
 
     def test_picker_request_carries_the_dossier(self, meme_plugin, mocker) -> None:
         plugin, mock_irc, mock_msg = meme_plugin
-        mocker.patch.object(plugin, "_subject_dossier_for", return_value="- Poilievre — glasses")
+        mocker.patch.object(plugin.answers, "_research", return_value="- Poilievre — glasses")
         mocker.patch.object(plugin._verse, "context_for", return_value="CANON: the stinky lads")
 
         plugin.meme(mock_irc, mock_msg, ["spirit costume of Poilievre"])
 
         kwargs = plugin.pick_template.call_args.kwargs
         assert kwargs["context"] == "CANON: the stinky lads\n\n- Poilievre — glasses"
-        plugin._subject_dossier_for.assert_called_once()
-        assert plugin._subject_dossier_for.call_args.args[2] == "spirit costume of Poilievre"
+        plugin.answers._research.assert_called_once()
+        assert plugin.answers._research.call_args.args[1] == "spirit costume of Poilievre"
 
     def test_named_template_with_captions_researches_nothing(self, meme_plugin, mocker) -> None:
         plugin, mock_irc, mock_msg = meme_plugin
-        dossier = mocker.patch.object(plugin, "_subject_dossier_for", return_value="- x — y")
+        dossier = mocker.patch.object(plugin.answers, "_research", return_value="- x — y")
         typing = plugin.llm_service._begin_typing
 
         plugin.meme(mock_irc, mock_msg, ["drake | a | b"])
@@ -328,7 +328,7 @@ class TestMemeExecutorPermit:
         plugin, mock_irc, mock_msg = meme_plugin
         executor = LLMExecutor(max_concurrency=1, log=logging.getLogger("test"))
         plugin._llm_executor = executor
-        mocker.patch.object(plugin, "_subject_dossier_for", return_value="- x — y")
+        mocker.patch.object(plugin.answers, "_research", return_value="- x — y")
         running_at_pick: list[int] = []
         plugin.pick_template.side_effect = lambda *a, **k: (
             running_at_pick.append(executor.running()) or meme_pick_decline()

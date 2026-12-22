@@ -587,7 +587,7 @@ class ToolCallbackResult(NamedTuple):
     money — generate_image — runs on a DIFFERENT model from the turn that
     invoked it, and folding its cost into the caller's total would file image
     spend under the chat model. It writes its own usage row instead; see
-    ``LLM._draw_for_assistant``.
+    ``TurnLog.record_image``.
 
     ``reworded`` is a signal, not spend: the delivered image came from a prompt
     the safety rewriter changed, so it may not be quite what was asked for. It

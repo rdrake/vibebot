@@ -13,11 +13,13 @@ from typing import TYPE_CHECKING, Any, Protocol
 from .identity import Caller, Identity
 from .profile import PROFILE_REMIND_ACTION, PROFILES
 from .turn import AssistantRequestContext
+from .turn_log import status_of
 
 if TYPE_CHECKING:
     import supybot.callbacks as callbacks
     from supybot.ircmsgs import IrcMsg
 
+    from .answers import Answers
     from .context import ConversationContext
     from .memories import Memories
     from .persistence import LLMDatabase
@@ -25,6 +27,7 @@ if TYPE_CHECKING:
     from .reminders import Reminders
     from .service import LLMService
     from .turn import AssistantResult
+    from .turn_log import TurnLog
 
 
 class TurnHost(Protocol):
@@ -36,14 +39,13 @@ class TurnHost(Protocol):
     llm_service: LLMService
     reminders: Reminders
     rate_limits: RateLimits
+    turn_log: TurnLog
+    answers: Answers
     _memories: Memories
 
     def registryValue(  # noqa: N802
         self, name: str, channel: str | None = None
     ) -> Any: ...
-    def _gather_history(self, caller: Caller) -> tuple[Any, Any]: ...
-    def _draw_for_assistant(self, irc: Any, msg: Any, prompt: str, **kwargs: Any) -> Any: ...
-    def _usage_status(self, result: AssistantResult, *, delivered: bool) -> tuple[str, str]: ...
 
 
 class UnattendedTurns:
@@ -93,7 +95,7 @@ class UnattendedTurns:
             capabilities=frozenset({"llm.ask", "llm.draw"}),
         )
         channel = caller.reply_target
-        history, channel_history = self._host._gather_history(caller)
+        history, channel_history = self._host.turn_log.history(caller)
         personal_key = caller.identity.personal_key
         memories = self._host._memories.facts(personal_key) if personal_key else []
         user_instruction = self._host.db.get_instruction(personal_key) if personal_key else None
@@ -114,7 +116,7 @@ class UnattendedTurns:
             system_prompt=system_prompt,
             search_fn=lambda q: self._host.llm_service.search_completion(q, channel=channel),
             fetch_fn=lambda u: self._host.llm_service.url_completion(u, channel=channel),
-            draw_fn=lambda p, _irc=irc, _msg=msg, **kw: self._host._draw_for_assistant(
+            draw_fn=lambda p, _irc=irc, _msg=msg, **kw: self._host.answers.draw_picture(
                 _irc, _msg, p, **kw
             ),
             cleanup_fn=lambda n: self._host._memories.tidy(n, channel),
@@ -144,13 +146,13 @@ class UnattendedTurns:
         Attributes the fire's LLM cost to the chain owner (account, falling
         back to nick). Never raises — a logging failure must not break
         delivery or rescheduling. An empty reply counts as undelivered, the
-        same as on the command path (see ``_usage_status``).
+        same as on the command path (see ``turn_log.status_of``).
         """
         if silent:
             status, error_detail = "silent", (result.error or "")[:200]
         else:
             delivered = bool((result.content or "").strip())
-            status, error_detail = self._host._usage_status(result, delivered=delivered)
+            status, error_detail = status_of(result, delivered=delivered)
         try:
             self._host.db.log_usage(
                 Identity(nick, account).key,

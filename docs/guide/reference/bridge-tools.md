@@ -24,7 +24,7 @@ list, one line per command with its argument syntax and docstring.
 `Misc.apropos` matches command names only, not descriptions.
 
 Both tools ride `@ask`, nick-addressed mentions, PMs, and `@rp`/verse
-turns — everything that reaches `_ask_impl`, which builds the pair
+turns — everything that reaches `Answers`, which builds the pair
 unconditionally. `@draw`, reminder fires, and scheduled tasks
 never carry them.
 

@@ -3003,7 +3003,7 @@ class TestReminderMetaHelpers:
 
 
 class TestDrawForMeta:
-    """Tests for _draw_for_assistant helper used by meta generate_image tool."""
+    """Tests for draw_picture helper used by meta generate_image tool."""
 
     @pytest.fixture
     def plugin(self, mocker: MockerFixture, mock_irc: MagicMock):  # type: ignore[no-untyped-def]
@@ -3018,10 +3018,10 @@ class TestDrawForMeta:
         plugin._MetaSynchronized_rlock = threading.RLock()
         return plugin
 
-    def test_draw_for_assistant_logs_its_own_usage_row(
+    def test_draw_picture_logs_its_own_usage_row(
         self, plugin, mocker: MockerFixture, mock_irc: MagicMock
     ) -> None:
-        """_draw_for_assistant books image spend under the IMAGE model.
+        """draw_picture books image spend under the IMAGE model.
 
         This is the documented exception to "leaf tool handlers do not log
         independently". A usage row names exactly one model, and this leaf
@@ -3044,7 +3044,7 @@ class TestDrawForMeta:
         msg.prefix = "user!ident@host"
         msg.args = ["#test"]
 
-        result = plugin._draw_for_assistant(mock_irc, msg, "a cat")
+        result = plugin.answers.draw_picture(mock_irc, msg, "a cat")
 
         assert result.ok is True
         assert result.message == "https://img.example/cat.png"
@@ -3054,7 +3054,7 @@ class TestDrawForMeta:
         assert args[6] == 0.02
         assert kwargs["status"] == "success"
 
-    def test_draw_for_assistant_returns_no_usage_to_the_caller(
+    def test_draw_picture_returns_no_usage_to_the_caller(
         self, plugin, mocker: MockerFixture, mock_irc: MagicMock
     ) -> None:
         """Having logged its own row, it must not also report cost upward.
@@ -3076,12 +3076,12 @@ class TestDrawForMeta:
         msg.prefix = "user!ident@host"
         msg.args = ["#test"]
 
-        result = plugin._draw_for_assistant(mock_irc, msg, "a cat")
+        result = plugin.answers.draw_picture(mock_irc, msg, "a cat")
 
         assert not hasattr(result, "cost")
         assert not hasattr(result, "prompt_tokens")
 
-    def test_draw_for_assistant_skips_the_row_when_nothing_was_spent(
+    def test_draw_picture_skips_the_row_when_nothing_was_spent(
         self, plugin, mocker: MockerFixture, mock_irc: MagicMock
     ) -> None:
         """A prompt rejected before any provider call is not a purchase.
@@ -3100,11 +3100,11 @@ class TestDrawForMeta:
         msg.prefix = "user!ident@host"
         msg.args = ["#test"]
 
-        plugin._draw_for_assistant(mock_irc, msg, "a cat")
+        plugin.answers.draw_picture(mock_irc, msg, "a cat")
 
         plugin.db.log_usage.assert_not_called()
 
-    def test_draw_for_assistant_books_a_billed_refusal(
+    def test_draw_picture_books_a_billed_refusal(
         self, plugin, mocker: MockerFixture, mock_irc: MagicMock
     ) -> None:
         """A refused generation the provider charged for still gets a row."""
@@ -3121,7 +3121,7 @@ class TestDrawForMeta:
         msg.prefix = "user!ident@host"
         msg.args = ["#test"]
 
-        plugin._draw_for_assistant(mock_irc, msg, "a cat")
+        plugin.answers.draw_picture(mock_irc, msg, "a cat")
 
         args, kwargs = plugin.db.log_usage.call_args
         assert args[6] == 0.02
@@ -3152,7 +3152,7 @@ class TestDrawForMeta:
         msg.prefix = "user!ident@host"
         msg.args = ["#test"]
 
-        plugin._draw_for_assistant(mock_irc, msg, "a cat, dramatically on fire")
+        plugin.answers.draw_picture(mock_irc, msg, "a cat, dramatically on fire")
 
         assert plugin.db.log_usage.call_count == 2
         blocked_args, blocked_kwargs = plugin.db.log_usage.call_args_list[0]
@@ -3183,7 +3183,7 @@ class TestDrawForMeta:
         msg.prefix = "user!ident@host"
         msg.args = ["#test"]
 
-        plugin._draw_for_assistant(mock_irc, msg, "a cat on fire")
+        plugin.answers.draw_picture(mock_irc, msg, "a cat on fire")
 
         booked = sum(call[0][6] for call in plugin.db.log_usage.call_args_list)
         assert booked == pytest.approx(0.0403)
@@ -3210,7 +3210,7 @@ class TestDrawForMeta:
         msg.prefix = "user!ident@host"
         msg.args = ["#test"]
 
-        plugin._draw_for_assistant(mock_irc, msg, "a cat on fire")
+        plugin.answers.draw_picture(mock_irc, msg, "a cat on fire")
 
         assert plugin.db.log_usage.call_count == 2
         assert plugin.db.log_usage.call_args_list[0][1]["status"] == "content_blocked"
@@ -3233,7 +3233,7 @@ class TestDrawForMeta:
         msg.prefix = "user!ident@host"
         msg.args = ["#test"]
 
-        result = plugin._draw_for_assistant(mock_irc, msg, "a cat on fire")
+        result = plugin.answers.draw_picture(mock_irc, msg, "a cat on fire")
 
         assert result.ok is True
         assert result.message == "https://img.example/cat.png"
@@ -3255,7 +3255,7 @@ class TestDrawForMeta:
         msg.prefix = "user!ident@host"
         msg.args = ["#test"]
 
-        result = plugin._draw_for_assistant(mock_irc, msg, "a cat")
+        result = plugin.answers.draw_picture(mock_irc, msg, "a cat")
 
         assert result.ok is True
         assert result.message == "https://img.example/cat.png"
@@ -3274,16 +3274,16 @@ class TestInvalidCommandRouting:
         plugin.db = mocker.MagicMock()
         return plugin
 
-    def test_invalid_command_routes_through_ask_impl(
+    def test_invalid_command_routes_through_ask(
         self, plugin, mocker: MockerFixture, mock_irc: MagicMock
     ) -> None:
-        """GIVEN unknown command WHEN invalidCommand THEN routes to _ask_impl with chat profile."""
+        """GIVEN unknown command WHEN invalidCommand THEN routes to Answers.ask with chat profile."""
         msg = mocker.MagicMock()
         msg.prefix = "user!ident@host"
         msg.nick = "testuser"
         msg.args = ["#test"]
 
-        plugin._ask_impl = mocker.MagicMock()
+        plugin.answers._answer = mocker.MagicMock()
         plugin._run_preflight = mocker.MagicMock(
             return_value=PreflightResult(False, Caller(Identity("testuser", None), "#test"))
         )
@@ -3293,8 +3293,8 @@ class TestInvalidCommandRouting:
 
         plugin.invalidCommand(mock_irc, msg, ["what", "is", "python"])
 
-        plugin._ask_impl.assert_called_once()
-        call_kwargs = plugin._ask_impl.call_args
+        plugin.answers._answer.assert_called_once()
+        call_kwargs = plugin.answers._answer.call_args
         assert call_kwargs[1]["entry_route"] == "invalid_command"
 
     def test_invalid_command_still_checks_capability(
@@ -3306,13 +3306,13 @@ class TestInvalidCommandRouting:
         msg.nick = "testuser"
         msg.args = ["#test"]
 
-        plugin._ask_impl = mocker.MagicMock()
+        plugin.answers._answer = mocker.MagicMock()
 
         mocker.patch("llm.plugin.ircdb.checkCapability", return_value=False)
 
         plugin.invalidCommand(mock_irc, msg, ["always", "respond", "in", "haiku"])
 
-        plugin._ask_impl.assert_not_called()
+        plugin.answers._answer.assert_not_called()
 
     def test_addressed_dispatch_offloaded_to_daemon_thread(
         self, plugin, mocker: MockerFixture, mock_irc: MagicMock
@@ -3340,7 +3340,7 @@ class TestInvalidCommandRouting:
                 captured["started"] = True
 
         mocker.patch("llm.plugin.world.SupyThread", _FakeThread)
-        plugin._dispatch_with_verse_routing = mocker.MagicMock()
+        plugin.answers.ask = mocker.MagicMock()
 
         preflight = PreflightResult(False, Caller(Identity("u", None), "#c"))
         plugin._dispatch_addressed_async(
@@ -3351,12 +3351,12 @@ class TestInvalidCommandRouting:
         # the calling (driver) thread.
         assert captured["daemon"] is True
         assert captured["started"] is True
-        plugin._dispatch_with_verse_routing.assert_not_called()
+        plugin.answers.ask.assert_not_called()
 
         # Invoking the thread target performs the actual dispatch.
         captured["target"]()
-        plugin._dispatch_with_verse_routing.assert_called_once()
-        assert plugin._dispatch_with_verse_routing.call_args.kwargs["entry_route"] == "addressed"
+        plugin.answers.ask.assert_called_once()
+        assert plugin.answers.ask.call_args.kwargs["entry_route"] == "addressed"
 
     def test_addressed_dispatch_worker_bails_when_closing(
         self, plugin, mocker: MockerFixture, mock_irc: MagicMock
@@ -3377,14 +3377,14 @@ class TestInvalidCommandRouting:
                 pass
 
         mocker.patch("llm.plugin.world.SupyThread", _FakeThread)
-        plugin._dispatch_with_verse_routing = mocker.MagicMock()
+        plugin.answers.ask = mocker.MagicMock()
         plugin._llm_executor = mocker.MagicMock(closing=True)
 
         preflight = PreflightResult(False, Caller(Identity("u", None), "#c"))
         plugin._dispatch_addressed_async(mock_irc, msg, "hi", preflight, entry_route="addressed")
 
         captured["target"]()  # run the worker
-        plugin._dispatch_with_verse_routing.assert_not_called()
+        plugin.answers.ask.assert_not_called()
 
     def test_pm_duplicate_filter_is_per_sender(
         self, plugin, mocker: MockerFixture, mock_irc: MagicMock
@@ -4203,7 +4203,7 @@ class TestOverlayReadsViaProfiles:
     drive chat-loop dispatch:
 
     - ``plugin.py`` structured-reminder fire (PROFILE_REMIND_ACTION)
-    - ``plugin.py`` ``_ask_impl`` (PROFILE_CHAT or PROFILE_VERSE via
+    - ``plugin.py`` ``Answers.ask`` (PROFILE_CHAT or PROFILE_VERSE via
       ``effective_profile``)
     - ``service.py`` scheduled-task fire (PROFILE_REMIND_ACTION)
 
@@ -4257,7 +4257,7 @@ class TestOverlayReadsViaProfiles:
         mock_world.ircs = [active_irc]
 
         mocker.patch.object(plugin.rate_limits, "is_over", return_value=False)
-        mocker.patch.object(plugin, "_gather_history", return_value=([], []))
+        mocker.patch.object(plugin.turn_log, "history", return_value=([], []))
         mocker.patch.object(plugin._memories, "facts", return_value=[])
         plugin.db.get_instruction.return_value = ""
         plugin.llm_service.assistant_completion.return_value = AssistantResult(
@@ -4309,7 +4309,7 @@ class TestReminderActionFireDepth:
         mock_world.ircs = [active_irc]
 
         mocker.patch.object(plugin.rate_limits, "is_over", return_value=False)
-        mocker.patch.object(plugin, "_gather_history", return_value=([], []))
+        mocker.patch.object(plugin.turn_log, "history", return_value=([], []))
         mocker.patch.object(plugin._memories, "facts", return_value=[])
         plugin.db.get_instruction.return_value = ""
         plugin.llm_service.assistant_completion.return_value = AssistantResult(
