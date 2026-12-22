@@ -7,7 +7,9 @@ import time
 from typing import TYPE_CHECKING
 
 import pytest
+from llm import delivery
 from llm.assistant import ToolCallbackResult
+from llm.delivery import Delivery
 
 from .conftest import make_registry_side_effect, make_reminder_row
 
@@ -16,11 +18,11 @@ if TYPE_CHECKING:
 
 
 class TestSafePrivmsg:
-    """``_safe_privmsg`` neutralizes IRC command injection on the raw-queue path.
+    """``delivery.privmsg`` neutralizes IRC command injection on the raw-queue path.
 
-    Worker-thread sends (``_safe_queue`` + raw ``ircmsgs.privmsg``) bypass the
+    Worker-thread sends (``Delivery.queue`` + raw ``ircmsgs.privmsg``) bypass the
     ``ircutils.safeArgument`` that ``irc.reply`` applies on the chat-loop path.
-    Model- or user-derived bodies routed through ``_safe_privmsg`` must have
+    Model- or user-derived bodies routed through ``delivery.privmsg`` must have
     CR/LF/NUL neutralized so they cannot smuggle a second IRC command onto the
     wire (the underlying ``IrcMsg`` ``assert`` vanishes under ``python -O``).
     """
@@ -28,7 +30,7 @@ class TestSafePrivmsg:
     def test_strips_crlf_and_nul_from_body(self, plugin_env) -> None:
         """A body carrying CR/LF/NUL cannot smuggle a second IRC command."""
         plugin, _irc, _msg = plugin_env
-        msg = plugin._safe_privmsg("#chan", "ok\r\nQUIT :pwned\x00")
+        msg = delivery.privmsg("#chan", "ok\r\nQUIT :pwned\x00")
         body = msg.args[1]
         assert "\r" not in body
         assert "\n" not in body
@@ -73,7 +75,7 @@ class TestDeliveryLine:
         plugin.log = mocker.MagicMock()
         plugin._llm_executor = mocker.MagicMock()
         plugin._llm_executor.closing = False
-        plugin._irc_send_lock = threading.Lock()
+        plugin.delivery = Delivery(plugin)
         return plugin
 
     def test_failed_save_keeps_the_whole_collapsed_line(
@@ -81,22 +83,22 @@ class TestDeliveryLine:
     ) -> None:
         """GIVEN a result too long for one line WHEN the pastebin
         save fails THEN the whole collapsed line goes out, not a bare teaser."""
-        mocker.patch.object(plugin, "_reply_mores_length", return_value=100)
+        mocker.patch.object(plugin.delivery, "line_budget", return_value=100)
         plugin.llm_service.save_markdown_to_http.return_value = None
         content = "first part of the answer\n" + "word " * 40
 
-        line = plugin._format_delivery_line("alice", content, "#test")
+        line = plugin.delivery.unattended_line("alice", content, "#test")
 
-        assert line == plugin._collapse_for_irc(f"alice: {content}")
+        assert line == delivery.collapse_lines(f"alice: {content}")
 
     def test_a_long_result_becomes_a_teaser_and_a_link(self, plugin, mocker: MockerFixture) -> None:
         """GIVEN a result too long for one line WHEN it is saved THEN the line
         carries the link and fits the budget."""
-        mocker.patch.object(plugin, "_reply_mores_length", return_value=200)
+        mocker.patch.object(plugin.delivery, "line_budget", return_value=200)
         plugin.llm_service.save_markdown_to_http.return_value = "http://h/a.html"
         content = "\n\n".join(f"Paragraph {i}: " + "word " * 60 for i in range(6))
 
-        line = plugin._format_delivery_line("alice", content, "#test")
+        line = plugin.delivery.unattended_line("alice", content, "#test")
 
         assert line.startswith("alice: ")
         assert line.endswith("http://h/a.html")

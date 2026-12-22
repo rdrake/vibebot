@@ -8,7 +8,8 @@ import time
 from typing import TYPE_CHECKING
 
 import pytest
-from llm import agenda, ircquery
+from llm import addressing, agenda, delivery, ircquery
+from llm.delivery import Delivery
 from llm.identity import Caller, Identity
 from llm.service import AssistantResult, Spend
 
@@ -719,64 +720,52 @@ class TestStripNickAddress:
     """Direct unit coverage for the nick-address-stripping helper."""
 
     def test_colon_separator(self) -> None:
-        from llm.plugin import LLM
 
-        assert LLM._strip_nick_address("bot", "bot: hello") == "hello"
+        assert addressing.strip_nick_address("bot", "bot: hello") == "hello"
 
     def test_comma_separator(self) -> None:
-        from llm.plugin import LLM
 
-        assert LLM._strip_nick_address("bot", "bot, hello") == "hello"
+        assert addressing.strip_nick_address("bot", "bot, hello") == "hello"
 
     def test_whitespace_separator(self) -> None:
-        from llm.plugin import LLM
 
-        assert LLM._strip_nick_address("bot", "bot hello") == "hello"
+        assert addressing.strip_nick_address("bot", "bot hello") == "hello"
 
     def test_case_insensitive_match(self) -> None:
-        from llm.plugin import LLM
 
-        assert LLM._strip_nick_address("bot", "BOT, hi") == "hi"
+        assert addressing.strip_nick_address("bot", "BOT, hi") == "hi"
 
     def test_returns_none_when_nick_is_part_of_word(self) -> None:
-        from llm.plugin import LLM
 
-        assert LLM._strip_nick_address("bot", "bottle of wine") is None
+        assert addressing.strip_nick_address("bot", "bottle of wine") is None
 
     def test_returns_none_when_no_text_after_nick(self) -> None:
-        from llm.plugin import LLM
 
-        assert LLM._strip_nick_address("bot", "bot") is None
+        assert addressing.strip_nick_address("bot", "bot") is None
 
     def test_trailing_nick_after_comma(self) -> None:
-        from llm.plugin import LLM
 
-        assert LLM._strip_nick_address("bot", "draw a cat, bot") == "draw a cat"
+        assert addressing.strip_nick_address("bot", "draw a cat, bot") == "draw a cat"
 
     def test_trailing_nick_with_sentence_punctuation(self) -> None:
-        from llm.plugin import LLM
 
-        assert LLM._strip_nick_address("bot", "what time is it, bot?") == "what time is it"
+        assert addressing.strip_nick_address("bot", "what time is it, bot?") == "what time is it"
 
     def test_trailing_nick_is_case_insensitive(self) -> None:
-        from llm.plugin import LLM
 
-        assert LLM._strip_nick_address("bot", "prods BOT") == "prods"
+        assert addressing.strip_nick_address("bot", "prods BOT") == "prods"
 
     def test_returns_none_when_nick_is_a_word_suffix(self) -> None:
-        from llm.plugin import LLM
 
-        assert LLM._strip_nick_address("bot", "time for a reboot") is None
+        assert addressing.strip_nick_address("bot", "time for a reboot") is None
 
     def test_returns_none_for_mention_mid_sentence(self) -> None:
-        from llm.plugin import LLM
 
-        assert LLM._strip_nick_address("bot", "I asked bot about it") is None
+        assert addressing.strip_nick_address("bot", "I asked bot about it") is None
 
     def test_returns_none_when_trailing_nick_is_the_whole_line(self) -> None:
-        from llm.plugin import LLM
 
-        assert LLM._strip_nick_address("bot", "bot!") is None
+        assert addressing.strip_nick_address("bot", "bot!") is None
 
     @pytest.mark.parametrize(
         ("line", "asked"),
@@ -790,23 +779,21 @@ class TestStripNickAddress:
         ],
     )
     def test_punctuation_or_an_at_sign_on_the_nick_still_addresses(self, line, asked) -> None:
-        from llm.plugin import LLM
 
-        assert LLM._strip_nick_address("bot", line) == asked
+        assert addressing.strip_nick_address("bot", line) == asked
 
     @pytest.mark.parametrize("line", ["bot?", "@bot", "bot?you there", "mail me@bot", "bot's idea"])
     def test_a_bare_nick_or_part_of_a_word_does_not_address(self, line) -> None:
-        from llm.plugin import LLM
 
-        assert LLM._strip_nick_address("bot", line) is None
+        assert addressing.strip_nick_address("bot", line) is None
 
 
 class TestSafeQueue:
-    def test_safe_queue_drops_when_closing(self, plugin_env, mocker) -> None:
+    def test_queue_drops_when_closing(self, plugin_env, mocker) -> None:
         plugin, _irc, _msg = plugin_env
         plugin._llm_executor.shutdown()
         target_irc = mocker.MagicMock()
-        ok = plugin._safe_queue(target_irc, mocker.sentinel.msg)
+        ok = plugin.delivery.queue(target_irc, mocker.sentinel.msg)
         target_irc.queueMsg.assert_not_called()
         assert ok is False
 
@@ -836,31 +823,31 @@ class TestBridgeDebugFooter:
 
 
 class TestSafeReply:
-    """``_safe_reply`` serializes worker-thread ``irc.reply`` sends on the same
-    ``_irc_send_lock`` as ``_safe_queue`` and short-circuits while closing."""
+    """``Delivery.reply`` serializes worker-thread ``irc.reply`` sends on the same
+    ``send_lock`` as ``Delivery.queue`` and short-circuits while closing."""
 
-    def test_safe_reply_drops_when_closing(self, plugin_env, mocker) -> None:
+    def test_reply_drops_when_closing(self, plugin_env, mocker) -> None:
         plugin, _irc, _msg = plugin_env
         plugin._llm_executor.shutdown()
         target_irc = mocker.MagicMock()
-        ok = plugin._safe_reply(target_irc, "hi", prefixNick=False)
+        ok = plugin.delivery.reply(target_irc, "hi", prefixNick=False)
         target_irc.reply.assert_not_called()
         assert ok is False
 
 
 class TestSafeError:
-    """``_safe_error`` serializes worker-thread ``irc.error`` sends on the same
-    ``_irc_send_lock`` as ``_safe_queue``/``_safe_reply`` and short-circuits
+    """``Delivery.error`` serializes worker-thread ``irc.error`` sends on the same
+    ``send_lock`` as ``Delivery.queue``/``Delivery.reply`` and short-circuits
     while closing."""
 
-    def test_safe_error_drops_when_closing(self, plugin_env, mocker) -> None:
+    def test_error_drops_when_closing(self, plugin_env, mocker) -> None:
         plugin, _irc, _msg = plugin_env
         plugin._llm_executor.shutdown()
         target_irc = mocker.MagicMock()
-        plugin._safe_error(target_irc, "oops")
+        plugin.delivery.error(target_irc, "oops")
         target_irc.error.assert_not_called()
 
-    def test_safe_error_works_on_a_proxy_without_raise(self, plugin_env) -> None:
+    def test_error_works_on_a_proxy_without_raise(self, plugin_env) -> None:
         """Prod 2026-10-10: the addressed path's ReplyIrcProxy forwards kwargs
         to _makeReply, which has no Raise — TypeError, and no reply at all."""
         plugin, _irc, _msg = plugin_env
@@ -870,7 +857,7 @@ class TestSafeError:
             def error(self, s, prefixNick=False):  # noqa: N803
                 sent.append(s)
 
-        plugin._safe_error(NoRaiseProxy(), "empty")
+        plugin.delivery.error(NoRaiseProxy(), "empty")
 
         assert sent == ["empty"]
 
@@ -961,7 +948,7 @@ class TestWatchModeReminderMigration:
 
         plugin._fire_reminder(self._row("evt-3", action_prompt="say hi"), 100.0)
         plugin._llm_executor.submit.assert_not_called()
-        # Skip notice queued via _safe_queue → irc.queueMsg.
+        # Skip notice queued via Delivery.queue → irc.queueMsg.
         irc.queueMsg.assert_called()
 
     def test_no_active_irc_finalizes_in_main_thread(self, plugin_env, mocker) -> None:
@@ -1085,7 +1072,7 @@ class TestUsageBooking:
         """GIVEN the reply could not be queued THEN dispatch reports it undelivered."""
         plugin, irc, msg = plugin_env
         caller = make_caller(irc, msg, "testnick", account="acct", channel="#test")
-        mocker.patch.object(plugin, "_send_long_reply", return_value=False)
+        mocker.patch.object(plugin.delivery, "long_reply", return_value=False)
         result = AssistantResult(content="reply", spend=self.SPEND, model="m")
 
         _response, delivered = plugin._dispatch_assistant_reply(
@@ -1709,7 +1696,7 @@ class TestRequireCaller:
         mocker.patch.object(LLM, "__init__", lambda self, irc: None)
         plugin = LLM.__new__(LLM)
         plugin._llm_executor = mocker.MagicMock(closing=False)
-        plugin._irc_send_lock = threading.Lock()
+        plugin.delivery = Delivery(plugin)
         plugin.log = mocker.MagicMock()
 
         mock_irc = mocker.MagicMock()
@@ -1734,7 +1721,7 @@ class TestRequireCaller:
         mocker.patch.object(LLM, "__init__", lambda self, irc: None)
         plugin = LLM.__new__(LLM)
         plugin._llm_executor = mocker.MagicMock(closing=False)
-        plugin._irc_send_lock = threading.Lock()
+        plugin.delivery = Delivery(plugin)
         plugin.log = mocker.MagicMock()
 
         mock_irc = mocker.MagicMock()
@@ -1756,7 +1743,7 @@ class TestRequireCaller:
         mocker.patch.object(LLM, "__init__", lambda self, irc: None)
         plugin = LLM.__new__(LLM)
         plugin._llm_executor = mocker.MagicMock(closing=False)
-        plugin._irc_send_lock = threading.Lock()
+        plugin.delivery = Delivery(plugin)
         plugin.log = mocker.MagicMock()
 
         mock_irc = mocker.MagicMock()
@@ -1803,7 +1790,7 @@ class TestRateLimiter:
         p._rate_buckets = {}
         p._rate_buckets_lock = threading.Lock()
         p._llm_executor = mocker.MagicMock(closing=False)
-        p._irc_send_lock = threading.Lock()
+        p.delivery = Delivery(p)
         p.registryValue = mocker.MagicMock(
             side_effect=lambda key, *a: {
                 "askRateLimitCount": 15,
@@ -1937,7 +1924,7 @@ class TestRunPreflight:
         p._rate_buckets = {}
         p._rate_buckets_lock = threading.Lock()
         p._llm_executor = mocker.MagicMock(closing=False)
-        p._irc_send_lock = threading.Lock()
+        p.delivery = Delivery(p)
         p.registryValue = mocker.MagicMock(
             side_effect=lambda key, *a: {
                 "askRateLimitCount": 15,
@@ -2310,8 +2297,8 @@ class TestChatProfileBridgeWiring:
         plugin.llm_service.assistant_completion.side_effect = None
         plugin.llm_service.assistant_completion.return_value = self._make_assistant_result()
         mocker.patch.object(
-            plugin,
-            "_send_long_reply",
+            plugin.delivery,
+            "long_reply",
             side_effect=lambda *_args, **_kwargs: events.append("reply"),
         )
 
@@ -2323,45 +2310,31 @@ class TestChatProfileBridgeWiring:
 
 
 class TestExtractActionFloodSafety:
-    """``_extract_action`` must collapse newlines so the IRC ACTION is single-line.
+    """``extract_action`` must collapse newlines so the IRC ACTION is single-line.
 
     Sending raw ``\\n`` inside an ACTION puts literal newlines on the wire; the
     server parses each as a separate command and disconnects with Excess Flood
     (regression for vibebot disconnect on a multi-line ``/me`` reply).
     """
 
-    @pytest.fixture
-    def plugin_with_extract(self, mocker: MockerFixture):
-        from llm.plugin import LLM
-
-        irc = mocker.MagicMock()
-        irc.nick = "vibebot"
-        # Wire a stand-in that exposes the real _collapse_for_irc but doesn't
-        # require a full Limnoria callback boot.
-        stand_in = mocker.MagicMock(spec_set=["_collapse_for_irc"])
-        stand_in._collapse_for_irc = LLM._collapse_for_irc
-        return LLM._extract_action.__get__(stand_in, LLM), irc
-
-    def test_collapses_multiline_me_action(self, plugin_with_extract) -> None:
-        extract, irc = plugin_with_extract
-        result = extract(irc, "/me draws a cookbook\nwith many recipes\nand pictures")
+    def test_collapses_multiline_me_action(self) -> None:
+        result = delivery.extract_action(
+            "vibebot", "/me draws a cookbook\nwith many recipes\nand pictures"
+        )
         assert result == "draws a cookbook | with many recipes | and pictures"
         assert "\n" not in result
 
-    def test_collapses_multiline_star_action(self, plugin_with_extract) -> None:
-        extract, irc = plugin_with_extract
-        result = extract(irc, "* vibebot draws\nline 2\nline 3")
+    def test_collapses_multiline_star_action(self) -> None:
+        result = delivery.extract_action("vibebot", "* vibebot draws\nline 2\nline 3")
         assert result == "draws | line 2 | line 3"
         assert "\n" not in result
 
-    def test_returns_none_for_blank_collapsed_body(self, plugin_with_extract) -> None:
-        extract, irc = plugin_with_extract
+    def test_returns_none_for_blank_collapsed_body(self) -> None:
         # All-whitespace body should not produce an empty-string action.
-        assert extract(irc, "/me \n\n  \n") is None
+        assert delivery.extract_action("vibebot", "/me \n\n  \n") is None
 
-    def test_returns_none_for_non_action(self, plugin_with_extract) -> None:
-        extract, irc = plugin_with_extract
-        assert extract(irc, "Just a regular reply.") is None
+    def test_returns_none_for_non_action(self) -> None:
+        assert delivery.extract_action("vibebot", "Just a regular reply.") is None
 
 
 class TestMemoryExtractionBackground:

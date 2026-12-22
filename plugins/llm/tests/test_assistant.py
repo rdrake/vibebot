@@ -2954,7 +2954,7 @@ class TestReminderMetaHelpers:
             confirmation="When exactly should I remind you?",
         )
         react = mocker.patch.object(plugin, "_react")
-        reply = mocker.patch.object(plugin, "_safe_reply")
+        reply = mocker.patch.object(plugin.delivery, "reply")
 
         msg = mocker.MagicMock()
         msg.args = ["#test"]

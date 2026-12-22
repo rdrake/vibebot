@@ -222,8 +222,8 @@ class TestTypingIndicators:
         # Should not raise
         self.service.send_typing_indicator(irc, "#test", "active")
 
-    def test_send_typing_indicator_routes_through_safe_queue(self) -> None:
-        """Typing TAGMSGs must hold _irc_send_lock via _safe_queue, not raw queueMsg.
+    def test_send_typing_indicator_routes_through_queue(self) -> None:
+        """Typing TAGMSGs must hold the send lock via Delivery.queue, not raw queueMsg.
 
         The typing keepalive daemon thread sends concurrently with worker
         replies; bypassing the lock races Limnoria's unguarded IrcMsgQueue.
@@ -232,19 +232,19 @@ class TestTypingIndicators:
 
         self.service.send_typing_indicator(irc, "#test", "active")
 
-        self.mock_plugin._safe_queue.assert_called_once()
-        sent = self.mock_plugin._safe_queue.call_args[0][1]
+        self.mock_plugin.delivery.queue.assert_called_once()
+        sent = self.mock_plugin.delivery.queue.call_args[0][1]
         assert sent.command == "TAGMSG"
 
-    def test_send_reaction_routes_through_safe_queue(self) -> None:
-        """Reaction TAGMSGs must go through the serialized _safe_queue path."""
+    def test_send_reaction_routes_through_queue(self) -> None:
+        """Reaction TAGMSGs must go through the serialized Delivery.queue path."""
         irc = self._make_mock_irc(capabilities={"message-tags"})
 
         ok = self.service.send_reaction(irc, "#test", "msgid-1", "👍")
 
         assert ok is True
-        self.mock_plugin._safe_queue.assert_called_once()
-        sent = self.mock_plugin._safe_queue.call_args[0][1]
+        self.mock_plugin.delivery.queue.assert_called_once()
+        sent = self.mock_plugin.delivery.queue.call_args[0][1]
         assert sent.command == "TAGMSG"
         assert sent.server_tags["+draft/reply"] == "msgid-1"
 
@@ -253,7 +253,7 @@ class TestTypingIndicators:
 
         assert self.service.send_reaction(irc, "#test", "msgid-1", "👍")
 
-        sent = self.mock_plugin._safe_queue.call_args[0][1]
+        sent = self.mock_plugin.delivery.queue.call_args[0][1]
         assert sent.server_tags == {"+draft/react": "👍", "+draft/reply": "msgid-1"}
 
     def test_send_reaction_without_message_tags_reports_failure(self) -> None:
@@ -262,14 +262,14 @@ class TestTypingIndicators:
         irc = self._make_mock_irc(capabilities=set())
 
         assert self.service.send_reaction(irc, "#test", "msgid-1", "👍") is False
-        self.mock_plugin._safe_queue.assert_not_called()
+        self.mock_plugin.delivery.queue.assert_not_called()
 
     def test_send_reaction_remove_sends_unreact(self) -> None:
         irc = self._make_mock_irc(capabilities={"message-tags"})
 
         assert self.service.send_reaction(irc, "#test", "msgid-1", "⏰", remove=True)
 
-        sent = self.mock_plugin._safe_queue.call_args[0][1]
+        sent = self.mock_plugin.delivery.queue.call_args[0][1]
         assert sent.server_tags == {"+draft/unreact": "⏰", "+draft/reply": "msgid-1"}
 
 

@@ -5,15 +5,15 @@ so they sit in their own module rather than being attached to an
 ``LLMService`` instance fixture.
 
 Covers ``truncate_to_word_boundary``, ``truncate_to_byte_budget``,
-and the byte budget of ``LLM._finish_irc_line``'s link line.
+and the byte budget of ``delivery.finish_line``'s link line.
 """
 
 from __future__ import annotations
 
 from hypothesis import given
 from hypothesis.strategies import integers, none, one_of, text
-from llm.plugin import LLM
-from llm.service import (
+from llm import delivery
+from llm.delivery import (
     truncate_to_byte_budget,
     truncate_to_word_boundary,
 )
@@ -85,7 +85,7 @@ def test_byte_truncate_keeps_the_longest_word_prefix_that_fits() -> None:
     assert truncate_to_byte_budget("hello world foo", 13) == "hello world"
 
 
-# --- LLM._finish_irc_line: the pastebin link line fits the wire budget ----------
+# --- delivery.finish_line: the pastebin link line fits the wire budget ----------
 #
 # Mirrors ``finishFixed_fits`` in docs/formal/IrcLine.lean: for ANY teaser
 # (``teaser_fn`` can be an LLM summary), whenever the prefix and link suffix fit
@@ -103,8 +103,7 @@ _URL = "https://bot.hextalk.org/llm/0123456789abcdef.html"
 )
 def test_link_line_fits_the_byte_budget(teaser: str, nick: str, allowed: int, cap) -> None:
     prefix = f"{nick}: "
-    line = LLM._finish_irc_line(
-        None,
+    line = delivery.finish_line(
         "body",
         inline=None,
         allowed=allowed,
@@ -120,12 +119,11 @@ def test_link_line_fits_the_byte_budget(teaser: str, nick: str, allowed: int, ca
 
 def test_cjk_teaser_keeps_the_url_on_the_line() -> None:
     """The concrete counterexample: 3-byte characters, 400-byte budget."""
-    line = LLM._finish_irc_line(
-        None,
+    line = delivery.finish_line(
         "日本語の説明 " * 200,
         inline=None,
         allowed=400,
-        teaser_fn=LLM._fallback_long_reply_teaser,
+        teaser_fn=delivery.first_line_teaser,
         save_fn=lambda _c: _URL,
         nick_prefix="rdrake: ",
     )
@@ -142,12 +140,11 @@ def test_an_inline_reply_that_wraps_to_two_lines_goes_to_the_pastebin() -> None:
         saved.append(content)
         return _URL
 
-    line = LLM._finish_irc_line(
-        None,
+    line = delivery.finish_line(
         "full body",
         inline=inline,
         allowed=100,
-        teaser_fn=LLM._fallback_long_reply_teaser,
+        teaser_fn=delivery.first_line_teaser,
         save_fn=save,
     )
 
@@ -158,4 +155,4 @@ def test_an_inline_reply_that_wraps_to_two_lines_goes_to_the_pastebin() -> None:
 
 def test_label_fallback_respects_a_tiny_budget() -> None:
     """A teaser that trims to nothing no longer returns the 11-char label into 2 chars."""
-    assert LLM._trim_long_reply_teaser("--- x", 2) == ""
+    assert delivery.trim_teaser("--- x", 2) == ""

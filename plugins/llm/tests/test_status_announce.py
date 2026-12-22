@@ -170,7 +170,7 @@ class TestTemplatePath:
             plugin._status_read_cache["https://status.claude.com"],
             lines_left=5,
         )
-        assert plugin._safe_queue.call_count == 1
+        assert plugin.delivery.queue.call_count == 1
         sent = plugin._sent_text[0]
         assert "Elevated error rates on Claude Opus 4.5" in sent
 
@@ -293,10 +293,8 @@ class TestSendPipeline:
         """A rewrite with a newline is collapsed before the send; left raw,
         safeArgument would repr() it and the channel would see a quoted
         string with a literal \\n."""
-        from llm.plugin import LLM
 
         plugin = announcing_plugin
-        plugin._collapse_for_irc = LLM._collapse_for_irc
         plugin._status_rewrite = MagicMock(return_value="Claude is wobbly\nErrors on Opus 4.5")
 
         plugin._announce_status(
@@ -347,7 +345,7 @@ class TestSendPipeline:
 class TestMarkingAndBudget:
     def test_marks_announced_only_on_successful_queue(self, announcing_plugin):
         plugin = announcing_plugin
-        plugin._safe_queue.return_value = True
+        plugin.delivery.queue.return_value = True
         plugin._announce_status(
             "https://status.claude.com",
             statuspage.Delta(opened=(incident(),)),
@@ -358,7 +356,7 @@ class TestMarkingAndBudget:
 
     def test_does_not_mark_when_the_queue_drops(self, announcing_plugin):
         plugin = announcing_plugin
-        plugin._safe_queue.return_value = False
+        plugin.delivery.queue.return_value = False
         plugin._announce_status(
             "https://status.claude.com",
             statuspage.Delta(opened=(incident(),)),
@@ -379,7 +377,7 @@ class TestMarkingAndBudget:
             announcing_plugin._status_read_cache["https://status.claude.com"],
             lines_left=5,
         )
-        assert announcing_plugin._safe_queue.call_count == 0
+        assert announcing_plugin.delivery.queue.call_count == 0
         state = announcing_plugin._status_state.get(
             "https://status.claude.com", statuspage.StatusState()
         )
@@ -421,7 +419,7 @@ class TestMarkingAndBudget:
             lines_left=5,
         )
         assert plugin._status_rewrite.call_count == 0, "no completion when over budget"
-        assert plugin._safe_queue.call_count == 1, "template still goes out"
+        assert plugin.delivery.queue.call_count == 1, "template still goes out"
 
 
 class TestChannelSelection:
@@ -434,7 +432,7 @@ class TestChannelSelection:
             plugin._status_read_cache["https://status.claude.com"],
             lines_left=5,
         )
-        targets = [c.args[1].args[0] for c in plugin._safe_queue.call_args_list]
+        targets = [c.args[1].args[0] for c in plugin.delivery.queue.call_args_list]
         assert targets == ["#yes"]
 
     def test_channel_collection_is_copied_before_iteration(self, announcing_plugin):
@@ -458,7 +456,7 @@ class TestChannelSelection:
             plugin._status_read_cache["https://status.claude.com"],
             lines_left=5,
         )
-        targets = [c.args[1].args[0] for c in plugin._safe_queue.call_args_list]
+        targets = [c.args[1].args[0] for c in plugin.delivery.queue.call_args_list]
         assert "#c" not in targets, "iteration must use a snapshot, not live state"
         assert sorted(targets) == ["#a", "#b"]
 
@@ -477,7 +475,7 @@ class TestStatusRewrite:
             plugin._status_read_cache["https://status.claude.com"],
             lines_left=5,
         )
-        assert plugin._safe_queue.call_count == 1
+        assert plugin.delivery.queue.call_count == 1
         assert "Elevated error rates" in plugin._sent_text[0]
 
     def test_rewrite_passes_only_sanitised_fields_to_the_completion(self, announcing_plugin):
@@ -616,7 +614,7 @@ class TestSkipBeforeSpend:
         )
         assert plugin._status_rewrite.call_count == 0
         assert plugin._status_announce_times == []
-        assert plugin._safe_queue.call_count == 0
+        assert plugin.delivery.queue.call_count == 0
 
     def test_a_live_channel_alongside_a_parted_one_still_gets_announced(self, announcing_plugin):
         plugin = announcing_plugin
@@ -632,7 +630,7 @@ class TestSkipBeforeSpend:
             plugin._status_read_cache["https://status.claude.com"],
             lines_left=5,
         )
-        assert plugin._safe_queue.call_count == 1
+        assert plugin.delivery.queue.call_count == 1
         assert plugin._status_rewrite.call_count == 1
 
 
@@ -663,7 +661,7 @@ class TestOverlaySharing:
         # "#a"/"#b" share an overlay (one completion); "#c" is its own group
         # (a second completion) — three channels, two completions.
         assert plugin._status_rewrite.call_count == 2
-        assert plugin._safe_queue.call_count == 3
+        assert plugin.delivery.queue.call_count == 3
 
     def test_all_deliverable_channels_in_a_shared_group_get_the_same_text(self, announcing_plugin):
         plugin = announcing_plugin
@@ -924,7 +922,7 @@ class TestResolutionAnnounce:
 
     def test_marks_resolved_only_on_a_successful_queue(self, announcing_plugin):
         plugin = announcing_plugin
-        plugin._safe_queue.return_value = True
+        plugin.delivery.queue.return_value = True
         plugin._announce_status(
             "https://status.claude.com",
             statuspage.Delta(resolved=(incident(),)),
@@ -935,7 +933,7 @@ class TestResolutionAnnounce:
 
     def test_does_not_mark_resolved_when_the_queue_drops(self, announcing_plugin):
         plugin = announcing_plugin
-        plugin._safe_queue.return_value = False
+        plugin.delivery.queue.return_value = False
         plugin._announce_status(
             "https://status.claude.com",
             statuspage.Delta(resolved=(incident(),)),

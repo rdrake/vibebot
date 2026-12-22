@@ -500,7 +500,7 @@ def test_storybook_job_logs_usage_on_success(plugin_env, mocker):
     )
     mocker.patch.object(plugin._llm_executor, "submit", side_effect=lambda label, fn, *a: fn(*a))
     mocker.patch("llm.plugin.world.ircs", [irc])
-    mocker.patch.object(plugin, "_safe_queue", return_value=True)
+    mocker.patch.object(plugin.delivery, "queue", return_value=True)
 
     plugin._submit_storybook_job(
         caller=Caller.from_row("alice", "acct", "#test"), persona="", brief="a tale"
@@ -523,8 +523,7 @@ def test_storybook_job_pm_delivers_to_nick(plugin_env, mocker):
     )
     mocker.patch.object(plugin._llm_executor, "submit", side_effect=lambda label, fn, *a: fn(*a))
     mocker.patch("llm.plugin.world.ircs", [irc])
-    safe_queue = mocker.patch.object(plugin, "_safe_queue", return_value=True)
-    privmsg = mocker.patch.object(plugin, "_safe_privmsg", side_effect=lambda t, m: (t, m))
+    safe_queue = mocker.patch.object(plugin.delivery, "queue", return_value=True)
 
     # A PM caller's reply target is their nick — never in state.channels.
     plugin._submit_storybook_job(
@@ -532,7 +531,7 @@ def test_storybook_job_pm_delivers_to_nick(plugin_env, mocker):
     )
 
     assert safe_queue.called
-    target, text = privmsg.call_args.args
+    target, text = safe_queue.call_args.args[1].args
     assert target == "alice"
     assert "story_x.html" in text
 
@@ -641,7 +640,7 @@ def test_a_story_that_fails_to_render_tells_the_requester(plugin_env, mocker):
     irc.state.channels = {"#test": mocker.MagicMock()}
     mocker.patch("llm.plugin.world.ircs", [irc])
     mocker.patch.object(plugin._llm_executor, "submit", side_effect=lambda _label, fn, *a: fn(*a))
-    safe_queue = mocker.patch.object(plugin, "_safe_queue", return_value=True)
+    safe_queue = mocker.patch.object(plugin.delivery, "queue", return_value=True)
     plugin.llm_service.generate_storybook.return_value = None
 
     plugin._submit_storybook_job(

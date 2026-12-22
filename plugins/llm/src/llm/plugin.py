@@ -37,8 +37,10 @@ from supybot.commands import getopts, optional, wrap
 from supybot.i18n import PluginInternationalization
 
 from . import (
+    addressing,
     agenda,
     apikeys,
+    delivery,
     ircquery,
     limnoria_bridge,
     meme,
@@ -51,6 +53,7 @@ from . import (
 from .assistant import PENDING_TASK_TOOLS
 from .config import migrate_command_prefixes
 from .context import ContextConfig, ConversationContext, Role
+from .delivery import irc_has_caps
 from .executor import LLMExecutor, RecursiveSubmitError
 from .identity import UNAUTHENTICATED_KEY_PREFIX, Caller, Identity
 from .persistence import (
@@ -75,9 +78,6 @@ from .service import (
     ImageResult,
     LLMService,
     account_from_server_tags,
-    irc_has_caps,
-    truncate_to_byte_budget,
-    truncate_to_word_boundary,
     validate_external_url,
 )
 from .tracing import TraceFilter, generate_request_id, request_id
@@ -133,9 +133,6 @@ REWORDED_ICON = "\U0001f501"  # 🔁 (clockwise arrows)
 # (LLM.advisorModel) before answering.
 ADVISOR_ICON = "⚡"  # ⚡ (high voltage)
 
-# CTCP framing around a /me payload: it shares the line budget with the text.
-_ACTION_WRAPPER = "\x01ACTION \x01"
-
 # Commands that support long-term memory extraction
 _MEMORY_COMMANDS = frozenset({"ask"})
 
@@ -144,24 +141,6 @@ _MEMORY_COMMANDS = frozenset({"ask"})
 # and counting draws by row would otherwise double. One image generated, one
 # row: `WHERE command = 'draw:image'` is the image bill.
 _IMAGE_USAGE_COMMAND = "draw:image"
-
-# C0 control characters except TAB (\x09), LF (\x0a), CR (\x0d).
-# Includes ESC (\x1b) which starts ANSI sequences like \x1b[6n whose
-# brackets crash Limnoria's nested-command tokenizer.
-_CTRL_CHAR_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
-
-# CTCP ACTION frame (a "/me" line). The \x01 delimiters live inside the
-# range _CTRL_CHAR_RE scrubs, so both inFilter and doPrivmsg unwrap the
-# payload explicitly rather than letting the scrub flatten "/me waves"
-# into the literal text "ACTION waves".
-_ACTION_RE = re.compile(r"^\x01ACTION\s+(.*)\x01$", re.DOTALL)
-
-# Characters that may sit between a bot-nick address and the rest of the
-# line.
-_ADDRESS_SEPARATORS = " \t,:;"
-_NICK_TOKEN_RE = re.compile(r"[^\s,;:]+")
-# Sentence punctuation that may follow the nick: "vibebot? you there".
-_NICK_PUNCTUATION = "?.!"
 
 # Selector name for a status page in statusPageUrls. ASCII-only, so plain
 # .lower() is sufficient for case-insensitive uniqueness.
@@ -193,19 +172,10 @@ _REQUEST_CONTEXT_CAPABILITIES = frozenset(
 # The labels live in service.py, whose history strips must leave them alone.
 _REMINDER_MUTATION_TOOLS = frozenset(REMINDER_MUTATION_CONTEXT_NOTES)
 
-_FULL_ANSWER_LABEL = "Full answer"
-
 # Entry routes for "just talk" ambient messages (nick-addressed text and bare
 # `vibebot foo`), as opposed to explicit commands. Sticky @rp roleplay (Slice 3)
 # promotes only these to roleplay turns — explicit @ask / @rp stay as-is.
 _AMBIENT_ENTRY_ROUTES = frozenset({"addressed", "invalid_command"})
-
-# Drop a second identical addressed message to the same channel within this many
-# seconds. Kills relay echoes (LarryBot re-injecting a "vibebot …" line) and any
-# double entry-point that would otherwise spawn a duplicate answer — or, worse, a
-# duplicate illustrated story. Short enough that a user genuinely re-asking after
-# a beat is not blocked.
-_DISPATCH_DEDUP_WINDOW = 12.0
 
 # How many of the bot's own msgids to remember for +draft/reply addressing.
 # A busy channel sees a few hundred bot lines a day; replies to anything
@@ -284,12 +254,6 @@ _LOG_LEVEL = logging.INFO
 # Simultaneous outbound LLM calls, across the command path and background work.
 _MAX_CONCURRENT_LLM_CALLS = 16
 _HELP_URL = "https://rdrake.github.io/vibebot/"
-
-# Replies that wrap to at most this many IRC lines go inline as one IRCv3
-# draft/multiline batch; longer ones get a teaser of at most
-# _LONG_REPLY_TEASER_MAX_CHARS plus a link to the full answer.
-_MULTILINE_MAX_LINES = 3
-_LONG_REPLY_TEASER_MAX_CHARS = 220
 
 # @draw only passes conversation context when the conversation's last activity
 # is this recent, so a draw is grounded in the discussion it follows and not in
@@ -1074,10 +1038,9 @@ class LLM(callbacks.Plugin):
 
         # Recent addressed dispatches for duplicate suppression:
         # (channel, normalized-text) -> last-seen epoch. Drops relay echoes and
-        # double entry-points within _DISPATCH_DEDUP_WINDOW (see
-        # _is_duplicate_dispatch). In-memory; lost on reload, by design.
-        self._recent_dispatch: dict[tuple[str, str], float] = {}
-        self._recent_dispatch_lock = threading.Lock()
+        # double entry-points close together (see
+        # addressing.RecentLines).
+        self._recent_dispatches = addressing.RecentLines()
 
         # Sticky @rp roleplay sessions: (channel, account-or-nick) -> expiry epoch
         # (inf = never auto-expire). While present+unexpired, the ambient path
@@ -1097,8 +1060,8 @@ class LLM(callbacks.Plugin):
         self._ctcp_tz_lock = threading.Lock()
         self._ctcp_tz_waiters: dict[str, tuple[threading.Event, list[str]]] = {}
 
-        # Serializes worker-thread irc.queueMsg calls (see _safe_queue).
-        self._irc_send_lock = threading.Lock()
+        # Every send from a worker thread goes through this.
+        self.delivery = delivery.Delivery(self)
         # One TOKEN GENERATE in flight: replies carry no id, and ircquery would
         # hand one single-use token to every caller waiting on the same key.
         self._filehost_token_lock = threading.Lock()
@@ -1193,7 +1156,7 @@ class LLM(callbacks.Plugin):
             self._llm_executor.drain(timeout=2.0)
 
         # Stop the shared +typing keepalive thread. It cannot send
-        # +typing=done on the way out — _safe_queue drops sends once shutdown
+        # +typing=done on the way out — Delivery.queue drops sends once shutdown
         # has begun — and it does not need to: clients expire the state.
         if hasattr(self, "llm_service"):
             self.llm_service.typing.stop()
@@ -1694,7 +1657,7 @@ class LLM(callbacks.Plugin):
         irc_conn = self._irc_for_channel(channel)
         if irc_conn is None:
             return False
-        return self._safe_queue(irc_conn, self._safe_privmsg(channel, line))
+        return self.delivery.queue(irc_conn, delivery.privmsg(channel, line))
 
     def _status_fetch_snapshot(
         self,
@@ -2248,7 +2211,7 @@ class LLM(callbacks.Plugin):
                     text = rewrite
 
             safe = self.llm_service.sanitize_output(text)
-            safe = self._collapse_for_irc(safe) or safe
+            safe = delivery.collapse_lines(safe) or safe
             if len(safe) > self._STATUS_ANNOUNCE_MAX_LEN:
                 safe = safe[: self._STATUS_ANNOUNCE_MAX_LEN].rsplit(" ", 1)[0]
             if not safe:
@@ -2259,7 +2222,7 @@ class LLM(callbacks.Plugin):
                 continue
 
             for channel, irc_conn in deliverable:
-                if self._safe_queue(irc_conn, self._safe_privmsg(channel, safe)):
+                if self.delivery.queue(irc_conn, delivery.privmsg(channel, safe)):
                     delivered = True
         return delivered
 
@@ -2536,16 +2499,11 @@ class LLM(callbacks.Plugin):
 
         text = msg.args[1]
         # A CTCP ACTION is scrubbed inside its frame: the \x01 delimiters sit
-        # in _CTRL_CHAR_RE's range, and stripping them would turn "/me waves"
+        # in the range scrub() removes, and stripping them would turn "/me waves"
         # into a plain message reading "ACTION waves".
-        action_body = self._action_payload(msg)
+        action_body = addressing.action_payload(msg)
         raw = text if action_body is None else action_body
-        cleaned = _CTRL_CHAR_RE.sub("", raw)
-
-        # Escape unbalanced brackets that would crash the tokenizer
-        if cleaned.count("[") != cleaned.count("]"):
-            cleaned = cleaned.replace("[", "\uff3b").replace("]", "\uff3d")
-
+        cleaned = addressing.scrub(raw)
         if cleaned != raw:
             rewritten = cleaned if action_body is None else f"\x01ACTION {cleaned}\x01"
             msg = ircmsgs.IrcMsg(msg=msg, args=(msg.args[0], rewritten))
@@ -2604,7 +2562,7 @@ class LLM(callbacks.Plugin):
         # An ACTION carries its text inside a \x01ACTION … \x01 frame. Unwrap
         # it so "/me prods vibebot" is matched and stored as prose, and so a
         # leading command char inside an action stays prose too.
-        action_body = self._action_payload(msg)
+        action_body = addressing.action_payload(msg)
         if action_body is not None:
             text = action_body
             if not text:
@@ -2617,7 +2575,7 @@ class LLM(callbacks.Plugin):
 
         target = msg.args[0]
         is_pm = ircutils.nickEqual(target, irc.nick)
-        addressed_text = text.strip() if is_pm else self._strip_nick_address(irc.nick, text)
+        addressed_text = text.strip() if is_pm else addressing.strip_nick_address(irc.nick, text)
         if (
             not addressed_text
             and not is_pm
@@ -2626,8 +2584,8 @@ class LLM(callbacks.Plugin):
                 or self.registryValue("nickInMiddle", msg.channel, irc.network)
             )
         ):
-            addressed_text = self._strip_nick_mention(
-                self._addressing_nicks(irc, msg.channel), text
+            addressed_text = addressing.strip_nick_mention(
+                addressing.bot_nicks(irc, msg.channel), text
             )
         # A bot replying to one of our lines is not talking to us: Ender
         # answers every link with a reply carrying its title.
@@ -2642,7 +2600,7 @@ class LLM(callbacks.Plugin):
         if addressed_text:
             if action_body is not None:
                 # Keep the action framing the model already speaks: the
-                # "* Nick does something" form _extract_action emits.
+                # "* Nick does something" form extract_action reads.
                 addressed_text = f"* {msg.nick} {addressed_text}"
             self._route_addressed_to_assistant(irc, msg, addressed_text)
             return
@@ -2934,7 +2892,7 @@ class LLM(callbacks.Plugin):
         """Send ``lines`` and wait for the rows a ``(kind, target)`` collects."""
 
         def send() -> None:
-            with self._irc_send_lock:
+            with self.delivery.send_lock:
                 for line in lines:
                     irc.queueMsg(line)
 
@@ -3011,7 +2969,7 @@ class LLM(callbacks.Plugin):
         """Fetch (or reuse the cached) LIST for this network; None on silence."""
 
         def send() -> None:
-            with self._irc_send_lock:
+            with self.delivery.send_lock:
                 irc.queueMsg(ircmsgs.IrcMsg(command="LIST"))
 
         return self._irc_queries.list_channels(
@@ -3022,7 +2980,7 @@ class LLM(callbacks.Plugin):
         """Ask the server who is visible in ``channel``; None on silence."""
 
         def send() -> None:
-            with self._irc_send_lock:
+            with self.delivery.send_lock:
                 irc.queueMsg(ircmsgs.names(channel))
 
         return self._irc_queries.names(
@@ -3033,7 +2991,7 @@ class LLM(callbacks.Plugin):
         """Remote WHOIS (``WHOIS nick nick``) so idle/signon come back; None on silence."""
 
         def send() -> None:
-            with self._irc_send_lock:
+            with self.delivery.send_lock:
                 irc.queueMsg(ircmsgs.whois(nick, nick))
 
         return self._irc_queries.whois(
@@ -3331,7 +3289,7 @@ class LLM(callbacks.Plugin):
     ) -> None:
         """Match the inner _send closure semantics for reminder output.
 
-        Reminders bypass _send_long_reply, so collapse multi-line content
+        Reminders bypass Delivery.long_reply, so collapse multi-line content
         here (raw \\n in a PRIVMSG body causes Excess Flood disconnects
         on AfterNET) and pastebin anything longer than one wire line.
 
@@ -3346,8 +3304,8 @@ class LLM(callbacks.Plugin):
         if not reply_to:
             text = f"Reminder ({label}): {text}" if label else f"Reminder: {text}"
         safe_text = self.llm_service.sanitize_output(text)
-        line = self._format_delivery_line(nick, safe_text, target)
-        self._safe_queue(irc, self._safe_privmsg(target, line, reply_to))
+        line = self.delivery.unattended_line(nick, safe_text, target)
+        self.delivery.queue(irc, delivery.privmsg(target, line, reply_to))
 
     _AGENDA_WAKEUP_EVENT = "llm_agenda_wakeup"
 
@@ -3856,89 +3814,6 @@ class LLM(callbacks.Plugin):
 
         self._dispatch_addressed_async(irc, msg, text, preflight, entry_route="invalid_command")
 
-    @staticmethod
-    def _strip_nick_address(bot_nick: str, text: str) -> str | None:
-        """Return ``text`` with a bot-nick address removed, or None if unaddressed.
-
-        Matches Limnoria's nick-addressing rules at BOTH ends of the line:
-
-        - leading (``supybot.reply.whenAddressedBy.nick``) — ``vibebot: hi``,
-          ``vibebot, hi``, ``vibebot hi``, ``vibebot? hi`` all yield ``hi``.
-        - trailing (``supybot.reply.whenAddressedBy.nick.atEnd``) — ``hi,
-          vibebot``, ``prods vibebot``, ``what time is it vibebot?``. Sentence
-          punctuation after the nick is allowed; Limnoria's own matcher stops
-          at it.
-
-        An ``@`` in front of the nick is ignored, as in ``thoughts @vibebot``.
-        The nick must sit on a non-alnum boundary at both ends, so neither
-        ``vibebotter`` (leading) nor ``reboot`` for nick ``bot`` (trailing) is
-        an address. A mention with running text on both sides is
-        ``_strip_nick_mention``'s job, and a channel can switch that off.
-        """
-        stripped = text.strip()
-        if not stripped:
-            return None
-        nick_len = len(bot_nick)
-
-        lead = stripped.removeprefix("@")
-        if ircutils.strEqual(lead[:nick_len], bot_nick):
-            rest = lead[nick_len:].lstrip(_NICK_PUNCTUATION)
-            if not rest:
-                return None
-            if rest[0] in _ADDRESS_SEPARATORS:
-                return rest.lstrip(_ADDRESS_SEPARATORS).strip() or None
-
-        head = stripped.rstrip(_ADDRESS_SEPARATORS + _NICK_PUNCTUATION)
-        if not ircutils.strEqual(head[-nick_len:], bot_nick):
-            return None
-        rest = head[:-nick_len].removesuffix("@")
-        if not rest or rest[-1] not in _ADDRESS_SEPARATORS:
-            return None
-        return rest.rstrip(_ADDRESS_SEPARATORS).strip() or None
-
-    @staticmethod
-    def _strip_nick_mention(nicks: tuple[str, ...], text: str) -> str | None:
-        """Return ``text`` with a mid-line bot-nick token cut out, or ``None``.
-
-        ``can you, vibebot, help`` yields ``can you, help``: the separator
-        before the nick stays, the one after it goes. The nick must be a word
-        of its own between separators, with text on both sides; a leading
-        ``@`` and a trailing ``?``, ``.`` or ``!`` are ignored. Cut in place
-        rather than moved to the front, so ``/me asks vibebot for a beer``
-        keeps its subject.
-        """
-        for match in _NICK_TOKEN_RE.finditer(text):
-            start, end = match.span()
-            if not any(
-                ircutils.nickEqual(match.group(0).removeprefix("@").rstrip(_NICK_PUNCTUATION), n)
-                for n in nicks
-            ):
-                continue
-            before = text[:start].strip()
-            after = text[end:].lstrip(_ADDRESS_SEPARATORS).rstrip()
-            if before.strip(_ADDRESS_SEPARATORS) and after:
-                return f"{before} {after}"
-        return None
-
-    def _addressing_nicks(self, irc: callbacks.Irc, channel: str | None) -> tuple[str, ...]:
-        """The bot's nick plus the aliases in supybot.reply.whenAddressedBy.nicks."""
-        aliases = conf.supybot.reply.whenAddressedBy.nicks.getSpecific(
-            network=irc.network, channel=channel
-        )()
-        return (irc.nick, *aliases)
-
-    @staticmethod
-    def _action_payload(msg: IrcMsg) -> str | None:
-        """Return the text of a CTCP ACTION (``/me``) PRIVMSG, else ``None``.
-
-        Read straight off the wire text rather than via ``ircmsgs.unAction``,
-        which asserts ``isAction`` and then raises ``AttributeError`` on the
-        degenerate empty action ``\x01ACTION\x01``.
-        """
-        text = msg.args[1] if len(msg.args) > 1 else ""
-        match = _ACTION_RE.match(text)
-        return match.group(1) if match else None
-
     def _route_addressed_to_assistant(self, irc: callbacks.Irc, msg: IrcMsg, text: str) -> None:
         """Run preflight and dispatch addressed text through ``_ask_impl``."""
         if not ircdb.checkCapability(msg.prefix, "llm.ask"):
@@ -3955,23 +3830,6 @@ class LLM(callbacks.Plugin):
         if preflight.blocked:
             return
         self._dispatch_addressed_async(irc, msg, text, preflight, entry_route="addressed")
-
-    def _is_duplicate_dispatch(self, channel: str, text: str) -> bool:
-        """True if identical addressed text hit ``channel`` within the dedup
-        window — a relay echo (LarryBot re-injecting a "vibebot …" line) or a
-        double entry-point that would otherwise spawn a second answer, or a
-        second illustrated story. Records the sighting and prunes stale keys.
-        """
-        key = (channel or "", " ".join((text or "").split()).lower())
-        now = time.time()
-        with self._recent_dispatch_lock:
-            for k in [
-                k for k, ts in self._recent_dispatch.items() if now - ts > _DISPATCH_DEDUP_WINDOW
-            ]:
-                del self._recent_dispatch[k]
-            prev = self._recent_dispatch.get(key)
-            self._recent_dispatch[key] = now
-            return prev is not None and (now - prev) < _DISPATCH_DEDUP_WINDOW
 
     def _dispatch_addressed_async(
         self,
@@ -4019,7 +3877,7 @@ class LLM(callbacks.Plugin):
         # Suppress a duplicate of the same addressed line (relay echo / double
         # entry-point) before spending an LLM turn or spawning a second story.
         # Bucket by reply target: two people's PMs never share one.
-        if self._is_duplicate_dispatch(preflight.caller.reply_target, text):
+        if self._recent_dispatches.seen(preflight.caller.reply_target, text):
             return
 
         def _work() -> None:
@@ -4106,56 +3964,6 @@ class LLM(callbacks.Plugin):
         except KeyError, AttributeError:
             return nick
         return Identity(nick, account or None).key
-
-    def _extract_action(self, irc: callbacks.Irc, response: str) -> str | None:
-        """Return action text if *response* looks like an IRC action, else ``None``.
-
-        Recognises both ``/me does something`` and ``* BotNick does something``.
-        Embedded newlines are collapsed because IRC ACTION payloads are
-        single-line; sending a multi-line action would put raw ``\\n`` bytes on
-        the wire, which the server parses as separate commands and treats as
-        Excess Flood.
-        """
-        if response.startswith("/me ") and len(response) > 4:
-            return self._collapse_for_irc(response[4:]) or None
-        star_prefix = f"* {irc.nick} "
-        if response.startswith(star_prefix) and len(response) > len(star_prefix):
-            return self._collapse_for_irc(response[len(star_prefix) :]) or None
-        return None
-
-    @staticmethod
-    def _collapse_for_irc(text: str) -> str:
-        """Collapse multi-line text into a single IRC-safe line."""
-        return " | ".join(line for line in text.splitlines() if line.strip())
-
-    def _reply_mores_length(self, target: str | None, network: str | None = None) -> int:
-        """The wire-line budget (``supybot.reply.mores.length``), scoped.
-
-        Read the same way in three places — this delivery formatter, the
-        pending-completed-reply formatter, and the live long-reply path — and
-        the three copies had already drifted before this was extracted (one
-        was missing the exception guard the others had). ``getSpecific``
-        (underneath ``conf.get``) already treats a non-channel ``target``
-        (e.g. a PM nick) as no channel scope, so callers do not need to
-        pre-check with ``ircutils.isChannel`` themselves. ``network`` is
-        optional because the pending-delivery poller has no ``irc`` handle
-        to scope by; the live reply path does and passes it.
-
-        Falls back to the unscoped default on any registry error, and to
-        ``400`` when the registry value itself is unset — its default is
-        ``0``, which several tests rely on this method to paper over.
-        """
-        try:
-            return conf.get(conf.supybot.reply.mores.length, channel=target, network=network) or 400
-        except Exception:
-            # Swallowed on purpose (a scoped read must never break a reply),
-            # but logged: otherwise a genuinely broken registry value looks
-            # exactly like a bot that has never been configured.
-            self.log.warning(
-                "reply mores length: scoped read failed, falling back to the global value",
-                exc_info=True,
-            )
-            return conf.supybot.reply.mores.length() or 400
 
     def _build_irc_lookup_tool(self, irc: callbacks.Irc, channel: str = ""):
         """Build the per-request ``irc_lookup`` tool schema + handler.
@@ -4694,7 +4502,7 @@ class LLM(callbacks.Plugin):
                     )
                 )
             for msgid in burst:
-                self._safe_queue(
+                self.delivery.queue(
                     irc,
                     ircmsgs.IrcMsg(command="REDACT", args=(target, msgid, f"asked by {msg.nick}")),
                 )
@@ -4767,7 +4575,7 @@ class LLM(callbacks.Plugin):
                 if not self.db.delete_nick_watch(net, nick, requester):
                     return result({"error": f"you were not watching {nick}"})
                 if nick.lower() not in self.db.list_nick_watches(net):
-                    self._safe_queue(irc, ircmsgs.IrcMsg(command="MONITOR", args=("-", nick)))
+                    self.delivery.queue(irc, ircmsgs.IrcMsg(command="MONITOR", args=("-", nick)))
                 return result({"status": "ok", "message": f"stopped watching {nick}"})
             if action != "watch":
                 return result({"error": "action must be watch, cancel or list"})
@@ -4782,7 +4590,7 @@ class LLM(callbacks.Plugin):
                 return result({"error": got[1]})
             if status == "730":
                 if nick.lower() not in self.db.list_nick_watches(net):
-                    self._safe_queue(irc, ircmsgs.IrcMsg(command="MONITOR", args=("-", nick)))
+                    self.delivery.queue(irc, ircmsgs.IrcMsg(command="MONITOR", args=("-", nick)))
                 return result({"status": "ok", "online": True, "message": f"{nick} is online now"})
             # Offline (731), or the server stayed silent: watch either way.
             self.db.add_nick_watch(net, nick, requester, target)
@@ -4952,12 +4760,12 @@ class LLM(callbacks.Plugin):
                 self.log.info(
                     "notify_when_online: %s is on, telling %s in %s", nick, requester, target
                 )
-                self._safe_queue(
+                self.delivery.queue(
                     irc, ircmsgs.privmsg(target, f"{requester}: {nick} is online now.")
                 )
             # Every row is gone, lapsed ones too: nothing watches the nick, so
             # free its server slot (the list is capped; 734 means full).
-            self._safe_queue(irc, ircmsgs.IrcMsg(command="MONITOR", args=("-", nick)))
+            self.delivery.queue(irc, ircmsgs.IrcMsg(command="MONITOR", args=("-", nick)))
 
     do731 = do730  # RPL_MONOFFLINE
 
@@ -4982,7 +4790,7 @@ class LLM(callbacks.Plugin):
                 chunk.append(nick)
                 continue
             if chunk:
-                self._safe_queue(
+                self.delivery.queue(
                     irc, ircmsgs.IrcMsg(command="MONITOR", args=("+", ",".join(chunk)))
                 )
             chunk = [nick] if nick is not None else []
@@ -5161,395 +4969,6 @@ class LLM(callbacks.Plugin):
             parts.append(f"{call} [{status}]")
         return "[bridge: " + " ; ".join(parts) + "]"
 
-    @staticmethod
-    def _trim_long_reply_teaser(teaser: str, max_chars: int) -> str:
-        """Collapse and trim a teaser so the link reply stays on one line."""
-        teaser = " ".join(teaser.split()) or _FULL_ANSWER_LABEL
-        truncated = truncate_to_word_boundary(teaser, max_chars)
-        if truncated != teaser:
-            truncated = truncated.rstrip(" ,;:-")
-        if truncated:
-            return truncated
-        # The label is a fallback, not an exemption from the budget.
-        return _FULL_ANSWER_LABEL if max_chars <= 0 or len(_FULL_ANSWER_LABEL) <= max_chars else ""
-
-    @staticmethod
-    def _fallback_long_reply_teaser(text: str, max_chars: int) -> str:
-        """Return a deterministic one-line teaser when LLM summarization fails."""
-        teaser = next(
-            (line.strip() for line in text.splitlines() if line.strip()), _FULL_ANSWER_LABEL
-        )
-        teaser = teaser.lstrip("#").strip()
-        teaser = teaser.lstrip("-* ").strip()
-        return LLM._trim_long_reply_teaser(teaser, max_chars)
-
-    def _finish_irc_line(
-        self,
-        content: str,
-        *,
-        inline: str | None,
-        allowed: int,
-        teaser_fn: Callable[[str, int], str],
-        save_fn: Callable[[str], str | None],
-        nick_prefix: str = "",
-        teaser_cap: int | None = None,
-        save_failed_fallback: str | None = None,
-    ) -> str:
-        """Finish ``content`` as exactly one IRC wire-line string.
-
-        The single inline-vs-pastebin policy shared by the live reply path
-        (``_send_long_reply``) and unattended delivery
-        (``_format_delivery_line``): if ``inline`` fits one wire-line it is
-        returned as-is; otherwise ``content`` is saved via ``save_fn`` and replaced with ``nick_prefix`` + teaser + URL suffix.
-        Callers keep their own send mechanism and teaser strategy.
-
-        Args:
-            content: Full body to pastebin on overflow.
-            inline: One-line inline candidate, or None when the content may
-                never go inline (multi-line live replies pastebin
-                unconditionally rather than collapsing).
-            allowed: Wire-line budget (``supybot.reply.mores.length``).
-            teaser_fn: ``(content, max_chars) -> str`` producing the final,
-                already-trimmed teaser for the link line.
-            save_fn: ``(content) -> url | None`` pastebin hook.
-            nick_prefix: Optional lead such as ``"nick: "`` or the reply
-                icons, reserved out of the teaser budget and prepended to the
-                link line.
-            teaser_cap: Optional hard cap on teaser length
-                (``_LONG_REPLY_TEASER_MAX_CHARS``).
-            save_failed_fallback: Line to return when the save fails; None
-                sends the teaser alone rather than risking an oversized body.
-        """
-        if inline is not None and len(ircutils.wrap(inline, allowed) or [inline]) <= 1:
-            return inline
-        url = save_fn(content)
-        if not url and save_failed_fallback is not None:
-            return save_failed_fallback
-        suffix = f" - {_FULL_ANSWER_LABEL}: {url}" if url else ""
-        label_line = f"{nick_prefix}{_FULL_ANSWER_LABEL}: {url}"
-        # Bytes, because ``allowed`` is what ircutils.wrap measures above: a
-        # character budget let a CJK or emoji teaser run the line to three
-        # times the budget and the server cut the URL off the end. Whatever
-        # teaser_fn returns — an LLM summary included — is clipped to it.
-        # Proved for any teaser_fn in docs/formal/IrcLine.lean.
-        max_bytes = max(0, allowed - len(suffix.encode()) - len(nick_prefix.encode()))
-        max_chars = max_bytes if teaser_cap is None else min(teaser_cap, max_bytes)
-        if max_chars <= 0 and url:
-            return label_line
-        raw = teaser_fn(content, max_chars)
-        teaser = truncate_to_byte_budget(raw, max_bytes)
-        if teaser != raw:
-            teaser = teaser.rstrip(" ,;:-")
-        if not teaser and url:
-            return label_line
-        return f"{nick_prefix}{teaser}{suffix}"
-
-    def _format_delivery_line(self, nick: str, content: str, target: str | None = None) -> str:
-        """One-line delivery text for a fired reminder or scheduled task.
-
-        Shares ``_finish_irc_line`` with ``_send_long_reply``. Nobody is
-        waiting on the reply, so a deterministic (non-LLM) teaser is used.
-        Falls back to the inline/collapsed line when the save fails, so we
-        never emit a raw multi-line body (the outer ``_collapse_for_irc`` still
-        guards flood); the only residual risk is server-side truncation when the
-        HTTP save itself is unavailable.
-        """
-        inline = f"{nick}: {content}"
-        collapsed = self._collapse_for_irc(inline) or inline
-        # Channel-scoped like _send_long_reply (no irc handle here, so no
-        # network scope) — the global read gave channels with a custom mores
-        # length inconsistent inline-vs-pastebin decisions.
-        allowed = self._reply_mores_length(target)
-        return self._finish_irc_line(
-            content,
-            inline=collapsed,
-            allowed=allowed,
-            teaser_fn=self._fallback_long_reply_teaser,
-            save_fn=self.llm_service.save_markdown_to_http,
-            nick_prefix=f"{nick}: ",
-            save_failed_fallback=collapsed,
-        )
-
-    def _safe_queue(self, irc: callbacks.Irc, msg: IrcMsg) -> bool:
-        """Thread-safe wrapper around irc.queueMsg for worker-thread sends.
-
-        Limnoria's IrcMsgQueue.enqueue (irclib.py:245) mutates internal
-        state without an explicit lock and the dedup check is TOCTOU.
-        With the new executor pool, multiple workers may call queueMsg
-        concurrently — serialize them on the plugin side and short-circuit
-        cleanly when the plugin is shutting down.
-
-        Returns True if the message was queued, False if dropped due
-        to the plugin closing. Callers that mutate durable state on
-        successful send must check the return.
-        """
-        if self._llm_executor.closing:
-            self.log.debug(
-                "safe_queue dropped (closing) command=%s",
-                getattr(msg, "command", "?"),
-            )
-            return False
-        with self._irc_send_lock:
-            irc.queueMsg(msg)
-        return True
-
-    @staticmethod
-    def _safe_privmsg(target: str, text: str, reply_to: str | None = None) -> IrcMsg:
-        """Build a PRIVMSG whose body is neutralized against IRC injection.
-
-        ``reply_to`` is the msgid of the message being answered. Supplying it
-        attaches the IRCv3 ``+draft/reply`` tag, which is what makes a client
-        thread the line under the original request instead of dropping it into
-        the channel unattached. The chat path gets this free from
-        ``irc.reply``; a reminder has no ``msg`` to reply to, so the
-        msgid has to be carried from submission and re-attached here. Callers
-        must check ``message-tags`` is ACKed before passing it — a tag the
-        server never negotiated has no business on the wire.
-
-        Routes the body through Limnoria's ``ircutils.safeArgument`` (which
-        repr()s any string containing CR, LF, or NUL) so model- or
-        user-derived text cannot smuggle a second IRC command onto the wire.
-        This is the raw-queue counterpart to the ``safeArgument`` that
-        ``irc.reply`` applies on the chat-loop path: ``_safe_queue`` callers
-        construct ``ircmsgs.privmsg`` directly and would otherwise rely solely
-        on an ``IrcMsg.__init__`` assertion that disappears under ``python -O``.
-        Callers should still ``_collapse_for_irc`` multi-line bodies first so a
-        legitimate answer is split into a readable line rather than repr()'d.
-        """
-        out = ircmsgs.privmsg(target, ircutils.safeArgument(text))
-        if reply_to:
-            out = ircmsgs.IrcMsg(msg=out, server_tags={"+draft/reply": reply_to})
-        return out
-
-    def _safe_reply(
-        self,
-        irc: callbacks.Irc,
-        text: str,
-        *,
-        prefixNick: bool = False,  # noqa: N803  (mirrors irc.reply kwarg)
-    ) -> bool:
-        """Thread-safe wrapper around ``irc.reply`` for worker-thread sends.
-
-        ``irc.reply`` ultimately reaches the same ``IrcMsgQueue.enqueue`` as
-        ``irc.queueMsg``, so it must serialize on the same ``_irc_send_lock``:
-        ``ask``/``code``/``draw`` release Limnoria's command RLock via
-        ``_allow_concurrent`` and reply from concurrent worker threads.
-
-        Returns True if the reply was sent, False if dropped due to the
-        plugin closing.
-        """
-        if self._llm_executor.closing:
-            self.log.debug("safe_reply dropped (closing)")
-            return False
-        with self._irc_send_lock:
-            irc.reply(text, prefixNick=prefixNick)
-        return True
-
-    def _safe_error(
-        self,
-        irc: callbacks.Irc,
-        text: str,
-        *,
-        prefixNick: bool = False,  # noqa: N803  (mirrors irc.error kwarg)
-        Raise: bool = False,  # noqa: N803  (mirrors irc.error kwarg)
-    ) -> None:
-        """Thread-safe wrapper around ``irc.error`` for worker-thread sends.
-
-        ``irc.error`` ultimately reaches the same ``IrcMsgQueue.enqueue`` as
-        ``irc.queueMsg``, so it must serialize on the same ``_irc_send_lock``:
-        ``ask``/``code``/``draw`` release Limnoria's command RLock via
-        ``_allow_concurrent`` and error from concurrent worker threads.
-
-        The ``Raise`` kwarg preserves Limnoria flow-control semantics: if the
-        caller passes ``Raise=True`` the exception is re-raised after the lock
-        is released so Limnoria's command dispatcher still sees it.
-        """
-        if self._llm_executor.closing:
-            self.log.debug("safe_error dropped (closing)")
-            return
-        # Only NestedCommandsIrcProxy.error knows Raise; the ReplyIrcProxy an
-        # addressed (non-command) turn carries forwards every kwarg to
-        # _makeReply, which raises TypeError on it. Prod 2026-10-10: an empty
-        # Haiku reply crashed here and the user saw nothing at all.
-        extra = {"Raise": True} if Raise else {}
-        with self._irc_send_lock:
-            irc.error(text, prefixNick=prefixNick, **extra)
-
-    def _send_long_reply(
-        self,
-        irc: callbacks.Irc,
-        msg: IrcMsg,
-        text: str,
-        *,
-        prefixNick: bool = False,  # noqa: N803  (mirrors irc.reply kwarg)
-        style: str = "answer",
-        icons: str = "",
-    ) -> bool:
-        """Reply with ``text`` inline when it is short, pastebinning the rest.
-
-        Returns False when the line or batch could not be queued.
-
-        One wire-line goes out as-is. A reply that wraps to at most
-        ``_MULTILINE_MAX_LINES`` wire-lines goes out as a single draft/multiline
-        batch when the cap is negotiated — a click-through for two lines of
-        answer was the complaint. Anything longer is saved to the bot's HTTP
-        server and the channel receives a one-line teaser plus the URL. When
-        the save fails, we collapse to a single line ("teaser only") so we
-        never send a raw multi-line body.
-
-        ``icons`` lead every form the reply takes. The link line's teaser is a
-        fresh summary, so they ride there as a budgeted prefix rather than in
-        the text: glued onto ``text`` they reached only the paste.
-        """
-        target = msg.channel if msg.channel else msg.nick
-        lead = f"{icons} " if icons else ""
-        body = f"{lead}{text}"
-        allowed = self._reply_mores_length(target, network=irc.network)
-
-        logical_lines = [line for line in body.split("\n") if line.strip()]
-        # (wire text, is a wrap-continuation of the previous logical line)
-        chunks = [
-            (piece, i > 0)
-            for line in logical_lines
-            for i, piece in enumerate(ircutils.wrap(line, allowed) or [line])
-        ]
-        chunks = self._neutralise_wrapped_prefixes(chunks)
-        if 1 < len(chunks) <= _MULTILINE_MAX_LINES and self._multiline_negotiated(irc):
-            return self._send_multiline_batch(irc, msg, chunks, prefixNick=prefixNick)
-
-        # Without a batch, multi-line answers pastebin (never collapsed into
-        # one line); only a sole non-blank logical line may go inline, and
-        # _finish_irc_line still byte-wraps it against the wire budget.
-        inline = logical_lines[0] if len(logical_lines) == 1 else None
-        line = self._summarized_irc_line(
-            text, inline=inline, allowed=allowed, target=target, style=style, lead=lead
-        )
-        return self._safe_reply(irc, line, prefixNick=prefixNick)
-
-    def _neutralise_wrapped_prefixes(
-        self, chunks: list[tuple[str, bool]]
-    ) -> list[tuple[str, bool]]:
-        """Keep a wrap from starting a wire-line with a command prefix.
-
-        ``sanitize_output`` neutralises prefixes at the start of each logical
-        line, but ``ircutils.wrap`` can break a line just before a word such
-        as ``.kick``, and a client or bot without draft/multiline sees each
-        batch line as its own PRIVMSG. The space that wrap left at the end of
-        the previous piece moves to the front of this one, so a multiline
-        client still joins the pieces to the original text.
-        """
-        prefixes = tuple(self.registryValue("commandPrefixes") or ())
-        if not prefixes:
-            return chunks
-        out = list(chunks)
-        for i in range(1, len(out)):
-            piece, concat = out[i]
-            if not concat or not piece.startswith(prefixes):
-                continue
-            prev, prev_concat = out[i - 1]
-            if prev.endswith(" "):
-                out[i - 1] = (prev[:-1], prev_concat)
-            out[i] = (" " + piece, concat)
-        return out
-
-    def _summarized_irc_line(
-        self,
-        text: str,
-        *,
-        inline: str | None,
-        allowed: int,
-        target: str,
-        style: str,
-        lead: str = "",
-    ) -> str:
-        """``_finish_irc_line`` with an LLM-summary teaser, for live replies.
-
-        ``lead`` (the reply icons) leads both ``inline`` — callers put it there
-        — and the link line, where ``_finish_irc_line`` reserves its bytes. The
-        paste gets ``lead`` + ``text``; the summary sees ``text`` alone.
-        """
-        # One summary serves double duty: the page <title> (echoed by URL-title
-        # bots in-channel) and the inline IRC teaser. Computed lazily so the
-        # inline path never pays for the LLM call, and memoized so the title
-        # costs nothing extra over the teaser we already make.
-        summary_cache: list[str | None] = [None]
-
-        def _summary() -> str:
-            if summary_cache[0] is None:
-                summary_cache[0] = self.llm_service.summarize_for_irc(
-                    text, channel=target, max_chars=_LONG_REPLY_TEASER_MAX_CHARS
-                )
-            return summary_cache[0] or ""
-
-        return self._finish_irc_line(
-            f"{lead}{text}",
-            inline=inline,
-            allowed=allowed,
-            # From ``text``, not the paste body: the lead is already the prefix.
-            teaser_fn=lambda _t, mc: self._trim_long_reply_teaser(
-                _summary() or self._fallback_long_reply_teaser(text, mc), mc
-            ),
-            save_fn=lambda t: self.llm_service.save_markdown_to_http(
-                t, title=_summary(), style=style
-            ),
-            nick_prefix=lead,
-            teaser_cap=_LONG_REPLY_TEASER_MAX_CHARS,
-        )
-
-    @staticmethod
-    def _multiline_negotiated(irc: callbacks.Irc) -> bool:
-        """True when a draft/multiline batch may be sent on this connection."""
-        return bool(
-            conf.supybot.protocols.irc.experimentalExtensions()
-            and "draft/multiline" in irc.state.capabilities_ack
-        )
-
-    def _send_multiline_batch(
-        self,
-        irc: callbacks.Irc,
-        msg: IrcMsg,
-        chunks: list[tuple[str, bool]],
-        *,
-        prefixNick: bool = False,  # noqa: N803  (mirrors irc.reply kwarg)
-    ) -> bool:
-        """Send ``chunks`` as one draft/multiline batch addressed like irc.reply.
-
-        Each line is built by Limnoria's own ``_makeReply`` so the target,
-        PRIVMSG-vs-NOTICE choice (``withNoticeWhenPrivate``) and nick prefix
-        match a plain ``irc.reply``. Limnoria's ``queueMultilineBatches`` can't
-        be used: it takes one batch-wide ``concat`` flag, and the tag is only
-        valid on wrap-continuations — distinct lines must stay distinct.
-
-        The spec forbids client tags inside the batch, so the first line's
-        tags (``+draft/reply``) move to the opening BATCH. Callers keep the
-        batch far under the server's ``max-bytes``, so it is never split.
-        """
-        lines = [
-            callbacks._makeReply(irc, msg, text, prefixNick=prefixNick and i == 0)
-            for i, (text, _concat) in enumerate(chunks)
-        ]
-        name = ircutils.makeLabel()
-        batch = [
-            ircmsgs.IrcMsg(
-                command="BATCH",
-                args=("+" + name, "draft/multiline", lines[0].args[0]),
-                server_tags=dict(lines[0].server_tags),
-            )
-        ]
-        for i, (line, (_text, concat)) in enumerate(zip(lines, chunks, strict=True)):
-            line.server_tags = {"batch": name}
-            if concat and i > 0:
-                line.server_tags["draft/multiline-concat"] = None
-            batch.append(line)
-        batch.append(ircmsgs.IrcMsg(command="BATCH", args=("-" + name,)))
-
-        if self._llm_executor.closing:
-            self.log.debug("multiline batch dropped (closing)")
-            return False
-        with self._irc_send_lock:
-            irc.queueBatch(batch)
-        return True
-
     def _dispatch_assistant_reply(
         self,
         irc: callbacks.Irc,
@@ -5635,10 +5054,10 @@ class LLM(callbacks.Plugin):
             return response, False
 
         if not response or not response.strip():
-            self._safe_error(irc, _("The model returned an empty response. Please try again."))
+            self.delivery.error(irc, _("The model returned an empty response. Please try again."))
             return response, False
 
-        action_text = self._extract_action(irc, response)
+        action_text = delivery.extract_action(irc.nick, response)
         style = "story" if getattr(result, "was_verse", False) else "answer"
         icons = self._reply_icons(result)
         lead = f"{icons} " if icons else ""
@@ -5647,21 +5066,21 @@ class LLM(callbacks.Plugin):
             target = caller.reply_target
             # The CTCP wrapper rides inside the same line budget as the text.
             # Sent raw, an overlong /me was cut off by the server mid-sentence.
-            action_line = self._summarized_irc_line(
+            action_line = self.delivery.summarized_line(
                 action_text,
                 inline=f"{lead}{action_text}",
-                allowed=self._reply_mores_length(target, network=irc.network)
-                - len(_ACTION_WRAPPER),
+                allowed=self.delivery.line_budget(target, network=irc.network)
+                - len(delivery.ACTION_WRAPPER),
                 target=target,
                 style=style,
                 lead=lead,
             )
             action_text = f"{lead}{action_text}"
-            # safeArgument for the same reason as _safe_privmsg: this is a
+            # safeArgument for the same reason as delivery.privmsg: this is a
             # raw-queue send of model-derived text, and IrcMsg's own CR/LF/NUL
             # assertion vanishes under python -O. sanitize_output already
             # removed the CTCP delimiter that safeArgument does NOT cover.
-            if not self._safe_queue(
+            if not self.delivery.queue(
                 irc, ircmsgs.action(target, ircutils.safeArgument(action_line))
             ):
                 return response, False
@@ -5670,7 +5089,7 @@ class LLM(callbacks.Plugin):
         self.log.info("replying to %s/%s", channel, nick)
         # Verse scenes that overflow to a paste render with the storybook
         # parchment theme — they're stories, not Q&A answers.
-        if not self._send_long_reply(
+        if not self.delivery.long_reply(
             irc, msg, response, prefixNick=False, style=style, icons=icons
         ):
             return response, False
@@ -6239,17 +5658,17 @@ class LLM(callbacks.Plugin):
             )
 
         def _deliver(text: str) -> None:
-            collapsed = self._collapse_for_irc(text) or text
+            collapsed = delivery.collapse_lines(text) or text
             if not caller.is_private:
                 for irc_conn in world.ircs:
                     if channel in irc_conn.state.channels:
-                        self._safe_queue(irc_conn, self._safe_privmsg(channel, collapsed))
+                        self.delivery.queue(irc_conn, delivery.privmsg(channel, collapsed))
                         return
                 return
             # PM: the reply target is the requester's nick, never in
             # state.channels — deliver on the first available connection.
             for irc_conn in world.ircs:
-                if self._safe_queue(irc_conn, self._safe_privmsg(nick, collapsed)):
+                if self.delivery.queue(irc_conn, delivery.privmsg(nick, collapsed)):
                     return
 
         def _job(b: str) -> None:
@@ -6553,7 +5972,7 @@ class LLM(callbacks.Plugin):
         """
         caller = self._resolve_caller(irc, msg)
         if caller.identity.personal_key is None:
-            self._safe_error(irc, _("You must be identified to use this command."))
+            self.delivery.error(irc, _("You must be identified to use this command."))
             return None
         return caller
 
@@ -6590,7 +6009,7 @@ class LLM(callbacks.Plugin):
         """
         caller = self._resolve_caller(irc, msg)
         if require_account and caller.identity.personal_key is None:
-            self._safe_error(irc, _("You must be identified to use this command."))
+            self.delivery.error(irc, _("You must be identified to use this command."))
             self.db.log_usage(
                 caller.identity.raw_nick,
                 caller.reply_target,
@@ -6750,7 +6169,7 @@ class LLM(callbacks.Plugin):
             window,
         )
         if not silent and irc is not None:
-            self._safe_error(
+            self.delivery.error(
                 irc, _("Rate limit exceeded for %s. Try again in %ds.") % (command, window)
             )
             self.db.log_usage(
@@ -8715,7 +8134,7 @@ class LLM(callbacks.Plugin):
         )
         parsed = meme.parse_meme_request(text)
         if parsed is None:
-            self._safe_error(irc, _("Usage: @meme <template> | <caption> | <caption>"))
+            self.delivery.error(irc, _("Usage: @meme <template> | <caption> | <caption>"))
             return
         template_query, lines = parsed
 
@@ -8723,13 +8142,13 @@ class LLM(callbacks.Plugin):
         if head.lower() == "list" and not lines:
             catalog = self._meme_catalog()
             if catalog is None:
-                self._safe_error(irc, _("Meme templates are unavailable right now."))
+                self.delivery.error(irc, _("Meme templates are unavailable right now."))
                 return
             picks = catalog.suggest(word, limit=10) if word.strip() else catalog.templates[:10]
             if word.strip():
                 picks = [t for t in picks if meme.matches(t, word)] or picks
             if not picks:
-                self._safe_reply(
+                self.delivery.reply(
                     irc,
                     _(
                         "No template matches '%s' (%d in all). Paste an image URL as the "
@@ -8739,7 +8158,7 @@ class LLM(callbacks.Plugin):
                 )
                 return
             listing = "; ".join(meme.describe_short(t) for t in picks)
-            self._safe_reply(irc, _("Templates: %s — %d in all.") % (listing, len(catalog)))
+            self.delivery.reply(irc, _("Templates: %s — %d in all.") % (listing, len(catalog)))
             return
 
         pf = self._run_preflight(irc, msg, text, "meme", require_account=True)
@@ -8766,9 +8185,9 @@ class LLM(callbacks.Plugin):
             if stop_typing:
                 stop_typing()
         if hosted is None:
-            self._safe_error(irc, error)
+            self.delivery.error(irc, error)
             return
-        self._safe_reply(irc, hosted)
+        self.delivery.reply(irc, hosted)
 
     def _meme_grounding(self, pf: PreflightResult, text: str) -> str | None:
         """Canon block + subject dossier for the picker, or None.
@@ -8831,9 +8250,11 @@ class LLM(callbacks.Plugin):
         rows = self._query_channels(irc)
         if rows is None:
             err = self._irc_queries.last_error(self._network_of(irc), "LIST")
-            self._safe_error(irc, err or self._IRC_QUERY_SILENT)
+            self.delivery.error(irc, err or self._IRC_QUERY_SILENT)
             return
-        self._safe_reply(irc, ircquery.format_channels(rows, pattern=pattern, min_users=min_users))
+        self.delivery.reply(
+            irc, ircquery.format_channels(rows, pattern=pattern, min_users=min_users)
+        )
 
     channels = wrap(channels, [getopts({"min": "positiveInt"}), optional("something")])
 
@@ -8851,13 +8272,13 @@ class LLM(callbacks.Plugin):
             (self._network_of(irc), channel.lower())
         )
         if served is None:
-            self._safe_reply(
+            self.delivery.reply(
                 irc,
                 _("No reply in %s since the bot started. Set to: %s.") % (channel, configured),
             )
             return
         name, at = served
-        self._safe_reply(
+        self.delivery.reply(
             irc,
             _("Last reply in %s: %s, %s ago. Set to: %s.")
             % (channel, name, _format_ago(time.time() - at), configured),
@@ -8884,18 +8305,18 @@ class LLM(callbacks.Plugin):
         if not text:
             ok, value = self._bot_avatar_request(irc, "GET", _BOT_AVATAR_KEY)
             if not ok:
-                self._safe_error(irc, _("Could not read my avatar: %s") % value)
+                self.delivery.error(irc, _("Could not read my avatar: %s") % value)
             elif value is None:
-                self._safe_reply(irc, _("I have no avatar set."))
+                self.delivery.reply(irc, _("I have no avatar set."))
             else:
-                self._safe_reply(irc, _("My avatar is %s") % value)
+                self.delivery.reply(irc, _("My avatar is %s") % value)
             return
         url = None if text.lower() == "clear" else text
         ok, message = self._set_bot_avatar(irc, url)
         if ok:
-            self._safe_reply(irc, message[0].upper() + message[1:] + ".")
+            self.delivery.reply(irc, message[0].upper() + message[1:] + ".")
         else:
-            self._safe_error(irc, message[0].upper() + message[1:] + ".")
+            self.delivery.error(irc, message[0].upper() + message[1:] + ".")
 
     botavatar = wrap(botavatar, [("checkCapability", "owner"), optional("text")])
 
@@ -8916,16 +8337,16 @@ class LLM(callbacks.Plugin):
             return
         target = channel or msg.channel
         if not target or not ircutils.isChannel(target):
-            self._safe_error(irc, _("Give a channel name, like #chan."))
+            self.delivery.error(irc, _("Give a channel name, like #chan."))
             return
         result = self._query_names(irc, target)
         if result is None:
-            self._safe_error(irc, self._IRC_QUERY_SILENT)
+            self.delivery.error(irc, self._IRC_QUERY_SILENT)
             return
         if result.error is not None:
-            self._safe_error(irc, f"{target}: {result.error}")
+            self.delivery.error(irc, f"{target}: {result.error}")
             return
-        self._safe_reply(irc, ircquery.format_names(target, result.nicks))
+        self.delivery.reply(irc, ircquery.format_names(target, result.nicks))
 
     names = wrap(names, [optional("something")])
 
@@ -8960,13 +8381,13 @@ class LLM(callbacks.Plugin):
 
         brief = (text or "").strip()
         if not brief:
-            self._safe_error(irc, _("Tell me what the story should be about."))
+            self.delivery.error(irc, _("Tell me what the story should be about."))
             return
 
         # Per-account cooldown (shared with verse_storybook), reserve-at-start.
         cooldown = int(self.registryValue("verseStorybookCooldownSeconds", channel) or 0)
         if self._storybook_cooldown_active(caller.identity.account, cooldown):
-            self._safe_error(irc, _("Storybook cooldown is active — try again in a bit."))
+            self.delivery.error(irc, _("Storybook cooldown is active — try again in a bit."))
             return
 
         # Fire-and-return: the page is rendered + posted asynchronously, so the
@@ -9895,7 +9316,7 @@ class LLM(callbacks.Plugin):
                 self._ctcp_tz_waiters[key] = waiter
         event, replies = waiter
         if owner:
-            self._safe_queue(irc, ircmsgs.privmsg(nick, "\x01TIME\x01"))
+            self.delivery.queue(irc, ircmsgs.privmsg(nick, "\x01TIME\x01"))
         event.wait(self._CTCP_TIME_TIMEOUT_SECONDS)
 
         offset = offset_from_ctcp_time(replies[0], datetime.now(UTC)) if replies else None
@@ -10056,7 +9477,7 @@ class LLM(callbacks.Plugin):
             self._ack(irc, msg, "⏰", result.message, prefixNick=True)
             return
         if result.question:
-            self._safe_reply(irc, result.message, prefixNick=True)
+            self.delivery.reply(irc, result.message, prefixNick=True)
             return
         log.info(
             "remind_set blocked nick=%s reason=%s",
@@ -10064,7 +9485,7 @@ class LLM(callbacks.Plugin):
             result.message,
         )
         self._react(irc, msg, "❌")
-        self._safe_error(irc, _(result.message))
+        self.delivery.error(irc, _(result.message))
 
     def _remind_set_for_assistant(
         self,

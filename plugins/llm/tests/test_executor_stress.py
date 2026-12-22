@@ -55,12 +55,12 @@ def test_cap_honored_under_burst() -> None:
         ex.shutdown()
 
 
-def test_safe_queue_serializes_under_load(plugin_env, mocker) -> None:
+def test_queue_serializes_under_load(plugin_env, mocker) -> None:
     plugin, _irc, _msg = plugin_env
     target = mocker.MagicMock()
 
     def call() -> None:
-        plugin._safe_queue(target, mocker.MagicMock())
+        plugin.delivery.queue(target, mocker.MagicMock())
 
     threads = [threading.Thread(target=call) for _ in range(50)]
     for t in threads:
@@ -85,7 +85,7 @@ def test_reload_drops_post_completion_writes(plugin_env, mocker) -> None:
         # Simulated tail-end behaviour gated by closing.
         if plugin._llm_executor.closing:
             return
-        plugin._safe_queue(irc, mocker.sentinel.msg)
+        plugin.delivery.queue(irc, mocker.sentinel.msg)
         plugin.db.log_usage("alice", "#chan", "ask", "model", 1, 1, 0.0)
 
     fut = plugin._llm_executor.submit("slow", slow_task)

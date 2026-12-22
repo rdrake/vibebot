@@ -9,7 +9,7 @@ and [elan](https://github.com/leanprover/elan) for Lean.
 |---|---|---|
 | `TypingHolds.tla` | `typing_holds.py` before the fix | `NoStuckActive` violated: the keepalive sends a snapshotted `active` after the last release's `done`, so the client shows typing after the reply |
 | `TypingHoldsSendLock.tla` | `typing_holds.py` as fixed | passes with 3 holders, including `WireMatches` (no send in flight ⇒ client state = refcount) and the liveness property `HeldHeals` |
-| `IrcLine.lean` | `_finish_irc_line`, pastebin branch | pre-fix: kernel-checked counterexamples (a 74-byte line for a 40-byte budget; an 11-char label for 2 chars of room). Fixed: `finishFixed_fits` proves the line fits `allowed` bytes for every teaser function, URL, and cap |
+| `IrcLine.lean` | `delivery.finish_line`, pastebin branch | pre-fix: kernel-checked counterexamples (a 74-byte line for a 40-byte budget; an 11-char label for 2 chars of room). Fixed: `finishFixed_fits` proves the line fits `allowed` bytes for every teaser function, URL, and cap |
 
 ## Limits
 
