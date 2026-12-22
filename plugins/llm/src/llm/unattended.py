@@ -21,6 +21,7 @@ if TYPE_CHECKING:
     from .context import ConversationContext
     from .memories import Memories
     from .persistence import LLMDatabase
+    from .rate_limits import RateLimits
     from .reminders import Reminders
     from .service import LLMService
     from .turn import AssistantResult
@@ -34,12 +35,12 @@ class TurnHost(Protocol):
     context: ConversationContext
     llm_service: LLMService
     reminders: Reminders
+    rate_limits: RateLimits
     _memories: Memories
 
     def registryValue(  # noqa: N802
         self, name: str, channel: str | None = None
     ) -> Any: ...
-    def _check_rate_limit(self, *args: Any, **kwargs: Any) -> bool: ...
     def _gather_history(self, caller: Caller) -> tuple[Any, Any]: ...
     def _draw_for_assistant(self, irc: Any, msg: Any, prompt: str, **kwargs: Any) -> Any: ...
     def _usage_status(self, result: AssistantResult, *, delivered: bool) -> tuple[str, str]: ...
@@ -50,28 +51,13 @@ class UnattendedTurns:
         self._host = host
 
     def rate_limited(self, *, account: str | None, nick: str, now: float) -> bool:
-        """Silent ask rate-limit PEEK for fires that bypass command preflight.
+        """Whether a fire's owner has used up their own ``@ask`` allowance.
 
-        ``silent=True`` suppresses the user-facing error and the
-        ``rate_limited`` usage row — callers deliver their own skip notice.
-        ``record=False`` means the fire is skipped when the user has maxed
-        their own interactive use but never consumes an interactive slot
-        itself. Shared by reminder action fires and scheduled LLM tasks.
+        The fire is skipped then, with a notice from the caller, but it never
+        spends that allowance itself.
         """
-        rl_account = account if account else nick
-        rl_tier = "registered" if account else "unregistered"
-        return self._host._check_rate_limit(
-            None,
-            "ask",
-            rl_account,
-            "",
-            "",
-            "",
-            tier=rl_tier,
-            silent=True,
-            record=False,
-            now=now,
-        )
+        tier = "registered" if account else "unregistered"
+        return self._host.rate_limits.is_over("ask", account or nick, tier, now=now)
 
     def run(
         self,

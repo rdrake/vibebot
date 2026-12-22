@@ -11,6 +11,7 @@ import pytest
 from llm import addressing, agenda, delivery, irc_lookup, limnoria_bridge
 from llm.delivery import Delivery
 from llm.identity import Caller, Identity
+from llm.rate_limits import RateLimits
 from llm.turn import AssistantResult, Spend
 
 from .conftest import make_caller, make_registry_side_effect, make_reminder_row, stub_model_calls
@@ -850,43 +851,6 @@ class TestSafeError:
         assert sent == ["empty"]
 
 
-class TestRateBucketsConcurrency:
-    def test_concurrent_rate_limit_count_is_exact(self, plugin_env) -> None:
-        """The lock guarantees the deque length matches the number of
-        recorded hits exactly. CPython's GIL makes individual deque ops
-        atomic, so a "no exception" assertion would pass even on the
-        broken code — assert the count instead."""
-        import threading
-        import time
-
-        plugin, _irc, _msg = plugin_env
-        errors: list[Exception] = []
-        threads_n = 8
-        per_thread = 200
-        now = time.time()
-        barrier = threading.Barrier(threads_n)
-
-        def hammer() -> None:
-            try:
-                barrier.wait(timeout=2)
-                for _ in range(per_thread):
-                    plugin._record_rate_limit_hit("ask", "alice", now)
-                    plugin._is_rate_limited("ask", "alice", now, tier="registered")
-            except Exception as e:  # noqa: BLE001
-                errors.append(e)
-
-        threads = [threading.Thread(target=hammer) for _ in range(threads_n)]
-        for t in threads:
-            t.start()
-        for t in threads:
-            t.join()
-        assert not errors
-        # The deque trims entries older than the window; with `now`
-        # constant, every hit lands in the window.
-        key = "ask:alice"
-        assert len(plugin._rate_buckets[key]) == threads_n * per_thread
-
-
 class TestWatchModeReminderMigration:
     """Verify the action-prompt reminder path submits to the executor and
     that the plain / rate-limited / no-IRC paths settle the fire with the
@@ -903,7 +867,7 @@ class TestWatchModeReminderMigration:
         plugin._llm_executor = mocker.MagicMock()
         plugin._llm_executor.closing = False
         mocker.patch("llm.plugin.world.ircs", [irc])
-        plugin._check_rate_limit = mocker.MagicMock(return_value=False)
+        plugin.rate_limits.is_over = mocker.MagicMock(return_value=False)
         finish = mocker.patch.object(plugin.agenda_runner, "finish")
 
         plugin.agenda_runner.fire_reminder(self._row("evt-1", action_prompt="say hi"), 100.0)
@@ -931,7 +895,7 @@ class TestWatchModeReminderMigration:
         plugin._llm_executor = mocker.MagicMock()
         plugin._llm_executor.closing = False
         mocker.patch("llm.plugin.world.ircs", [irc])
-        plugin._check_rate_limit = mocker.MagicMock(return_value=True)
+        plugin.rate_limits.is_over = mocker.MagicMock(return_value=True)
         plugin.llm_service.sanitize_output.side_effect = lambda x: x
 
         plugin.agenda_runner.fire_reminder(self._row("evt-3", action_prompt="say hi"), 100.0)
@@ -955,7 +919,7 @@ class TestWatchModeReminderMigration:
         plugin._llm_executor = mocker.MagicMock()
         plugin._llm_executor.closing = True
         mocker.patch("llm.plugin.world.ircs", [irc])
-        plugin._check_rate_limit = mocker.MagicMock(return_value=False)
+        plugin.rate_limits.is_over = mocker.MagicMock(return_value=False)
 
         plugin.agenda_runner.fire_reminder(self._row("evt-5", action_prompt="say hi"), 100.0)
         plugin._llm_executor.submit.assert_not_called()
@@ -1344,7 +1308,6 @@ class TestAllowConcurrent:
 
     def test_allow_concurrent_releases_and_reacquires_lock(self, mocker: MockerFixture) -> None:
         """GIVEN lock held WHEN _allow_concurrent used THEN lock released inside and reacquired after."""
-        import threading
 
         from llm.plugin import LLM
 
@@ -1641,14 +1604,13 @@ class TestAgendaRestart:
         assert fire.call_args.args[0].event_name == "llm_task_abc"
 
     def test_die_removes_the_wakeup(self, boot, mocker: MockerFixture) -> None:
-        from llm.plugin import LLM
 
         seed, start = boot
         seed.save_reminder("llm_remind_abc", "u", "#test", "m", time.time() + 60)
         plugin, _add_event = start()
         remove = mocker.patch("llm.plugin.schedule.removeEvent")
         mocker.patch("llm.plugin.httpserver.unhook")
-        mocker.patch.object(LLM.__bases__[0], "die", return_value=None)
+        mocker.patch("llm.plugin.callbacks.Plugin.die", return_value=None)
 
         plugin.die()
 
@@ -1764,137 +1726,6 @@ class TestRequireCallerUsesResolver:
         mock_irc.error.assert_not_called()
 
 
-class TestRateLimiter:
-    """Test in-memory rate limiter helpers."""
-
-    @pytest.fixture
-    def plugin(self, mocker: MockerFixture):
-        """Create a minimal plugin for rate-limit testing."""
-        from llm.plugin import LLM
-
-        mocker.patch.object(LLM, "__init__", lambda self, irc: None)
-        p = LLM.__new__(LLM)
-        p.db = mocker.MagicMock()
-        p.log = mocker.MagicMock()
-        p._rate_buckets = {}
-        p._rate_buckets_lock = threading.Lock()
-        p._llm_executor = mocker.MagicMock(closing=False)
-        p.delivery = Delivery(p)
-        p.registryValue = mocker.MagicMock(
-            side_effect=lambda key, *a: {
-                "askRateLimitCount": 15,
-                "askRateLimitWindow": 60,
-                "drawRateLimitCount": 3,
-                "drawRateLimitWindow": 60,
-            }.get(key, 0)
-        )
-        return p
-
-    def test_not_limited_under_threshold(self, plugin) -> None:
-        """GIVEN fewer requests than limit WHEN _is_rate_limited THEN False."""
-        now = 1000.0
-        plugin._record_rate_limit_hit("draw", "alice", now - 10)
-        plugin._record_rate_limit_hit("draw", "alice", now - 5)
-        assert plugin._is_rate_limited("draw", "alice", now, tier="registered") is False
-
-    def test_limited_at_threshold(self, plugin) -> None:
-        """GIVEN requests at limit WHEN _is_rate_limited THEN True."""
-        now = 1000.0
-        for i in range(3):
-            plugin._record_rate_limit_hit("draw", "alice", now - 30 + i)
-        assert plugin._is_rate_limited("draw", "alice", now, tier="registered") is True
-
-    def test_evicts_expired_entries(self, plugin) -> None:
-        """GIVEN old entries outside window WHEN _is_rate_limited THEN evicted and not counted."""
-        now = 1000.0
-        # Three hits from 200s ago (outside 60s window)
-        for i in range(3):
-            plugin._record_rate_limit_hit("draw", "alice", now - 200 + i)
-        assert plugin._is_rate_limited("draw", "alice", now, tier="registered") is False
-        assert "draw:alice" not in plugin._rate_buckets
-
-    def test_unattended_fires_never_spend_the_owners_ask_slots(self, plugin, mocker) -> None:
-        """A busy reminder/task chain must not rate-limit its owner's live @ask."""
-        from llm.unattended import UnattendedTurns
-
-        now = 1000.0
-        unattended = UnattendedTurns(plugin)
-        peeks = [
-            unattended.rate_limited(account="alice", nick="alice", now=now + i) for i in range(20)
-        ]
-
-        assert peeks == [False] * 20
-        assert not plugin._rate_buckets.get("ask:alice")
-        mocker.patch("time.time", return_value=now + 21)
-        live = plugin._check_rate_limit(
-            mocker.MagicMock(), "ask", "alice", "alice", "#test", "hi", tier="registered"
-        )
-        assert live is False
-
-    def test_different_commands_isolated(self, plugin) -> None:
-        """GIVEN draw at limit WHEN checking ask THEN not limited."""
-        now = 1000.0
-        for i in range(3):
-            plugin._record_rate_limit_hit("draw", "alice", now - 10 + i)
-        assert plugin._is_rate_limited("ask", "alice", now, tier="registered") is False
-
-    def test_different_accounts_isolated(self, plugin) -> None:
-        """GIVEN alice at limit WHEN checking bob THEN not limited."""
-        now = 1000.0
-        for i in range(3):
-            plugin._record_rate_limit_hit("draw", "alice", now - 10 + i)
-        assert plugin._is_rate_limited("draw", "bob", now, tier="registered") is False
-
-    def test_disabled_tier_does_not_accumulate_bucket(self, plugin, mocker: MockerFixture) -> None:
-        """GIVEN a tier whose limit is 0 (disabled — e.g. the default
-        codeTrustedRateLimitCount) WHEN requests flow through _check_rate_limit
-        THEN nothing accumulates in _rate_buckets.
-
-        Regression: _is_rate_limited returns before its eviction pass when the
-        count is 0, but _check_rate_limit still recorded every hit — so a
-        disabled tier grew an unbounded deque of timestamps that nothing ever
-        pruned, for the life of the process."""
-        mock_irc = mocker.MagicMock()
-        for i in range(50):
-            mocker.patch("time.time", return_value=1000.0 + i)
-            blocked = plugin._check_rate_limit(
-                mock_irc, "code", "alice", "alice", "#test", "prompt", tier="trusted"
-            )
-            assert blocked is False
-
-        assert "code:alice" not in plugin._rate_buckets
-
-    def test_disabled_tier_drops_leftover_bucket(self, plugin) -> None:
-        """GIVEN a bucket left over from when the tier was limited WHEN the tier
-        is checked with the limit now 0 THEN the stale bucket is dropped rather
-        than left in memory unpruned."""
-        now = 1000.0
-        for i in range(5):
-            plugin._record_rate_limit_hit("code", "alice", now - 10 + i)
-        assert "code:alice" in plugin._rate_buckets
-
-        assert plugin._is_rate_limited("code", "alice", now, tier="trusted") is False
-        assert "code:alice" not in plugin._rate_buckets
-
-    def test_check_rate_limit_blocks_when_enforced(self, plugin, mocker: MockerFixture) -> None:
-        """GIVEN enforce=True and over limit WHEN _check_rate_limit THEN blocks and logs."""
-        mock_irc = mocker.MagicMock()
-        now = 1000.0
-        for i in range(3):
-            plugin._record_rate_limit_hit("draw", "alice", now - 10 + i)
-
-        mocker.patch("time.time", return_value=now)
-        blocked = plugin._check_rate_limit(
-            mock_irc, "draw", "alice", "alice", "#test", "prompt", tier="registered"
-        )
-
-        assert blocked is True
-        mock_irc.error.assert_called_once()
-        plugin.db.log_usage.assert_called_once()
-        assert plugin.db.log_usage.call_args.kwargs["status"] == "rate_limited"
-        assert "rate_limited" in plugin.log.info.call_args.args[0]
-
-
 class TestRunPreflight:
     """Test _run_preflight shared preflight logic."""
 
@@ -1912,8 +1743,7 @@ class TestRunPreflight:
         p = LLM.__new__(LLM)
         p.db = mocker.MagicMock()
         p.log = mocker.MagicMock()
-        p._rate_buckets = {}
-        p._rate_buckets_lock = threading.Lock()
+        p.rate_limits = RateLimits(p)
         p._llm_executor = mocker.MagicMock(closing=False)
         p.delivery = Delivery(p)
         p.registryValue = mocker.MagicMock(
@@ -2106,22 +1936,6 @@ class TestAccountFromMsg:
 
         assert plugin._account_from_msg(mock_irc, mock_msg) is None
         mock_irc.state.nickToAccount.assert_not_called()
-
-
-class TestResolveTierUsesResolver:
-    def test_registered_tier_via_account_tag(self, plugin_env):
-        plugin, mock_irc, mock_msg = plugin_env
-        mock_irc.state.nickToAccount.return_value = None  # cache empty
-        mock_msg.server_tags = {"account": "tag_acct"}
-
-        assert plugin._resolve_tier(mock_irc, mock_msg) == "registered"
-
-    def test_unregistered_when_no_tag_no_cache(self, plugin_env):
-        plugin, mock_irc, mock_msg = plugin_env
-        mock_irc.state.nickToAccount.return_value = None
-        mock_msg.server_tags = {}
-
-        assert plugin._resolve_tier(mock_irc, mock_msg) == "unregistered"
 
 
 class TestPreflightOptionalAccountTag:

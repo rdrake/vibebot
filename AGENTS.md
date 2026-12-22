@@ -76,6 +76,10 @@ For `plugins/llm/src/llm/`:
 - `message_tools.py`: the `react` and `delete_last_reply` tools
 - `sign_on_watch.py`: `SignOnWatches` — the `notify_when_online` tool and the MONITOR replies behind it
 - `bot_avatar.py`: `BotAvatar` — the bot's own profile picture, for `@botavatar` and the `set_bot_avatar` tool
+- `server_replies.py`: `ServerReplies` — the plugin's `doNNN` handlers, each passing a server reply to the feature waiting for it
+- `file_host.py`: `FileHost` — where the network's file host is, and single-use tokens to upload to it
+- `rate_limits.py`: `RateLimits` — who may use a command how often, by tier
+- `bot_guard.py`: `BotGuard` — recognises other bots and stops answering one after a few replies in a row
 - `reminders.py`: `Reminders` — sets, lists, amends and cancels reminders for `@remind` and the reminder tools
 - `agenda_runner.py`: `AgendaRunner` — the one scheduler wakeup; fires what `agenda.py` says is due and settles it
 - `scheduled_tasks.py`: `ScheduledTasks` — an `@ask` that runs later: sets, lists, cancels and fires them

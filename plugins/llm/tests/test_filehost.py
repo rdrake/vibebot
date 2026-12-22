@@ -52,17 +52,17 @@ class TestTokenFromTheServer:
             plugin.doToken(irc, _token_reply("a.b.c"))
 
         irc.queueMsg.side_effect = reply
-        assert plugin.filehost_token(ENDPOINT) == "a.b.c"
+        assert plugin.file_host.token(ENDPOINT) == "a.b.c"
 
     def test_a_refusal_ends_the_wait_and_logs_the_reason(self, env, mocker: MockerFixture) -> None:
         plugin, irc = env
-        log = mocker.patch.object(plugin, "log")
+        log = mocker.patch.object(plugin.file_host, "_log")
         mocker.patch("llm.irc_lookup.QUERY_TIMEOUT", 30)
         irc.queueMsg.side_effect = lambda _m: plugin.doFail(
             irc, ircmsgs.IrcMsg(command="FAIL", args=("TOKEN", "ACCOUNT_REQUIRED", "Log in"))
         )
 
-        assert plugin.filehost_token(ENDPOINT) is None
+        assert plugin.file_host.token(ENDPOINT) is None
         assert log.warning.call_args[0][1] == "ACCOUNT_REQUIRED: Log in"
 
     def test_another_commands_failure_is_not_a_refusal(self, env, mocker: MockerFixture) -> None:
@@ -74,7 +74,7 @@ class TestTokenFromTheServer:
             plugin.doToken(irc, _token_reply("still-mine"))
 
         irc.queueMsg.side_effect = reply
-        assert plugin.filehost_token(ENDPOINT) == "still-mine"
+        assert plugin.file_host.token(ENDPOINT) == "still-mine"
 
     def test_a_token_for_another_service_is_not_ours(self, env, mocker: MockerFixture) -> None:
         plugin, irc = env
@@ -82,7 +82,7 @@ class TestTokenFromTheServer:
         irc.queueMsg.side_effect = lambda _m: plugin.doToken(
             irc, ircmsgs.IrcMsg(command="TOKEN", args=("GENERATE", "OTHER", "theirs"))
         )
-        assert plugin.filehost_token(ENDPOINT) is None
+        assert plugin.file_host.token(ENDPOINT) is None
 
     def test_a_reply_without_a_token_is_ignored(self, env, mocker: MockerFixture) -> None:
         plugin, irc = env
@@ -90,12 +90,12 @@ class TestTokenFromTheServer:
         irc.queueMsg.side_effect = lambda _m: plugin.doToken(
             irc, ircmsgs.IrcMsg(command="TOKEN", args=("GENERATE", "FILEHOST"))
         )
-        assert plugin.filehost_token(ENDPOINT) is None
+        assert plugin.file_host.token(ENDPOINT) is None
 
     def test_no_reply_gives_up(self, env, mocker: MockerFixture) -> None:
         plugin, _irc = env
         mocker.patch("llm.irc_lookup.QUERY_TIMEOUT", 0.01)
-        assert plugin.filehost_token(ENDPOINT) is None
+        assert plugin.file_host.token(ENDPOINT) is None
 
     def test_concurrent_uploads_never_share_a_single_use_token(self, env) -> None:
         plugin, irc = env
@@ -106,7 +106,7 @@ class TestTokenFromTheServer:
 
         def worker() -> None:
             start.wait(5)
-            results.append(plugin.filehost_token(ENDPOINT))
+            results.append(plugin.file_host.token(ENDPOINT))
 
         threads = [threading.Thread(target=worker) for _ in range(2)]
         for thread in threads:
@@ -127,18 +127,18 @@ class TestTokenFromTheServer:
         plugin, irc = env
         irc.state.capabilities_ack = caps
         irc.state.supported = supported
-        assert plugin.filehost_endpoint() is None
-        assert plugin.filehost_token(ENDPOINT) is None
+        assert plugin.file_host.endpoint() is None
+        assert plugin.file_host.token(ENDPOINT) is None
         irc.queueMsg.assert_not_called()
 
     def test_a_token_is_only_issued_for_the_host_that_network_advertises(self, env) -> None:
         plugin, irc = env
-        assert plugin.filehost_token("https://other.example/filehost") is None
+        assert plugin.file_host.token("https://other.example/filehost") is None
         irc.queueMsg.assert_not_called()
 
     def test_the_advertised_host_is_the_endpoint(self, env) -> None:
         plugin, _irc = env
-        assert plugin.filehost_endpoint() == ENDPOINT
+        assert plugin.file_host.endpoint() == ENDPOINT
 
 
 class _Host(http.server.BaseHTTPRequestHandler):
@@ -198,11 +198,11 @@ class TestSavingAnImage:
         # The local test host is loopback, which the real check rightly refuses.
         mocker.patch("llm.webroot.validate_external_url", return_value=True)
         mocker.patch("llm.webroot.resolves_to_public", return_value=True)
-        plugin.filehost_token = lambda _endpoint: "a.b.c"
+        plugin.file_host.token = lambda _endpoint: "a.b.c"
         return service
 
     def _save(self, service, url: str) -> str:
-        service.plugin.filehost_endpoint = lambda: url
+        service.plugin.file_host.endpoint = lambda: url
         return service.web.save_image(IMAGE, "jpg")
 
     def test_the_file_goes_up_raw_with_the_token_as_bearer(self, service, host, tmp_path) -> None:
@@ -249,7 +249,7 @@ class TestSavingAnImage:
         assert result.startswith("https://example.com/llm/img_")
 
     def test_no_token_never_contacts_the_host(self, service, host) -> None:
-        service.plugin.filehost_token = lambda _endpoint: None
+        service.plugin.file_host.token = lambda _endpoint: None
         assert self._save(service, f"{host}/ok").startswith("https://example.com/llm/img_")
         assert _Host.seen == []
 
@@ -257,9 +257,9 @@ class TestSavingAnImage:
 class TestAnUnsafeHost:
     def test_is_never_given_a_token(self, make_service, tmp_path, mocker: MockerFixture) -> None:
         service, plugin = make_service(httpRoot=str(tmp_path), httpUrlBase="https://e.example/llm")
-        plugin.filehost_endpoint = lambda: "https://127.0.0.1/filehost"
+        plugin.file_host.endpoint = lambda: "https://127.0.0.1/filehost"
         token = mocker.Mock()
-        plugin.filehost_token = token
+        plugin.file_host.token = token
 
         service.web.save_image(IMAGE, "jpg")
 
@@ -269,10 +269,10 @@ class TestAnUnsafeHost:
         self, make_service, tmp_path, mocker: MockerFixture
     ) -> None:
         service, plugin = make_service(httpRoot=str(tmp_path), httpUrlBase="https://e.example/llm")
-        plugin.filehost_endpoint = lambda: ENDPOINT
+        plugin.file_host.endpoint = lambda: ENDPOINT
         mocker.patch("socket.getaddrinfo", return_value=[(2, 1, 6, "", ("10.0.0.5", 0))])
         token = mocker.Mock()
-        plugin.filehost_token = token
+        plugin.file_host.token = token
 
         service.web.save_image(IMAGE, "jpg")
 
@@ -285,7 +285,7 @@ class TestHostCountsAsOurs:
         service, plugin = make_service(
             httpRoot=str(tmp_path), httpUrlBase="https://bot.example/llm"
         )
-        plugin.filehost_endpoint = lambda: ENDPOINT
+        plugin.file_host.endpoint = lambda: ENDPOINT
         return service
 
     def test_for_the_fabrication_guard(self, service) -> None:
@@ -304,7 +304,7 @@ class TestHostCountsAsOurs:
         assert re.findall(r'src="([^"]+\.png)"', page) == [LINK, "img_local.png"]
 
     def test_pages_drop_its_images_when_the_network_has_no_host(self, service, tmp_path) -> None:
-        service.plugin.filehost_endpoint = lambda: None
+        service.plugin.file_host.endpoint = lambda: None
         assert LINK not in self._page(service, tmp_path, f"![a]({LINK})")
 
     def test_pages_embed_its_links_absolutely(self, service) -> None:
@@ -326,7 +326,7 @@ class TestGuardsAcceptItsLinks:
         service, plugin = make_service(
             assistantModel="xai/grok-4.3", httpUrlBase="https://irc.rdrake.org/llm"
         )
-        plugin.filehost_endpoint = lambda: ENDPOINT
+        plugin.file_host.endpoint = lambda: ENDPOINT
         mocker.patch(
             "llm.service.provider.chat",
             side_effect=[

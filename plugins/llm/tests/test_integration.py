@@ -239,7 +239,7 @@ class TestRateLimitFullFlow:
         assert len(usage_rows) >= 1
 
         # Step 3: Simulate window expiration by clearing buckets
-        plugin._rate_buckets.clear()
+        plugin.rate_limits._uses.clear()
         mock_irc.reset_mock()
         plugin.llm_service.assistant_completion.return_value = AssistantResult(
             content="Here is your image: http://img.example/gen2.png",
