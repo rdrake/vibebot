@@ -14,7 +14,8 @@ from typing import TYPE_CHECKING
 
 import pytest
 from llm.identity import Caller, Identity
-from llm.service import AssistantResult, Spend, StorybookResult
+from llm.service import StorybookResult
+from llm.turn import AssistantResult, Spend
 
 from .conftest import assistant_result, make_caller, make_registry_side_effect
 

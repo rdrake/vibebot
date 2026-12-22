@@ -13,7 +13,7 @@ import json
 import pytest
 from llm.identity import Caller, Identity
 from llm.plugin import AssistantResult
-from llm.service import Spend
+from llm.turn import Spend
 from supybot import ircmsgs
 
 from .conftest import make_registry_side_effect

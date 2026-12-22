@@ -11,7 +11,8 @@ src/llm/
 ├── plugin.py           # IRC protocol layer: command wrappers, routing, doPrivmsg
 ├── addressing.py       # Is a line meant for the bot?
 ├── delivery.py         # Line shaping and thread-safe sending
-├── service.py          # Completions, tool loop, sanitization, output shaping, storybook generation
+├── service.py          # Completions, media, sanitization, output shaping, storybook generation
+├── turn.py             # One assistant turn: ask, run tools, check the reply
 ├── provider.py         # Stdlib HTTP to Anthropic and xAI: wire formats, prices, errors
 ├── assistant.py        # Tool-using chat profile and tool specs
 ├── executor.py         # LLMExecutor: bounded concurrency for all blocking LLM calls

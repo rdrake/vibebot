@@ -15,7 +15,7 @@ from .conftest import make_registry_side_effect
 
 
 def _assistant_result(content: str = "Here you go."):
-    from llm.service import AssistantResult, Spend
+    from llm.turn import AssistantResult, Spend
 
     return AssistantResult(
         content=content,

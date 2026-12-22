@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
 from typing import TYPE_CHECKING
 
 import pytest
 from llm import provider
 from llm.identity import Caller, Identity
-from llm.service import AssistantRequestContext, AssistantResult, LLMService, Spend
+from llm.service import LLMService
+from llm.turn import AssistantRequestContext, AssistantResult, Spend, TurnRequest
 
 from .conftest import make_completion_response
 
@@ -395,11 +397,9 @@ class TestCompletionKwargs:
         kw = self._make_ctx(nick="user", channel=None).completion_kwargs()
         assert kw["channel"] == "user"
 
-    def test_every_key_is_an_assistant_completion_parameter(self) -> None:
-        import inspect
-
-        params = inspect.signature(LLMService.assistant_completion).parameters
-        assert set(self._make_ctx().completion_kwargs()) <= set(params)
+    def test_every_key_is_a_turn_request_field(self) -> None:
+        fields = {f.name for f in dataclasses.fields(TurnRequest)}
+        assert set(self._make_ctx().completion_kwargs()) <= fields
 
 
 # =============================================================================

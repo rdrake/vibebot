@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 
 from .identity import Caller, Identity
 from .profile import PROFILE_REMIND_ACTION, PROFILES
-from .service import AssistantRequestContext
+from .turn import AssistantRequestContext
 
 if TYPE_CHECKING:
     import supybot.callbacks as callbacks
@@ -21,7 +21,8 @@ if TYPE_CHECKING:
     from .context import ConversationContext
     from .persistence import LLMDatabase
     from .reminders import Reminders
-    from .service import AssistantResult, LLMService
+    from .service import LLMService
+    from .turn import AssistantResult
 
 
 class TurnHost(Protocol):

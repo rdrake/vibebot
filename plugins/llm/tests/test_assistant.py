@@ -909,7 +909,7 @@ class TestMetaCompletion:
         model back to one-liner output (observed empirically: ``completion_tokens``
         in the 50–160 range, list-style "Hour 1: / Hour 2:" replies).
         """
-        from llm.service import PROFILE_VERSE
+        from llm.profile import PROFILE_VERSE
 
         mock_response = make_completion_response("Done.")
 
@@ -959,7 +959,7 @@ class TestMetaCompletion:
         so channel_history is excluded for verse — neither the bot's own past
         lines NOR other participants' channel chatter reach the model.
         """
-        from llm.service import PROFILE_VERSE
+        from llm.profile import PROFILE_VERSE
 
         mock_response = make_completion_response("Done.")
         captured_messages: list = []
@@ -1044,7 +1044,7 @@ class TestMetaCompletion:
         the personal thread must NOT reach the outgoing messages — kills a
         mutant that deletes the ``history = strip_verse_denials(history)`` call.
         """
-        from llm.service import PROFILE_VERSE
+        from llm.profile import PROFILE_VERSE
 
         mock_response = make_completion_response("Done.")
         captured_messages: list = []
@@ -1365,8 +1365,8 @@ class TestMetaCompletion:
         self, service: LLMService, mocker: MockerFixture
     ) -> None:
         """A shorter window means fewer past replies to imitate."""
+        from llm.profile import PROFILE_VERSE
         from llm.reply_guards import VERSE_HISTORY_MAX_MESSAGES
-        from llm.service import PROFILE_VERSE
 
         chat = mocker.patch(
             "llm.service.provider.chat", return_value=make_completion_response("Done.")
@@ -1653,7 +1653,7 @@ class TestMetaCompletion:
         mock_executor.accumulated_prompt_tokens = 0
         mock_executor.accumulated_completion_tokens = 0
         mock_executor.accumulated_cost = 0.0
-        mocker.patch("llm.assistant.AssistantToolExecutor", return_value=mock_executor)
+        mocker.patch("llm.turn.AssistantToolExecutor", return_value=mock_executor)
 
         handler = mocker.MagicMock(
             return_value=ToolResult(content='{"status": "ok", "note": "rendering"}')
@@ -1700,7 +1700,7 @@ class TestMetaCompletion:
         mock_executor.accumulated_prompt_tokens = 0
         mock_executor.accumulated_completion_tokens = 0
         mock_executor.accumulated_cost = 0.0
-        mocker.patch("llm.assistant.AssistantToolExecutor", return_value=mock_executor)
+        mocker.patch("llm.turn.AssistantToolExecutor", return_value=mock_executor)
 
         service.assistant_completion(
             prompt="tell me the story of how the lads met",
@@ -1740,7 +1740,7 @@ class TestMetaCompletion:
         mock_executor.accumulated_completion_tokens = 100
         mock_executor.accumulated_cost = 0.05
         mock_executor.execute.return_value = ToolResult(content='{"results": []}')
-        mocker.patch("llm.assistant.AssistantToolExecutor", return_value=mock_executor)
+        mocker.patch("llm.turn.AssistantToolExecutor", return_value=mock_executor)
 
         result = service.assistant_completion(
             prompt="search for test",
@@ -1789,7 +1789,7 @@ class TestMetaCompletion:
         mock_executor.accumulated_completion_tokens = 100
         mock_executor.accumulated_cost = 0.05
         mock_executor.execute.return_value = ToolResult(content='{"results": []}')
-        mocker.patch("llm.assistant.AssistantToolExecutor", return_value=mock_executor)
+        mocker.patch("llm.turn.AssistantToolExecutor", return_value=mock_executor)
 
         result = service.assistant_completion(
             prompt="search for test",
@@ -1835,7 +1835,7 @@ class TestMetaCompletion:
     ) -> None:
         """Every failure becomes a channel-visible error with the spend so far,
         even one raised before the tool executor is built."""
-        from llm.service import AssistantResult, Spend
+        from llm.turn import AssistantResult, Spend
 
         mocker.patch.object(
             service.plugin.status_pages, "named", side_effect=RuntimeError("bad config")
@@ -1911,7 +1911,7 @@ class TestMetaCompletion:
         mock_executor.accumulated_prompt_tokens = 0
         mock_executor.accumulated_completion_tokens = 0
         mock_executor.accumulated_cost = 0.0
-        mocker.patch("llm.assistant.AssistantToolExecutor", return_value=mock_executor)
+        mocker.patch("llm.turn.AssistantToolExecutor", return_value=mock_executor)
 
         handler = mocker.MagicMock(
             return_value=ToolResult(content='{"status": "ok", "reply": "pong"}')
@@ -1954,7 +1954,7 @@ class TestMetaCompletion:
         mock_executor.accumulated_prompt_tokens = 0
         mock_executor.accumulated_completion_tokens = 0
         mock_executor.accumulated_cost = 0.0
-        mocker.patch("llm.assistant.AssistantToolExecutor", return_value=mock_executor)
+        mocker.patch("llm.turn.AssistantToolExecutor", return_value=mock_executor)
 
         handler = mocker.MagicMock(
             return_value=ToolResult(content='{"error": "denied: Misc.ping"}')
@@ -1994,7 +1994,7 @@ class TestMetaCompletion:
         mock_executor.accumulated_prompt_tokens = 0
         mock_executor.accumulated_completion_tokens = 0
         mock_executor.accumulated_cost = 0.0
-        mocker.patch("llm.assistant.AssistantToolExecutor", return_value=mock_executor)
+        mocker.patch("llm.turn.AssistantToolExecutor", return_value=mock_executor)
 
         handler = mocker.MagicMock(
             return_value=ToolResult(content='{"status": "ok", "reply": "pong"}')
@@ -2024,7 +2024,7 @@ class TestMetaCompletion:
         mock_executor.accumulated_prompt_tokens = 0
         mock_executor.accumulated_completion_tokens = 0
         mock_executor.accumulated_cost = 0.0
-        mocker.patch("llm.assistant.AssistantToolExecutor", return_value=mock_executor)
+        mocker.patch("llm.turn.AssistantToolExecutor", return_value=mock_executor)
         result = service.assistant_completion(
             prompt="react to that",
             nick="testuser",
@@ -2238,7 +2238,7 @@ class TestVerseDenialGuard:
     ) -> None:
         """GIVEN a verse reply refuses the premise once WHEN it narrates on
         retry THEN assistant_completion returns the scene, not the refusal."""
-        from llm.service import PROFILE_VERSE
+        from llm.profile import PROFILE_VERSE
 
         story = (
             "The lab lights flickered as the Stinky Lads stormed the science "
@@ -2284,7 +2284,7 @@ class TestVerseDenialGuard:
         """GIVEN a denial-shaped reply on the CHAT profile WHEN completed THEN
         it is returned as-is — the guard is verse-only (a chat answer may
         legitimately say something never happened)."""
-        from llm.service import PROFILE_CHAT
+        from llm.profile import PROFILE_CHAT
 
         denial = "No, the moon landing hoax never happened — it isn't canon to history."
         calls = {"n": 0}
@@ -2314,7 +2314,7 @@ class TestVerseDenialGuard:
         """GIVEN a verse reply denies on every step WHEN the retry budget is
         spent THEN the last attempt is delivered (not an error) — a coherent
         story attempt beats surfacing 'try again' in roleplay."""
-        from llm.service import PROFILE_VERSE
+        from llm.profile import PROFILE_VERSE
 
         denial = "That never happened at all, pure fiction not in the canon."
         mocker.patch(
@@ -2479,7 +2479,7 @@ class TestVerseDegradedGuard:
         """GIVEN a chat reply (the @ask fallback) collapses once WHEN it
         recovers on retry THEN the clean answer is returned, not the
         gibberish — the guard is not verse-only."""
-        from llm.service import PROFILE_CHAT
+        from llm.profile import PROFILE_CHAT
 
         answer = "The meeting covered the budget, the roadmap, and the hiring plan."
         responses = [
@@ -2518,7 +2518,7 @@ class TestVerseDegradedGuard:
     ) -> None:
         """GIVEN a verse reply collapses on every step WHEN the retry budget
         is spent THEN the last attempt is delivered (not an error)."""
-        from llm.service import PROFILE_VERSE
+        from llm.profile import PROFILE_VERSE
 
         mocker.patch(
             "llm.service.provider.chat",
@@ -2774,7 +2774,7 @@ class TestRepeatReplyGuard:
     ) -> None:
         """GIVEN a stored verse denial WHEN a valid reply resembles it THEN
         the reply is delivered without a repetition retry."""
-        from llm.service import PROFILE_VERSE
+        from llm.profile import PROFILE_VERSE
 
         denial = "That never happened at all, pure fiction not in the canon."
         candidate = "In the canon, that fiction became spectacle at all."
@@ -2810,7 +2810,7 @@ class TestRepeatReplyGuard:
     ) -> None:
         """GIVEN a matching reply only in verse channel history WHEN the
         model answers THEN channel chatter does not trigger a retry."""
-        from llm.service import PROFILE_VERSE
+        from llm.profile import PROFILE_VERSE
 
         calls = 0
         assert replies_repetitive(self.COMET_A, self.COMET_B) is True
@@ -4216,7 +4216,7 @@ class TestOverlayReadsViaProfiles:
         hardcoded ``"assistantSystemPrompt"``.
         """
         from llm.profile import PROFILE_REMIND_ACTION, PROFILES, Profile
-        from llm.service import AssistantResult, Spend
+        from llm.turn import AssistantResult, Spend
 
         sentinel = Profile(
             id=PROFILE_REMIND_ACTION,
@@ -4290,7 +4290,7 @@ class TestReminderActionFireDepth:
     def test_reminder_action_fire_runs_with_the_schedule_depth_tag(
         self, mock_irc: MagicMock, mocker: MockerFixture
     ) -> None:
-        from llm.service import AssistantResult, Spend
+        from llm.turn import AssistantResult, Spend
 
         mocker.patch.object(LLM, "registryValue", side_effect=make_registry_side_effect())
         plugin_init_patches(mocker)

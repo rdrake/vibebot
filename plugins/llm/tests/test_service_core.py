@@ -10,7 +10,7 @@ from hypothesis import given
 from hypothesis.strategies import characters, ip_addresses, lists, sampled_from, text, tuples
 from llm.reply_guards import is_job_marker_reply, strip_job_markers
 from llm.safe_fetch import validate_external_url
-from llm.service import LLMService, _has_tool
+from llm.service import LLMService
 
 from .conftest import FAKE_PROVIDER_KEYS
 
@@ -1242,15 +1242,6 @@ class TestValidateExternalUrl:
         # "http://[" makes urlparse(...).hostname raise ValueError (invalid
         # IPv6 URL) rather than return. Must fail closed, not propagate.
         assert validate_external_url("http://[") is False
-
-
-class TestHasTool:
-    """Forced tool_choice is gated on tool presence, so presence must be exact."""
-
-    def test_true_only_for_the_named_tool(self) -> None:
-        tools = [{"type": "function", "function": {"name": "search_web"}}]
-        assert _has_tool(tools, "search_web") is True
-        assert _has_tool(tools, "verse_storybook") is False
 
 
 class TestJobMarkerReply:

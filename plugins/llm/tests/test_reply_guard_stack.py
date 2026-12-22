@@ -24,6 +24,7 @@ from llm.reply_guards import (
     REPLY_GUARDS,
     ReplyGuardContext,
 )
+from llm.turn import run_reply_guards
 
 
 def _ctx(content: str, **over: object) -> ReplyGuardContext:
@@ -99,7 +100,8 @@ class TestRunReplyGuards:
         svc, _plugin = make_service(assistantModel="gpt-4")
         messages: list[dict] = []
         spent = dict.fromkeys(REPLY_GUARDS, 0)
-        fired = svc._run_reply_guards(
+        fired = run_reply_guards(
+            svc.log,
             POST_IMAGE_REPLY_GUARDS,
             _ctx("Here's your bacon, Jordan."),
             spent,
@@ -118,7 +120,8 @@ class TestRunReplyGuards:
         spent = dict.fromkeys(REPLY_GUARDS, 0)
         complaint = "Tool's still choking on the request."
 
-        fired = svc._run_reply_guards(
+        fired = run_reply_guards(
+            svc.log,
             POST_IMAGE_REPLY_GUARDS,
             _ctx(complaint, any_tool_ran=False),
             spent,
@@ -146,7 +149,8 @@ class TestRunReplyGuards:
         complaint = "Tool's still choking on the request."
         messages: list[dict] = []
 
-        fired = svc._run_reply_guards(
+        fired = run_reply_guards(
+            svc.log,
             POST_IMAGE_REPLY_GUARDS,
             _ctx(complaint, any_tool_ran=False, prior_replies=(complaint,)),
             spent,
@@ -165,7 +169,8 @@ class TestRunReplyGuards:
         svc, _plugin = make_service(assistantModel="gpt-4")
         spent = {k: g.max_retries for k, g in REPLY_GUARDS.items()}
         messages: list[dict] = []
-        fired = svc._run_reply_guards(
+        fired = run_reply_guards(
+            svc.log,
             POST_IMAGE_REPLY_GUARDS,
             _ctx("Tool's still choking on the request.", any_tool_ran=False),
             spent,

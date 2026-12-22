@@ -19,8 +19,9 @@ from llm import provider, statuspage
 from llm.identity import Caller, Identity
 from llm.persistence import LLMDatabase, ReminderRow
 from llm.plugin import LLM
-from llm.service import AssistantResult, LLMService, Spend, SubjectDossier
+from llm.service import LLMService, SubjectDossier
 from llm.status_monitor import StatusAnnouncer, StatusPages
+from llm.turn import AssistantResult, Spend
 from llm.typing_holds import TypingHolds
 from supybot import ircutils
 

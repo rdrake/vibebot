@@ -371,7 +371,7 @@ def test_handler_returns_tool_result(env, mocker) -> None:
 
 
 def _ask_tools(plugin_env):
-    from llm.service import AssistantResult, Spend
+    from llm.turn import AssistantResult, Spend
 
     plugin, irc, msg = plugin_env
     irc.state.nickToAccount.return_value = "test_account"

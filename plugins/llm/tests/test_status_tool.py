@@ -174,9 +174,7 @@ class TestToolWiringGate:
         # AssistantToolExecutor is imported locally inside assistant_completion
         # (service.py ~4744), so the patch target is the defining module, not
         # llm.service's (nonexistent) module-level attribute.
-        executor_spy = mocker.patch(
-            "llm.assistant.AssistantToolExecutor", wraps=AssistantToolExecutor
-        )
+        executor_spy = mocker.patch("llm.turn.AssistantToolExecutor", wraps=AssistantToolExecutor)
 
         service.assistant_completion(
             prompt="hi",
@@ -250,9 +248,9 @@ class TestToolSchemaGateOnConfig:
 class TestServiceEnum:
     def test_enum_lists_configured_names(self):
         from llm.assistant import get_tools_for_profile
-        from llm.service import _with_status_context
+        from llm.turn import with_status_context
 
-        patched = _with_status_context(
+        patched = with_status_context(
             get_tools_for_profile("chat"),
             {"Claude": "https://status.claude.com", "CF": "https://www.cloudflarestatus.com"},
         )
@@ -271,7 +269,7 @@ class TestServiceEnum:
         for it.
         """
         from llm.assistant import get_tools_for_profile
-        from llm.service import _with_status_context
+        from llm.turn import with_status_context
 
         def props():
             fn = next(
@@ -284,7 +282,7 @@ class TestServiceEnum:
         before = props()
         assert "enum" not in before["service"]
         for _ in range(3):
-            _with_status_context(
+            with_status_context(
                 get_tools_for_profile("chat"),
                 {"Claude": "https://status.claude.com"},
             )
@@ -293,9 +291,9 @@ class TestServiceEnum:
 
     def test_no_pages_omits_the_property_entirely(self):
         from llm.assistant import get_tools_for_profile
-        from llm.service import _with_status_context
+        from llm.turn import with_status_context
 
-        patched = _with_status_context(get_tools_for_profile("chat"), {})
+        patched = with_status_context(get_tools_for_profile("chat"), {})
         fn = next(t["function"] for t in patched if t["function"]["name"] == "check_service_status")
         assert "service" not in fn["parameters"]["properties"]
 
@@ -671,10 +669,10 @@ class TestToolBudget:
 class TestDescriptionInjection:
     def test_configured_hosts_reach_the_description(self):
         from llm.assistant import get_tools_for_profile
-        from llm.service import _with_status_context
+        from llm.turn import with_status_context
 
         tools = get_tools_for_profile("chat")
-        patched = _with_status_context(
+        patched = with_status_context(
             tools,
             {"Claude": "https://status.claude.com", "GitHub": "https://www.githubstatus.com"},
         )
@@ -691,7 +689,7 @@ class TestDescriptionInjection:
         SHARED module-level schema object, so an in-place edit would corrupt it
         process-wide and re-append on every completion."""
         from llm.assistant import get_tools_for_profile
-        from llm.service import _with_status_context
+        from llm.turn import with_status_context
 
         before = next(
             t["function"]["description"]
@@ -699,7 +697,7 @@ class TestDescriptionInjection:
             if t["function"]["name"] == "check_service_status"
         )
         for _ in range(3):
-            _with_status_context(
+            with_status_context(
                 get_tools_for_profile("chat"), {"Claude": "https://status.claude.com"}
             )
         after = next(
@@ -711,10 +709,10 @@ class TestDescriptionInjection:
 
     def test_other_tools_pass_through_untouched(self):
         from llm.assistant import get_tools_for_profile
-        from llm.service import _with_status_context
+        from llm.turn import with_status_context
 
         tools = get_tools_for_profile("chat")
-        patched = _with_status_context(tools, {"Claude": "https://status.claude.com"})
+        patched = with_status_context(tools, {"Claude": "https://status.claude.com"})
         assert len(patched) == len(tools)
         names = {t["function"]["name"] for t in patched}
         assert names == {t["function"]["name"] for t in tools}
@@ -728,9 +726,9 @@ class TestDescriptionInjection:
         """The patch adds a `service` enum; it must not replace the schema
         it copies. include_history is how the model asks for past incidents."""
         from llm.assistant import get_tools_for_profile
-        from llm.service import _with_status_context
+        from llm.turn import with_status_context
 
-        patched = _with_status_context(
+        patched = with_status_context(
             get_tools_for_profile("chat"), {"Claude": "https://status.claude.com"}
         )
         params = next(

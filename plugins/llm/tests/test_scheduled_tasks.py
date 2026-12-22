@@ -1087,7 +1087,7 @@ def test_scheduled_fire_books_usage_while_closing(llm_service, mocker: MockerFix
     """GIVEN shutdown began while a fire's turn ran THEN its spend is still
     booked: the provider billed it whether or not the bot stays up."""
     from llm.persistence import ScheduledLlmTaskRow
-    from llm.service import AssistantResult, Spend
+    from llm.turn import AssistantResult, Spend
 
     plugin = llm_service.plugin
     plugin._llm_executor.closing = True
@@ -1144,7 +1144,7 @@ def _task_row(*, watch_mode: bool = False):
 
 def _dispatch_with_reply(llm_service, mocker: MockerFixture, row, reply: str):
     """Fire ``row`` with the model answering ``reply``; return the irc."""
-    from llm.service import AssistantResult, Spend
+    from llm.turn import AssistantResult, Spend
 
     plugin = llm_service.plugin
     plugin.unattended.rate_limited.return_value = False
