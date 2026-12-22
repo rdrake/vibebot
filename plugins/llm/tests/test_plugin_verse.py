@@ -1106,7 +1106,7 @@ class TestVersedumpCommand:
         # the JSON-content assertions in tests written before the
         # publish-and-link change). Tests exercising the URL path
         # override this on the same mock.
-        plugin.llm_service.save_markdown_to_http = mocker.MagicMock(return_value=None)
+        plugin.llm_service.web.save_page = mocker.MagicMock(return_value=None)
 
         msg.args = ("#afnet", "@versedump #afnet")
         msg.prefix = "alice!user@host"
@@ -1252,14 +1252,14 @@ class TestVersedumpCommand:
         plugin._verse.stores.open.assert_not_called()
 
     def test_dump_publishes_to_pastebin_when_available(self, dump_env, mocker) -> None:
-        """WHEN save_markdown_to_http returns URL THEN reply is just the URL.
+        """WHEN save_page returns URL THEN reply is just the URL.
 
         Avoids spamming IRC with a fat JSON line when the bot's HTTP
         pastebin is configured.
         """
         plugin, irc, msg, store = dump_env
         published_url = "http://example.com/llm/answer_abc123.html"
-        plugin.llm_service.save_markdown_to_http.return_value = published_url
+        plugin.llm_service.web.save_page.return_value = published_url
 
         plugin.versedump(irc, msg, ["#afnet"])
 
@@ -1269,8 +1269,8 @@ class TestVersedumpCommand:
         # Body must have been wrapped as a fenced JSON markdown block so
         # the pastebin renders with syntax highlighting (and includes the
         # channel name in a header).
-        plugin.llm_service.save_markdown_to_http.assert_called_once()
-        markdown_arg = plugin.llm_service.save_markdown_to_http.call_args[0][0]
+        plugin.llm_service.web.save_page.assert_called_once()
+        markdown_arg = plugin.llm_service.web.save_page.call_args[0][0]
         assert "```json" in markdown_arg
         assert "#afnet" in markdown_arg
 
@@ -2727,7 +2727,7 @@ class TestVersePasteStyle:
     def test_verse_overflow_paste_uses_story_theme(self, plugin_env):
         plugin, irc, msg = plugin_env
         irc.network = "testnet"
-        plugin.llm_service.save_markdown_to_http.return_value = "https://e.co/s.html"
+        plugin.llm_service.web.save_page.return_value = "https://e.co/s.html"
         plugin.llm_service.summarize_for_irc.return_value = "A tale."
         scene = "beat one\nbeat two"
         result = AssistantResult(content=scene, spend=Spend.ZERO, was_verse=True)
@@ -2736,7 +2736,7 @@ class TestVersePasteStyle:
             irc, msg, result, caller=Caller(Identity("fc42", None), "#test"), response=scene
         )
 
-        assert plugin.llm_service.save_markdown_to_http.call_args.kwargs["style"] == "story"
+        assert plugin.llm_service.web.save_page.call_args.kwargs["style"] == "story"
 
 
 # =============================================================================

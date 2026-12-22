@@ -328,7 +328,7 @@ class TestAskCommand:
         plugin, mock_irc, mock_msg = plugin_env
         mocker.patch("llm.delivery.conf.get", return_value=100)
         plugin.llm_service.detect_images.return_value = []
-        plugin.llm_service.save_markdown_to_http.return_value = "https://e.co/x.html"
+        plugin.llm_service.web.save_page.return_value = "https://e.co/x.html"
         plugin.llm_service.summarize_for_irc.return_value = "Teaser."
         body = " ".join(["rummages through the archive"] * 10)
         plugin.llm_service.assistant_completion.return_value = assistant_result(
@@ -337,7 +337,7 @@ class TestAskCommand:
 
         plugin.ask(mock_irc, mock_msg, ["dig", "it", "up"])
 
-        plugin.llm_service.save_markdown_to_http.assert_called_once_with(
+        plugin.llm_service.web.save_page.assert_called_once_with(
             f"\U0001f310 {body}", title="Teaser.", style="answer"
         )
         sent = mock_irc.queueMsg.call_args.args[0]
@@ -355,7 +355,7 @@ class TestAskCommand:
         plugin, mock_irc, mock_msg = plugin_env
         mocker.patch("llm.delivery.conf.get", return_value=100)
         plugin.llm_service.detect_images.return_value = []
-        plugin.llm_service.save_markdown_to_http.return_value = "https://e.co/x.html"
+        plugin.llm_service.web.save_page.return_value = "https://e.co/x.html"
         plugin.llm_service.summarize_for_irc.return_value = "Teaser."
         body = "x" * (100 - len("\x01ACTION \x01") + over)
         plugin.llm_service.assistant_completion.return_value = assistant_result(
@@ -368,7 +368,7 @@ class TestAskCommand:
         if over:
             assert sent == "\x01ACTION Teaser. - Full answer: https://e.co/x.html\x01"
         else:
-            plugin.llm_service.save_markdown_to_http.assert_not_called()
+            plugin.llm_service.web.save_page.assert_not_called()
             assert sent == f"\x01ACTION {body}\x01"
 
     def test_ask_bare_me_not_treated_as_action(self, plugin_env, mocker: MockerFixture):
@@ -454,7 +454,7 @@ class TestSendLongReply:
         plugin.delivery.long_reply(mock_irc, mock_msg, "hello world")
 
         mock_irc.reply.assert_called_once_with("hello world", prefixNick=False)
-        plugin.llm_service.save_markdown_to_http.assert_not_called()
+        plugin.llm_service.web.save_page.assert_not_called()
 
     def test_short_text_dropped_when_closing(self, plugin_env):
         """GIVEN the executor is closing WHEN a single-line reply is sent THEN
@@ -473,18 +473,18 @@ class TestSendLongReply:
         plugin.delivery.long_reply(mock_irc, mock_msg, "\n\nhello\n\n")
 
         mock_irc.reply.assert_called_once_with("hello", prefixNick=False)
-        plugin.llm_service.save_markdown_to_http.assert_not_called()
+        plugin.llm_service.web.save_page.assert_not_called()
 
     def test_multiline_text_pastebins_and_sends_teaser(self, plugin_env, mocker):
         """GIVEN \\n in text WHEN sent THEN whole text goes to pastebin and one teaser+URL line is replied."""
         plugin, mock_irc, mock_msg = plugin_env
-        plugin.llm_service.save_markdown_to_http.return_value = "https://example.com/llm/full.html"
+        plugin.llm_service.web.save_page.return_value = "https://example.com/llm/full.html"
         plugin.llm_service.summarize_for_irc.return_value = "Three short lines about A, B, and C."
 
         plugin.delivery.long_reply(mock_irc, mock_msg, "line one\nline two\nline three")
 
         # The summary doubles as the page <title>, reused at no extra cost.
-        plugin.llm_service.save_markdown_to_http.assert_called_once_with(
+        plugin.llm_service.web.save_page.assert_called_once_with(
             "line one\nline two\nline three",
             title="Three short lines about A, B, and C.",
             style="answer",
@@ -500,13 +500,13 @@ class TestSendLongReply:
         # Force a 100-byte wrap budget. 250 chars of payload wrap into 3
         # wire-lines, but 100 still leaves room for "<teaser> - Full answer: <url>".
         mocker.patch("llm.delivery.conf.get", return_value=100)
-        plugin.llm_service.save_markdown_to_http.return_value = "https://e.co/x.html"
+        plugin.llm_service.web.save_page.return_value = "https://e.co/x.html"
         plugin.llm_service.summarize_for_irc.return_value = "Long line."
 
         long_line = "alpha " * 50  # ~300 chars
         plugin.delivery.long_reply(mock_irc, mock_msg, long_line)
 
-        plugin.llm_service.save_markdown_to_http.assert_called_once_with(
+        plugin.llm_service.web.save_page.assert_called_once_with(
             long_line, title="Long line.", style="answer"
         )
         mock_irc.reply.assert_called_once_with(
@@ -524,7 +524,7 @@ class TestSendLongReply:
                 "- 1847: Declared independence.",
             ]
         )
-        plugin.llm_service.save_markdown_to_http.return_value = "https://example.com/llm/full.html"
+        plugin.llm_service.web.save_page.return_value = "https://example.com/llm/full.html"
         plugin.llm_service.summarize_for_irc.return_value = None
 
         plugin.delivery.long_reply(mock_irc, mock_msg, long_text)
@@ -538,7 +538,7 @@ class TestSendLongReply:
         """GIVEN save returns None THEN reply is a teaser only — no broken URL."""
         plugin, mock_irc, mock_msg = plugin_env
         long_text = "\n".join(f"line {i}" for i in range(1, 5))
-        plugin.llm_service.save_markdown_to_http.return_value = None
+        plugin.llm_service.web.save_page.return_value = None
         plugin.llm_service.summarize_for_irc.return_value = "Four short lines."
 
         plugin.delivery.long_reply(mock_irc, mock_msg, long_text)
@@ -552,7 +552,7 @@ class TestSendLongReply:
         long_text = "\n".join(f"line {i}" for i in range(1, 8))
         url = "https://example.com/llm/full.html"
         suffix = f" - Full answer: {url}"
-        plugin.llm_service.save_markdown_to_http.return_value = url
+        plugin.llm_service.web.save_page.return_value = url
         plugin.llm_service.summarize_for_irc.return_value = (
             "Liberia has a much longer summary than the available budget allows."
         )
@@ -589,7 +589,7 @@ class TestSendLongReplyMultiline:
         mock_irc.network = "afternet"
         mocker.patch.object(conf.supybot.protocols.irc.experimentalExtensions, "value", True)
         mocker.patch.object(plugin.delivery, "line_budget", return_value=100)
-        plugin.llm_service.save_markdown_to_http.return_value = "https://e.co/x.html"
+        plugin.llm_service.web.save_page.return_value = "https://e.co/x.html"
         plugin.llm_service.summarize_for_irc.return_value = "Teaser."
         return plugin, mock_irc, mock_msg
 
@@ -630,7 +630,7 @@ class TestSendLongReplyMultiline:
         assert all(m.args[0] == "#test" for m in batch[1:3])
         assert "".join(m.args[1] for m in batch[1:3]).split() == text.split()
         mock_irc.reply.assert_not_called()
-        plugin.llm_service.save_markdown_to_http.assert_not_called()
+        plugin.llm_service.web.save_page.assert_not_called()
         plugin.llm_service.summarize_for_irc.assert_not_called()
 
     def test_distinct_lines_are_not_concatenated(self, env):
@@ -664,7 +664,7 @@ class TestSendLongReplyMultiline:
 
         batch = self._batch(mock_irc)
         assert [m.args[1] for m in batch[1:-1]] == ["a", "b", "c"]
-        plugin.llm_service.save_markdown_to_http.assert_not_called()
+        plugin.llm_service.web.save_page.assert_not_called()
 
     def test_batched_reply_counts_as_delivered(self, env):
         """A queued batch is a delivered reply: the turn is stored and booked
@@ -697,7 +697,7 @@ class TestSendLongReplyMultiline:
         plugin.delivery.long_reply(mock_irc, mock_msg, "one\ntwo")
 
         mock_irc.queueBatch.assert_not_called()
-        plugin.llm_service.save_markdown_to_http.assert_called_once()
+        plugin.llm_service.web.save_page.assert_called_once()
 
     def test_single_line_still_plain_reply(self, env):
         plugin, mock_irc, mock_msg = env
@@ -714,7 +714,7 @@ class TestSendLongReplyMultiline:
         plugin.delivery.long_reply(mock_irc, mock_msg, "one\ntwo")
 
         mock_irc.queueBatch.assert_not_called()
-        plugin.llm_service.save_markdown_to_http.assert_not_called()
+        plugin.llm_service.web.save_page.assert_not_called()
 
 
 # ---------------------------------------------------------------------------
@@ -1150,7 +1150,7 @@ class TestDispatchAssistantReply:
         """
         plugin, mock_irc, mock_msg = plugin_env
         plugin.llm_service.detect_images.return_value = []
-        plugin.llm_service.save_markdown_to_http.return_value = "https://e.co/x.html"
+        plugin.llm_service.web.save_page.return_value = "https://e.co/x.html"
         plugin.llm_service.summarize_for_irc.return_value = "Teaser."
         plugin.llm_service.assistant_completion.side_effect = None
         plugin.llm_service.assistant_completion.return_value = AssistantResult(
@@ -1174,7 +1174,7 @@ class TestDispatchAssistantReply:
         """When summarizing fails the first line is the teaser — one icon, not two."""
         plugin, mock_irc, mock_msg = plugin_env
         plugin.llm_service.detect_images.return_value = []
-        plugin.llm_service.save_markdown_to_http.return_value = "https://e.co/x.html"
+        plugin.llm_service.web.save_page.return_value = "https://e.co/x.html"
         plugin.llm_service.summarize_for_irc.return_value = None
         plugin.llm_service.assistant_completion.side_effect = None
         plugin.llm_service.assistant_completion.return_value = AssistantResult(
@@ -1198,7 +1198,7 @@ class TestDispatchAssistantReply:
         mocker.patch("llm.delivery.conf.get", return_value=80)
         url = "https://example.com/llm/full.html"
         plugin.llm_service.detect_images.return_value = []
-        plugin.llm_service.save_markdown_to_http.return_value = url
+        plugin.llm_service.web.save_page.return_value = url
         plugin.llm_service.summarize_for_irc.return_value = (
             "A summary far longer than the eighty bytes this channel allows per line."
         )

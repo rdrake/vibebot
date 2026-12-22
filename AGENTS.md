@@ -49,6 +49,7 @@ For `plugins/llm/src/llm/`:
 - `addressing.py`: pure text rules for whether a line is meant for the bot, plus the duplicate-line guard
 - `delivery.py`: shapes replies into IRC lines, and `Delivery`, the only path a worker thread may send through
 - `service.py`: business logic: completions, media, sanitisation, output shaping
+- `webroot.py`: `WebRoot` — stores the pages and images the bot links to, locally or on the network's file host; `pages.py` renders the HTML and `pictures.py` handles image bytes
 - `turn.py`: `AssistantTurn` — one assistant turn: the prompt, the tool loop, the reply checks and the ways a turn ends
 - `provider.py`: the only code that talks to model providers: stdlib HTTP to Anthropic (`anthropic/`) and xAI (`xai/`), wire formats, prices, error mapping
 - `assistant.py`: tool-using chat profile, tool schemas, and tool wrappers

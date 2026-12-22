@@ -848,7 +848,7 @@ def _fire_with_answer(
 def test_long_fired_answer_is_pastebinned_not_truncated(llm_service, db, mocker: MockerFixture):
     """A ~900-char scheduled answer goes out as teaser + URL, not one PRIVMSG
     the server cuts off."""
-    mocker.patch.object(llm_service, "save_markdown_to_http", return_value="http://h/task.html")
+    mocker.patch.object(llm_service.web, "save_page", return_value="http://h/task.html")
     long_answer = " ".join(f"word{i}" for i in range(150))
     assert len(long_answer) > 850
 

@@ -8,6 +8,8 @@ from typing import TYPE_CHECKING
 import pytest
 from hypothesis import given
 from hypothesis.strategies import characters, ip_addresses, lists, sampled_from, text, tuples
+from llm.pages import sanitize_html
+from llm.pictures import is_image_url
 from llm.reply_guards import is_job_marker_reply, strip_job_markers
 from llm.safe_fetch import validate_external_url
 from llm.service import LLMService
@@ -68,9 +70,9 @@ class TestLLMService:
             "https://example.com/noext",
         ],
     )
-    def test_validate_image_url_rejects_dangerous_urls(self, url: str) -> None:
+    def test_is_image_url_rejects_dangerous_urls(self, url: str) -> None:
         """GIVEN dangerous/invalid URL WHEN validated THEN rejected."""
-        assert self.service.validate_image_url(url) is False
+        assert is_image_url(url) is False
 
     @pytest.mark.parametrize(
         "url",
@@ -81,10 +83,10 @@ class TestLLMService:
             "https://cdn.example.com/path/to/image.gif",
         ],
     )
-    def test_validate_image_url_accepts_valid_urls(self, url: str) -> None:
+    def test_is_image_url_accepts_valid_urls(self, url: str) -> None:
         """GIVEN valid HTTP(S) image URL WHEN validated THEN accepted."""
-        self.mocker.patch.object(self.service, "_resolves_to_public", return_value=True)
-        assert self.service.validate_image_url(url) is True
+        self.mocker.patch("llm.pictures.resolves_to_public", return_value=True)
+        assert is_image_url(url) is True
 
     def test_api_key_sanitization_sk_format(self) -> None:
         """GIVEN text with a configured sk-* API key WHEN sanitized THEN key redacted.
@@ -285,7 +287,7 @@ class TestXssSanitization:
     def test_sanitize_html_strips_script_tags(self) -> None:
         """GIVEN HTML with script tag WHEN sanitized THEN script removed."""
         malicious = "<p>Hello</p><script>alert('xss')</script>"
-        result = self.service._sanitize_html(malicious)
+        result = sanitize_html(malicious)
         assert "<script>" not in result
         assert "alert" not in result
         assert "<p>Hello</p>" in result
@@ -293,14 +295,14 @@ class TestXssSanitization:
     def test_sanitize_html_strips_onclick(self) -> None:
         """GIVEN HTML with onclick attribute WHEN sanitized THEN onclick removed."""
         malicious = '<a href="#" onclick="alert(\'xss\')">Click me</a>'
-        result = self.service._sanitize_html(malicious)
+        result = sanitize_html(malicious)
         assert "onclick" not in result
         assert "<a " in result  # Tag preserved
 
     def test_sanitize_html_strips_javascript_href(self) -> None:
         """GIVEN HTML with javascript: href WHEN sanitized THEN href removed."""
         malicious = "<a href=\"javascript:alert('xss')\">Click me</a>"
-        result = self.service._sanitize_html(malicious)
+        result = sanitize_html(malicious)
         assert "javascript:" not in result
 
     def test_sanitize_html_strips_onerror(self) -> None:
@@ -310,7 +312,7 @@ class TestXssSanitization:
         safe attributes (src, alt, title) are kept; event handlers are stripped.
         """
         malicious = '<img src="x" onerror="alert(\'xss\')">'
-        result = self.service._sanitize_html(malicious)
+        result = sanitize_html(malicious)
         assert "onerror" not in result
         # img tag is now allowed; only its safe attributes survive
         assert "<img" in result
@@ -319,22 +321,22 @@ class TestXssSanitization:
     def test_sanitize_html_preserves_code_classes(self) -> None:
         """GIVEN code with class WHEN sanitized THEN class preserved."""
         safe_html = '<code class="language-python">print("hello")</code>'
-        result = self.service._sanitize_html(safe_html)
+        result = sanitize_html(safe_html)
         assert 'class="language-python"' in result
 
     def test_sanitize_html_preserves_http_links(self) -> None:
         """GIVEN HTML with http link WHEN sanitized THEN link preserved."""
         safe_html = '<a href="https://example.com">Link</a>'
-        result = self.service._sanitize_html(safe_html)
+        result = sanitize_html(safe_html)
         assert 'href="https://example.com"' in result
 
     def test_sanitize_html_strips_data_uri(self) -> None:
         """GIVEN HTML with data: URI WHEN sanitized THEN URI removed."""
         malicious = '<a href="data:text/html,<script>alert(1)</script>">Click</a>'
-        result = self.service._sanitize_html(malicious)
+        result = sanitize_html(malicious)
         assert "data:" not in result
 
-    def test_save_markdown_to_http_sanitizes_output(self, tmp_path: object) -> None:
+    def test_save_page_sanitizes_output(self, tmp_path: object) -> None:
         """GIVEN markdown with XSS WHEN saved THEN HTML is sanitized."""
         from pathlib import Path
 
@@ -349,7 +351,7 @@ class TestXssSanitization:
         # Content with script injection attempt
         content = "# Hello\n\n<script>alert('xss')</script>\n\n```python\nprint('hi')\n```"
 
-        url = self.service.save_markdown_to_http(content)
+        url = self.service.web.save_page(content)
 
         assert url is not None
         # Read the generated file
@@ -361,12 +363,12 @@ class TestXssSanitization:
         assert "alert('xss')" not in html_content
         assert "<h1>Hello</h1>" in html_content  # Heading preserved
 
-    def test_save_markdown_to_http_returns_none_for_empty_or_none(self) -> None:
+    def test_save_page_returns_none_for_empty_or_none(self) -> None:
         """GIVEN empty content WHEN saving THEN returns None without error."""
-        assert self.service.save_markdown_to_http("") is None
-        assert self.service.save_markdown_to_http(None) is None
+        assert self.service.web.save_page("") is None
+        assert self.service.web.save_page(None) is None
 
-    def test_save_markdown_to_http_derives_title_and_filename(self, tmp_path: object) -> None:
+    def test_save_page_derives_title_and_filename(self, tmp_path: object) -> None:
         """GIVEN Markdown answer WHEN saved THEN title is derived from its heading."""
         from pathlib import Path
 
@@ -377,7 +379,7 @@ class TestXssSanitization:
             }.get(key)
         )
 
-        url = self.service.save_markdown_to_http("# Full answer")
+        url = self.service.web.save_page("# Full answer")
 
         assert url is not None
         filename = url.split("/")[-1]
@@ -393,25 +395,23 @@ class TestXssSanitization:
             }.get(key)
         )
 
-    def test_save_markdown_to_http_escapes_title(self, tmp_path: object) -> None:
+    def test_save_page_escapes_title(self, tmp_path: object) -> None:
         """GIVEN a title with HTML WHEN saved THEN it is escaped, not injected."""
         from pathlib import Path
 
         self._http_registry(tmp_path)
-        url = self.service.save_markdown_to_http("body", title="</title><script>alert(1)</script>")
+        url = self.service.web.save_page("body", title="</title><script>alert(1)</script>")
         assert url is not None
         body = (Path(str(tmp_path)) / url.split("/")[-1]).read_text()
         assert "<script>alert(1)</script>" not in body
         assert "&lt;script&gt;" in body
 
-    def test_save_markdown_to_http_derives_title_from_first_line(self, tmp_path: object) -> None:
+    def test_save_page_derives_title_from_first_line(self, tmp_path: object) -> None:
         """GIVEN prose without a heading WHEN saved THEN title is the first line."""
         from pathlib import Path
 
         self._http_registry(tmp_path)
-        url = self.service.save_markdown_to_http(
-            "The quick brown fox jumps.\n\nMore detail follows."
-        )
+        url = self.service.web.save_page("The quick brown fox jumps.\n\nMore detail follows.")
         assert url is not None
         body = (Path(str(tmp_path)) / url.split("/")[-1]).read_text()
         assert "<title>The quick brown fox jumps.</title>" in body
@@ -981,14 +981,14 @@ class TestHtmlSanitizationSecurity:
     def test_preserves_safe_tags(self) -> None:
         """GIVEN safe HTML WHEN sanitized THEN tags preserved."""
         html = "<p>Hello <strong>world</strong></p>"
-        result = self.service._sanitize_html(html)
+        result = sanitize_html(html)
         assert "<p>" in result
         assert "<strong>" in result
 
     def test_strips_style_tags(self) -> None:
         """GIVEN style tag WHEN sanitized THEN removed."""
         html = "<style>body { background: red; }</style><p>Text</p>"
-        result = self.service._sanitize_html(html)
+        result = sanitize_html(html)
         assert "<style>" not in result
         assert "background" not in result
         assert "<p>" in result
@@ -1062,9 +1062,7 @@ class TestBuildMessages:
         image on a host that disallows crawlers failed the whole turn with
         HTTP 400 (2026-10-22, #linux).
         """
-        self.mocker.patch.object(
-            self.service, "_download_image_bytes", return_value=(self.PNG, "png")
-        )
+        self.mocker.patch("llm.pictures.download", return_value=(self.PNG, "png"))
         msgs = self.service._build_messages("describe this", ["https://i.example/cat.png"])
         parts = msgs[-1]["content"]
         assert parts[0] == {"type": "text", "text": "describe this"}
@@ -1075,9 +1073,7 @@ class TestBuildMessages:
 
     def test_build_messages_inlines_at_most_four_images(self) -> None:
         """Every fetch is time the user waits before the model even starts."""
-        fetch = self.mocker.patch.object(
-            self.service, "_download_image_bytes", return_value=(self.PNG, "png")
-        )
+        fetch = self.mocker.patch("llm.pictures.download", return_value=(self.PNG, "png"))
         urls = [f"https://i.example/{n}.png" for n in range(6)]
         parts = self.service._build_messages("describe these", urls)[-1]["content"]
         assert [p["type"] for p in parts] == ["text"] + ["image_url"] * 4 + ["text"] * 2
@@ -1091,7 +1087,7 @@ class TestBuildMessages:
     def test_build_messages_says_when_an_image_could_not_be_loaded(self, fetched) -> None:
         """An image the bot cannot send is left out and named, so the model
         neither fails the turn nor describes a picture it never saw."""
-        self.mocker.patch.object(self.service, "_download_image_bytes", return_value=fetched)
+        self.mocker.patch("llm.pictures.download", return_value=fetched)
         msgs = self.service._build_messages("describe this", ["https://i.example/cat.png"])
         parts = msgs[-1]["content"]
         assert [p["type"] for p in parts] == ["text", "text"]

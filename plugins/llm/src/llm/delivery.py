@@ -427,7 +427,7 @@ class Delivery:
             inline=collapsed,
             allowed=allowed,
             teaser_fn=first_line_teaser,
-            save_fn=self._host.llm_service.save_markdown_to_http,
+            save_fn=self._host.llm_service.web.save_page,
             nick_prefix=f"{nick}: ",
             save_failed_fallback=collapsed,
         )
@@ -491,7 +491,7 @@ class Delivery:
             allowed=allowed,
             # From ``text``, not the paste body: the lead is already the prefix.
             teaser_fn=lambda _t, mc: trim_teaser(_summary() or first_line_teaser(text, mc), mc),
-            save_fn=lambda t: self._host.llm_service.save_markdown_to_http(
+            save_fn=lambda t: self._host.llm_service.web.save_page(
                 t, title=_summary(), style=style
             ),
             nick_prefix=lead,

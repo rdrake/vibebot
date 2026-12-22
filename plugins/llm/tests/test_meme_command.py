@@ -69,8 +69,10 @@ def meme_plugin(plugin_env, mocker, tmp_path):
     mock_irc.state.nickToAccount.return_value = "test_account"
     plugin.registryValue.side_effect = make_registry_side_effect()
     mocker.patch.object(meme, "bundled_catalog", return_value=write_catalog(_ENTRIES, tmp_path))
-    plugin.llm_service._save_image_bytes.return_value = _HOSTED
-    plugin.llm_service._download_image_bytes.return_value = (_png_bytes(), "png")
+    plugin.llm_service.web.save_image.return_value = _HOSTED
+    plugin.fetch_picture = mocker.patch(
+        "llm.meme_maker.download", return_value=(_png_bytes(), "png")
+    )
     # The picker declines unless a test says otherwise, so a resolver miss
     # still reads as the did-you-mean list.
     plugin.llm_service.meme_pick.return_value = MemePick(
@@ -86,7 +88,7 @@ def rendered(mocker):
 
 
 def _saved(plugin) -> bytes:
-    data, ext = plugin.llm_service._save_image_bytes.call_args.args
+    data, ext = plugin.llm_service.web.save_image.call_args.args
     assert ext == "png"
     return data
 
@@ -109,7 +111,7 @@ class TestMemeCommand:
 
         plugin.meme(mock_irc, mock_msg, ["drake boyfriend | a | b"])
 
-        plugin.llm_service._save_image_bytes.assert_not_called()
+        plugin.llm_service.web.save_image.assert_not_called()
         err = mock_irc.error.call_args.args[0]
         assert "drake boyfriend" in err and "db" in err
 
@@ -123,7 +125,7 @@ class TestMemeCommand:
 
     def test_save_failure_is_reported(self, meme_plugin) -> None:
         plugin, mock_irc, mock_msg = meme_plugin
-        plugin.llm_service._save_image_bytes.return_value = None
+        plugin.llm_service.web.save_image.return_value = None
 
         plugin.meme(mock_irc, mock_msg, ["drake | a | b"])
 
@@ -137,7 +139,7 @@ class TestMemeCommand:
         plugin.meme(mock_irc, mock_msg, ["drake | a | b"])
 
         assert mock_irc.error.call_args.args[0] == "Could not draw that meme."
-        plugin.llm_service._save_image_bytes.assert_not_called()
+        plugin.llm_service.web.save_image.assert_not_called()
 
     def test_list_filters_by_word(self, meme_plugin) -> None:
         plugin, mock_irc, mock_msg = meme_plugin
@@ -184,7 +186,7 @@ class TestMemeCommand:
 
         plugin.meme(mock_irc, mock_msg, ["drake | a | b"])
 
-        plugin.llm_service._save_image_bytes.assert_not_called()
+        plugin.llm_service.web.save_image.assert_not_called()
 
 
 class TestPickerInCommand:
@@ -305,7 +307,7 @@ class TestPickerInCommand:
 
         plugin.meme(mock_irc, mock_msg, ["gym"])
 
-        plugin.llm_service._save_image_bytes.assert_not_called()
+        plugin.llm_service.web.save_image.assert_not_called()
         assert "gigachad" in mock_irc.error.call_args.args[0]
 
     def test_picker_failure_is_reported_and_booked(self, meme_plugin) -> None:
@@ -343,7 +345,7 @@ class TestMakeMemeTool:
         )
 
         assert "drake" in payload["error"] and "db" in payload["error"]
-        plugin.llm_service._save_image_bytes.assert_not_called()
+        plugin.llm_service.web.save_image.assert_not_called()
 
     def test_brief_goes_to_the_picker(self, meme_plugin) -> None:
         plugin, _, _ = meme_plugin
@@ -414,7 +416,7 @@ class TestCustomAndAliases:
 
         plugin.meme(mock_irc, mock_msg, [f"{_BG} | top | bottom"])
 
-        plugin.llm_service._download_image_bytes.assert_called_once_with(_BG)
+        assert plugin.fetch_picture.call_args.args == (_BG,)
         assert rendered.call_args.args[1] == meme_render.TOP_BOTTOM
         assert rendered.call_args.args[2] == ["top", "bottom"]
         png = _saved(plugin)
@@ -423,12 +425,12 @@ class TestCustomAndAliases:
 
     def test_image_url_download_failure_is_reported(self, meme_plugin) -> None:
         plugin, mock_irc, mock_msg = meme_plugin
-        plugin.llm_service._download_image_bytes.return_value = None
+        plugin.fetch_picture.return_value = None
 
         plugin.meme(mock_irc, mock_msg, [f"{_BG} | top | bottom"])
 
         assert mock_irc.error.call_args.args[0] == "Could not fetch that image."
-        plugin.llm_service._save_image_bytes.assert_not_called()
+        plugin.llm_service.web.save_image.assert_not_called()
         assert plugin.db.log_usage.call_args.kwargs["status"] == "error"
 
     @pytest.mark.parametrize(
@@ -444,7 +446,7 @@ class TestCustomAndAliases:
         """GIVEN a tiny PNG claiming huge dimensions WHEN used as a template
         THEN it is refused before decoding, with the usual render error."""
         plugin, mock_irc, mock_msg = meme_plugin
-        plugin.llm_service._download_image_bytes.return_value = (huge_png(*size), "png")
+        plugin.fetch_picture.return_value = (huge_png(*size), "png")
         decode = mocker.spy(ImageFile.ImageFile, "load")
 
         plugin.meme(mock_irc, mock_msg, [f"{_BG} | top | bottom"])
@@ -452,7 +454,7 @@ class TestCustomAndAliases:
         decode.assert_not_called()
 
         assert mock_irc.error.call_args.args[0] == "Could not draw that meme."
-        plugin.llm_service._save_image_bytes.assert_not_called()
+        plugin.llm_service.web.save_image.assert_not_called()
 
     def test_url_alias_downloads_its_image(self, meme_plugin) -> None:
         plugin, mock_irc, mock_msg = meme_plugin
@@ -462,7 +464,7 @@ class TestCustomAndAliases:
 
         plugin.meme(mock_irc, mock_msg, ["wojak | a | b"])
 
-        plugin.llm_service._download_image_bytes.assert_called_once_with(_BG)
+        assert plugin.fetch_picture.call_args.args == (_BG,)
         assert mock_irc.reply.call_args.args[0] == _HOSTED
 
     def test_bundled_template_downloads_nothing(self, meme_plugin) -> None:
@@ -470,7 +472,7 @@ class TestCustomAndAliases:
 
         plugin.meme(mock_irc, mock_msg, ["drake | a | b"])
 
-        plugin.llm_service._download_image_bytes.assert_not_called()
+        plugin.fetch_picture.assert_not_called()
 
     def test_registry_aliases_reach_the_resolver(self, meme_plugin, rendered) -> None:
         plugin, mock_irc, mock_msg = meme_plugin
@@ -507,7 +509,7 @@ class TestMemeUsageRow:
 
     def test_save_failure_is_an_error_row(self, meme_plugin) -> None:
         plugin, mock_irc, mock_msg = meme_plugin
-        plugin.llm_service._save_image_bytes.return_value = None
+        plugin.llm_service.web.save_image.return_value = None
 
         plugin.meme(mock_irc, mock_msg, ["drake | a | b"])
 
@@ -521,7 +523,7 @@ class TestMemeUsageRow:
 
         assert plugin.db.log_usage.call_count == 1
         assert plugin.db.log_usage.call_args.args[3] == "test-model"
-        plugin.llm_service._save_image_bytes.assert_not_called()
+        plugin.llm_service.web.save_image.assert_not_called()
 
     def test_tool_path_writes_the_same_row(self, meme_plugin) -> None:
         plugin, _, mock_msg = meme_plugin
@@ -560,7 +562,7 @@ class TestMemeOptions:
         plugin.meme(mock_irc, mock_msg, ["--font", "bogus", "drake | a | b"])
 
         assert mock_irc.error.call_args.args[0] == "Fonts: thick, thin, comic."
-        plugin.llm_service._save_image_bytes.assert_not_called()
+        plugin.llm_service.web.save_image.assert_not_called()
 
     def test_list_shows_id_name_and_count(self, meme_plugin) -> None:
         plugin, mock_irc, mock_msg = meme_plugin

@@ -150,9 +150,6 @@ def validate_external_url(url: str) -> bool:
     Returns:
         True if the URL appears safe, False otherwise
     """
-    import ipaddress
-    from urllib.parse import urlparse
-
     if not url or not url.startswith(("http://", "https://")):
         return False
 
@@ -173,3 +170,31 @@ def validate_external_url(url: str) -> bool:
         pass  # Not an IP literal — regular hostname, allow it
 
     return True
+
+
+def resolves_to_public(url: str) -> bool:
+    """Return True only if every resolved IP for the URL's host is globally
+    routable. Closes the DNS-rebinding gap in validate_external_url (which
+    accepts hostnames without resolving them)."""
+    try:
+        host = urlparse(url).hostname
+    except ValueError:
+        # urlparse raises on malformed authorities (e.g. "http://[").
+        # Inside the try so this helper never raises for any caller.
+        return False
+    if not host:
+        return False
+    try:
+        infos = socket.getaddrinfo(host, None)
+    except Exception:  # noqa: BLE001 — getaddrinfo raises UnicodeEncodeError on IDNA
+        # encoding failure, which is not an OSError subclass and would
+        # otherwise escape as a bare exception.
+        return False
+    for info in infos:
+        try:
+            ip = ipaddress.ip_address(info[4][0])
+        except ValueError:
+            return False
+        if not ip.is_global:
+            return False
+    return bool(infos)

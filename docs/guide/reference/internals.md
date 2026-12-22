@@ -59,6 +59,9 @@ plugins/llm/src/llm/
 ├── delivery.py        # Line shaping and thread-safe sending
 ├── service.py         # Completions, media, sanitisation, output shaping
 ├── turn.py            # One assistant turn: ask, run tools, check the reply
+├── webroot.py         # Stores the pages and images the bot links to
+├── pages.py           # Renders Markdown as a web page
+├── pictures.py        # Image formats, and fetching a linked image
 ├── provider.py        # Stdlib HTTP to Anthropic and xAI
 ├── assistant.py       # Tool schemas and per-route visibility (function calling)
 ├── profile.py         # Route profiles: model, prompt, overlay, and caps per mode

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 from llm.identity import Caller
+from llm.pages import embed_illustrations, strip_images
+from llm.safe_fetch import resolves_to_public
 
 
 def test_storybook_illustration_rules_scale_with_budget():
@@ -70,38 +72,34 @@ def test_extract_json_object():
 
 
 def test_embed_illustrations_basic():
-    from llm.service import LLMService as S
 
     md = "Intro [[illustration:1]] middle [[illustration:11]] end"
     illos = {1: ("cat", "u1.jpg"), 11: ("dog", "u11.jpg")}
-    out, used = S._embed_illustrations(md, illos)
+    out, used = embed_illustrations(md, illos)
     assert "![cat](u1.jpg)" in out and "*cat*" in out
     assert "![dog](u11.jpg)" in out
     assert used == {1, 11}
 
 
 def test_embed_duplicate_marker_first_wins():
-    from llm.service import LLMService as S
 
     md = "[[illustration:2]] x [[illustration:2]]"
-    out, used = S._embed_illustrations(md, {2: ("c", "u.jpg")})
+    out, used = embed_illustrations(md, {2: ("c", "u.jpg")})
     assert out.count("![c](u.jpg)") == 1
     assert "[[illustration:2]]" not in out
     assert used == {2}
 
 
 def test_embed_orphan_marker_removed():
-    from llm.service import LLMService as S
 
-    out, used = S._embed_illustrations("a [[illustration:9]] b", {1: ("c", "u")})
+    out, used = embed_illustrations("a [[illustration:9]] b", {1: ("c", "u")})
     assert "[[illustration:9]]" not in out and used == set()
 
 
 def test_embed_strips_user_injected_image():
-    from llm.service import LLMService as S
 
     md = "![evil](http://evil/p.png) tale [[illustration:1]]"
-    out, used = S._embed_illustrations(S._strip_untrusted_markup(md), {1: ("c", "u.jpg")})
+    out, used = embed_illustrations(strip_images(md), {1: ("c", "u.jpg")})
     assert "evil" not in out
     assert "![c](u.jpg)" in out
 
@@ -406,11 +404,11 @@ def test_generate_storybook_none_when_story_fails(make_service, mocker):
 def test_resolves_to_public(make_service, mocker):
     service, plugin = make_service()
     mocker.patch("socket.getaddrinfo", return_value=[(2, 1, 6, "", ("127.0.0.1", 443))])
-    assert service._resolves_to_public("http://rebind.example/x.png") is False
+    assert resolves_to_public("http://rebind.example/x.png") is False
     mocker.patch("socket.getaddrinfo", return_value=[(2, 1, 6, "", ("93.184.216.34", 443))])
-    assert service._resolves_to_public("http://example.com/x.png") is True
+    assert resolves_to_public("http://example.com/x.png") is True
     # no host / unresolvable → False
-    assert service._resolves_to_public("not-a-url") is False
+    assert resolves_to_public("not-a-url") is False
 
 
 def test_resolves_to_public_false_on_unicode_encode_error(make_service, mocker):
@@ -422,7 +420,7 @@ def test_resolves_to_public_false_on_unicode_encode_error(make_service, mocker):
         "socket.getaddrinfo",
         side_effect=UnicodeEncodeError("idna", "x", 0, 1, "label empty or too long"),
     )
-    assert service._resolves_to_public("http://example.com/x.png") is False
+    assert resolves_to_public("http://example.com/x.png") is False
 
 
 def test_storybook_job_records_canon_event(plugin_env, tmp_path, mocker):
@@ -609,7 +607,7 @@ def test_a_page_that_cannot_be_saved_is_no_story(make_service, mocker, tmp_path)
         "_generate_story_struct",
         return_value={"title": "T", "story_markdown": "Once.", "illustrations": []},
     )
-    mocker.patch.object(service, "save_markdown_to_http", return_value=None)
+    mocker.patch.object(service.web, "save_page", return_value=None)
 
     assert service.generate_storybook("brief", channel="#c", persona="v") is None
 

@@ -46,7 +46,7 @@ OWN_HOSTS = frozenset({"irc.rdrake.org", "paste.boxlabs.uk"})
 # Shape the model invented: our host, but a path and filename scheme that has
 # never existed.
 FABRICATED = "https://irc.rdrake.org/llm/image/9c8e7f4b-rdrake-dismantling-vibebot.png"
-# Shape _save_image_bytes actually returns.
+# Shape save_image actually returns.
 REAL_MINTED = "https://paste.boxlabs.uk/img/img_6a6e571adf508.jpg"
 
 

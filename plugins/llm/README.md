@@ -40,6 +40,9 @@ src/llm/
 ├── reply_guards.py     # Spots bad replies: nudges a retry, keeps them out of history
 ├── safe_fetch.py       # Fetches a supplied URL, never a private address
 ├── client_clock.py     # A user's time zone, stored or asked of their client
+├── webroot.py          # Stores the pages and images the bot links to
+├── pages.py            # Renders Markdown as a web page
+├── pictures.py         # Image formats, and fetching a linked image
 ├── github.py           # Reads GitHub links through GitHub's public API
 ├── spaceweather.py     # Space-weather feeds, parsing and astronomy
 ├── aurora.py           # The aurora tool and the storm announcer
@@ -76,7 +79,7 @@ Boundaries to respect:
 | `@tz`, `@model`, `@channels`, `@names` | none | |
 | `@verseopt`, `@rp`, `@verse`, `@look`, `@who` | `llm.verse` | Verse participation |
 | `@canon`, `@versedit` | `llm.verse.edit` | Canon editing |
-| `@versedump`, `@versepurge`, `@versecompact` | `llm.verse.gm` | GM operations; the two-step `@versepurge` wipe lives in `plugin.py` |
+| `@versedump`, `@versepurge`, `@versecompact` | `llm.verse.gm` | GM operations; see `verse/operator.py` |
 
 Rate limiting covers four command families (`ask`, `draw`, `meme`, `story`), each with registered and trusted tiers; `ask` also has an unregistered tier, while `draw`, `meme` and `story` require an authenticated account. The [operator guide](https://rdrake.github.io/vibebot/operator/rate-limiting-security/) documents the matrix and defaults.
 
@@ -84,7 +87,7 @@ Rate limiting covers four command families (`ask`, `draw`, `meme`, `story`), eac
 
 1. **Thread-safe API keys**: `apikeys.api_key_for()` reads the key from the environment on each call and `provider.py` puts it in that request's headers; the plugin never mutates environment variables.
 2. **API key sanitization**: `_sanitize()` strips keys from every error message before logging.
-3. **URL validation**: `validate_image_url()` blocks non-HTTP schemes (`javascript:`, `data:`, `file:`, `ftp:`), path traversal, and non-image extensions.
+3. **URL validation**: `pictures.is_image_url()` blocks non-HTTP schemes (`javascript:`, `data:`, `file:`, `ftp:`), path traversal, and non-image extensions.
 4. **Output defences**: generated output is sanitized against IRC command injection, and rendered HTML passes through nh3.
 
 ## Testing

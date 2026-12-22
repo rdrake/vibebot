@@ -33,7 +33,7 @@ PNG = b"\x89PNG\r\n\x1a\nedited"
 def service(make_service, monkeypatch) -> LLMService:  # type: ignore[no-untyped-def]
     svc, _plugin = make_service()
     monkeypatch.setenv("XAI_API_KEY", "xai-test")
-    svc._save_image_bytes = lambda data, ext="png": EDITED if data == PNG else None  # type: ignore[method-assign]
+    svc.web.save_image = lambda data, ext="png": EDITED if data == PNG else None  # type: ignore[method-assign]
     return svc
 
 
@@ -122,7 +122,7 @@ class TestImageEdit:
         def _fail(data: bytes, ext: str = "png") -> str:
             raise OSError("disk full")
 
-        service._save_image_bytes = _fail
+        service.web.save_image = _fail
 
         result = service.image_edit(CAPTIONED, "x")
 
@@ -152,7 +152,7 @@ def meme_plugin(plugin_env, mocker, tmp_path):
     mock_irc.state.nickToAccount.return_value = "test_account"
     plugin.registryValue.side_effect = make_registry_side_effect()
     mocker.patch.object(meme, "bundled_catalog", return_value=write_catalog(_ENTRIES, tmp_path))
-    plugin.llm_service._save_image_bytes.return_value = CAPTIONED
+    plugin.llm_service.web.save_image.return_value = CAPTIONED
     plugin.llm_service.image_edit.return_value = ImageResult(
         content=EDITED, cost=0.022, model="xai/grok-imagine-image", url=EDITED
     )
@@ -190,7 +190,7 @@ class TestPictureFromThePicker:
             ("meme-render", 0.0),
             ("xai/grok-imagine-image", 0.022),
         ]
-        assert plugin.llm_service._save_image_bytes.call_args.args[0].startswith(b"\x89PNG")
+        assert plugin.llm_service.web.save_image.call_args.args[0].startswith(b"\x89PNG")
 
     def test_refused_edit_keeps_the_captioned_meme(self, meme_plugin) -> None:
         from llm.service import MemePick
@@ -269,7 +269,7 @@ class TestPictureFromThePicker:
         plugin.llm_service.meme_pick.return_value = MemePick(
             '{"template": "drake", "lines": ["a", "b"]}', "test-model"
         )
-        plugin.llm_service._save_image_bytes.return_value = None
+        plugin.llm_service.web.save_image.return_value = None
 
         plugin.meme(mock_irc, mock_msg, ["waiting for ci"])
 
@@ -385,7 +385,7 @@ def slot_plugin(plugin_env, mocker, tmp_path):
         ],
     }
     mocker.patch.object(meme, "bundled_catalog", return_value=write_catalog([entry], images))
-    plugin.llm_service._save_image_bytes.return_value = CAPTIONED
+    plugin.llm_service.web.save_image.return_value = CAPTIONED
     # Keyed on the description, not call order: the slots generate on
     # pool threads.
     pictures = {"a cat": _picture_png("red"), "a dog": _picture_png("blue")}
@@ -401,7 +401,7 @@ def slot_plugin(plugin_env, mocker, tmp_path):
 def _saved_image(plugin):
     from PIL import Image
 
-    return Image.open(io.BytesIO(plugin.llm_service._save_image_bytes.call_args.args[0]))
+    return Image.open(io.BytesIO(plugin.llm_service.web.save_image.call_args.args[0]))
 
 
 class TestSlotPictures:

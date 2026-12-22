@@ -6,8 +6,10 @@ import threading
 from typing import TYPE_CHECKING
 
 import pytest
-from llm import provider
+from llm import pictures, provider
 from llm import service as service_module
+from llm.pictures import image_format, is_image_url, png_to_jpeg
+from llm.safe_fetch import resolves_to_public
 
 from .conftest import make_completion_response
 
@@ -31,7 +33,7 @@ def _blocked() -> provider.Picture:
 
 
 class TestImageSaving:
-    """Tests for _save_image_bytes functionality."""
+    """Tests for save_image functionality."""
 
     @pytest.fixture(autouse=True)
     def setup(self, make_service, mocker: MockerFixture) -> None:
@@ -43,7 +45,7 @@ class TestImageSaving:
             fileCleanupAge=24,
         )
 
-    def test_save_image_bytes_success(self, tmp_path: object) -> None:
+    def testsave_image_success(self, tmp_path: object) -> None:
         """GIVEN valid image bytes WHEN saving THEN returns URL."""
         self.mock_plugin.registryValue = self.mocker.Mock(
             side_effect=lambda key, channel=None: {
@@ -53,13 +55,13 @@ class TestImageSaving:
         )
 
         image_data = b"\x89PNG\r\n\x1a\n" + b"fake image data"
-        result = self.service._save_image_bytes(image_data)
+        result = self.service.web.save_image(image_data)
 
         assert result is not None
         assert result.startswith("https://example.com/llm/img_")
         assert result.endswith(".png")
 
-    def test_save_image_bytes_magic_bytes_override_extension(self, tmp_path: object) -> None:
+    def testsave_image_magic_bytes_override_extension(self, tmp_path: object) -> None:
         """GIVEN JPEG magic bytes but extension='png' WHEN saving THEN uses jpg."""
         self.mock_plugin.registryValue = self.mocker.Mock(
             side_effect=lambda key, channel=None: {
@@ -69,26 +71,26 @@ class TestImageSaving:
         )
 
         jpeg_data = b"\xff\xd8\xff\xe0" + b"fake jpeg payload"
-        result = self.service._save_image_bytes(jpeg_data, extension="png")
+        result = self.service.web.save_image(jpeg_data, extension="png")
 
         assert result is not None
         assert result.endswith(".jpg")
 
-    # --- _detect_image_format tests ---
+    # --- image_format tests ---
 
-    def test_detect_image_format_jpeg(self) -> None:
+    def testimage_format_jpeg(self) -> None:
         """GIVEN JPEG magic bytes THEN returns 'jpg'."""
-        assert self.service._detect_image_format(b"\xff\xd8\xff\xe0data") == "jpg"
+        assert image_format(b"\xff\xd8\xff\xe0data") == "jpg"
 
-    def test_detect_image_format_webp(self) -> None:
+    def testimage_format_webp(self) -> None:
         """GIVEN WebP magic bytes THEN returns 'webp'."""
-        assert self.service._detect_image_format(b"RIFF\x00\x00\x00\x00WEBPdata") == "webp"
+        assert image_format(b"RIFF\x00\x00\x00\x00WEBPdata") == "webp"
 
-    def test_detect_image_format_unknown(self) -> None:
+    def testimage_format_unknown(self) -> None:
         """GIVEN unknown bytes THEN returns None."""
-        assert self.service._detect_image_format(b"unknown data") is None
+        assert image_format(b"unknown data") is None
 
-    def test_convert_png_to_jpeg_rgba(self) -> None:
+    def test_png_to_jpeg_rgba(self) -> None:
         """GIVEN RGBA PNG WHEN converting THEN strips alpha and returns JPEG."""
         from io import BytesIO
 
@@ -99,14 +101,14 @@ class TestImageSaving:
         img.save(buf, format="PNG")
         png_bytes = buf.getvalue()
 
-        jpeg_bytes, ext = self.service._convert_png_to_jpeg(png_bytes)
+        jpeg_bytes, ext = png_to_jpeg(png_bytes)
         assert ext == "jpg"
         assert jpeg_bytes[:3] == b"\xff\xd8\xff"
 
     def test_convert_invalid_png_falls_back(self) -> None:
         """GIVEN invalid PNG data WHEN converting THEN falls back to original."""
         bad_data = b"\x89PNG\r\n\x1a\ngarbage"
-        result_bytes, ext = self.service._convert_png_to_jpeg(bad_data)
+        result_bytes, ext = png_to_jpeg(bad_data)
         assert ext == "png"
         assert result_bytes == bad_data
 
@@ -128,14 +130,14 @@ class TestImageSaving:
         buf = BytesIO()
         img.save(buf, format="PNG")
 
-        result = self.service._save_image_bytes(buf.getvalue())
+        result = self.service.web.save_image(buf.getvalue())
         assert result is not None
         assert result.endswith(".jpg")
 
         jpg_files = list(Path(str(tmp_path)).glob("img_*.jpg"))
         assert len(jpg_files) == 1
 
-    def test_save_image_bytes_writes_file(self, tmp_path: object) -> None:
+    def testsave_image_writes_file(self, tmp_path: object) -> None:
         """GIVEN image bytes WHEN saving THEN file exists on disk."""
         from pathlib import Path
 
@@ -147,7 +149,7 @@ class TestImageSaving:
         )
 
         image_data = b"\x89PNG\r\n\x1a\nfake"
-        self.service._save_image_bytes(image_data)
+        self.service.web.save_image(image_data)
 
         png_files = list(Path(str(tmp_path)).glob("img_*.png"))
         assert len(png_files) == 1
@@ -207,7 +209,7 @@ class TestImageGenerationWithBase64:
         msg = self._make_mock_msg()
 
         self.mocker.patch("llm.service.provider.draw", return_value=_picture())
-        self.mocker.patch.object(self.service, "_save_image_bytes", return_value=None)
+        self.mocker.patch.object(self.service.web, "save_image", return_value=None)
         self.service.image_generation("a cat", irc=irc, msg=msg)
 
         # Should have called queueMsg twice - once for active, once for done
@@ -246,7 +248,7 @@ class TestImageGenerationWithBase64:
 
 
 class TestCleanupWithImages:
-    """Tests for _cleanup_old_files with image extensions."""
+    """Tests for _prune with image extensions."""
 
     @pytest.fixture(autouse=True)
     def setup(self, make_service) -> None:
@@ -269,7 +271,7 @@ class TestCleanupWithImages:
         (Path(str(tmp_path)) / "other.txt").write_text("ignored")
 
         # Set max_files to 0 to force cleanup of all
-        self.service._cleanup_old_files(str(tmp_path), max_age_hours=0, max_files=0)
+        self.service.web._prune(str(tmp_path), max_age_hours=0, max_files=0)
 
         # All recognized files should be deleted, txt should remain
         assert not (Path(str(tmp_path)) / "code_abc.html").exists()
@@ -282,7 +284,7 @@ class TestCleanupWithImages:
 
 
 class TestCleanupLock:
-    """Test that _cleanup_old_files uses a lock for thread safety (Fix 5)."""
+    """Test that _prune survives running twice at once."""
 
     @pytest.fixture(autouse=True)
     def setup(self, make_service) -> None:
@@ -292,7 +294,7 @@ class TestCleanupLock:
         )
 
     def test_cleanup_serializes_concurrent_calls(self, tmp_path: object) -> None:
-        """GIVEN concurrent cleanup calls WHEN running THEN lock prevents races."""
+        """GIVEN concurrent cleanup calls WHEN running THEN none of them raises."""
         from pathlib import Path
 
         # Create a test file
@@ -302,7 +304,7 @@ class TestCleanupLock:
 
         def run_cleanup() -> None:
             try:
-                self.service._cleanup_old_files(str(tmp_path), max_age_hours=0, max_files=0)
+                self.service.web._prune(str(tmp_path), max_age_hours=0, max_files=0)
             except Exception as e:
                 errors.append(e)
 
@@ -325,22 +327,22 @@ class TestHTTPFileManagement:
         self.make_service = make_service
         self.service, self.mock_plugin = make_service()
 
-    def test_get_http_paths_localhost_fallback(self) -> None:
-        """GIVEN no httpRoot/httpUrlBase and no publicUrl WHEN get_http_paths called THEN falls back to localhost with port."""
+    def test_paths_localhost_fallback(self) -> None:
+        """GIVEN no httpRoot/httpUrlBase and no publicUrl WHEN paths called THEN falls back to localhost with port."""
         self.mock_plugin.registryValue = self.mocker.Mock(
             side_effect=lambda key, *a, **kw: {"httpRoot": "", "httpUrlBase": ""}.get(key, "")
         )
-        mock_conf = self.mocker.patch("llm.service.conf")
+        mock_conf = self.mocker.patch("llm.webroot.conf")
         mock_conf.supybot.directories.data.web.dirize.return_value = "/tmp/web"
         mock_conf.supybot.servers.http.publicUrl.return_value = ""
         mock_conf.supybot.servers.http.port.return_value = 8080
 
-        http_root, url_base = self.service.get_http_paths()
+        http_root, url_base = self.service.web.paths()
 
         assert http_root == "/tmp/web"
         assert "localhost:8080" in url_base
 
-    def test_get_http_paths_uses_limnoria_public_url(self) -> None:
+    def test_paths_uses_limnoria_public_url(self) -> None:
         """Empty httpUrlBase falls back to Limnoria's publicUrl plus /llm, so
         posted links are ones people can open (configuration.md)."""
         self.mock_plugin.registryValue = self.mocker.Mock(
@@ -348,11 +350,11 @@ class TestHTTPFileManagement:
                 key, ""
             )
         )
-        mock_conf = self.mocker.patch("llm.service.conf")
+        mock_conf = self.mocker.patch("llm.webroot.conf")
         mock_conf.supybot.servers.http.publicUrl.return_value = "https://bot.example/"
         mock_conf.supybot.servers.http.port.return_value = 8080
 
-        assert self.service.get_http_paths() == ("/srv/web", "https://bot.example/llm")
+        assert self.service.web.paths() == ("/srv/web", "https://bot.example/llm")
 
     def test_scheduled_cleanup_uses_the_configured_age(self, tmp_path: object) -> None:
         """The scheduler passes no arguments: fileCleanupAge decides what goes."""
@@ -375,26 +377,26 @@ class TestHTTPFileManagement:
         old_mtime = time.time() - 25 * 3600
         os.utime(str(old_file), (old_mtime, old_mtime))
 
-        self.service.run_scheduled_cleanup()
+        self.service.web.clean_up()
 
         assert not old_file.exists()
         assert new_file.exists()
 
-    def test_save_markdown_to_http_oserror_returns_none(self) -> None:
-        """GIVEN mkdir raises OSError WHEN save_markdown_to_http called THEN returns None."""
+    def test_save_page_oserror_returns_none(self) -> None:
+        """GIVEN mkdir raises OSError WHEN save_page called THEN returns None."""
         self.mocker.patch.object(
-            self.service,
-            "get_http_paths",
+            self.service.web,
+            "paths",
             return_value=("/nonexistent/path", "http://x"),
         )
-        self.mocker.patch("llm.service.Path.mkdir", side_effect=OSError("disk full"))
+        self.mocker.patch("llm.webroot.Path.mkdir", side_effect=OSError("disk full"))
 
-        result = self.service.save_markdown_to_http("# hello world")
+        result = self.service.web.save_page("# hello world")
 
         assert result is None
 
-    def test_cleanup_old_files_deletes_old_preserves_new(self, tmp_path: object) -> None:
-        """GIVEN old and new files WHEN _cleanup_old_files called THEN deletes old, keeps new."""
+    def test_prune_deletes_old_preserves_new(self, tmp_path: object) -> None:
+        """GIVEN old and new files WHEN _prune called THEN deletes old, keeps new."""
         import os
         import time
         from pathlib import Path
@@ -409,12 +411,12 @@ class TestHTTPFileManagement:
         old_mtime = time.time() - (25 * 3600)
         os.utime(str(old_file), (old_mtime, old_mtime))
 
-        self.service._cleanup_old_files(str(dir_path), max_age_hours=24, max_files=100)
+        self.service.web._prune(str(dir_path), max_age_hours=24, max_files=100)
 
         assert not old_file.exists()
         assert new_file.exists()
 
-    def test_cleanup_old_files_caps_recent_files(self, tmp_path: object) -> None:
+    def test_prune_caps_recent_files(self, tmp_path: object) -> None:
         """GIVEN 5 recent files WHEN max_files=2 THEN only 2 newest remain."""
         import time
         from pathlib import Path
@@ -431,14 +433,14 @@ class TestHTTPFileManagement:
             os.utime(str(f), (mtime, mtime))
             files.append(f)
 
-        self.service._cleanup_old_files(str(dir_path), max_age_hours=9999, max_files=2)
+        self.service.web._prune(str(dir_path), max_age_hours=9999, max_files=2)
 
         remaining = list(dir_path.glob("*.html"))
         assert len(remaining) == 2
 
-    def test_cleanup_old_files_nonexistent_dir_no_error(self) -> None:
-        """GIVEN nonexistent directory WHEN _cleanup_old_files called THEN no error raised."""
-        self.service._cleanup_old_files("/nonexistent/path", max_age_hours=24, max_files=100)
+    def test_prune_nonexistent_dir_no_error(self) -> None:
+        """GIVEN nonexistent directory WHEN _prune called THEN no error raised."""
+        self.service.web._prune("/nonexistent/path", max_age_hours=24, max_files=100)
 
 
 class TestImageUrlSsrfProtection:
@@ -452,31 +454,29 @@ class TestImageUrlSsrfProtection:
 
     def test_blocks_localhost(self) -> None:
         """GIVEN localhost URL WHEN validated THEN rejected."""
-        assert self.service.validate_image_url("http://localhost/image.png") is False
-        assert self.service.validate_image_url("http://127.0.0.1/image.png") is False
+        assert is_image_url("http://localhost/image.png") is False
+        assert is_image_url("http://127.0.0.1/image.png") is False
 
     def test_blocks_private_ranges(self) -> None:
         """GIVEN private IP range URLs WHEN validated THEN rejected."""
-        assert self.service.validate_image_url("http://192.168.1.1/image.png") is False
-        assert self.service.validate_image_url("http://10.0.0.1/image.png") is False
-        assert self.service.validate_image_url("http://172.16.0.1/image.png") is False
+        assert is_image_url("http://192.168.1.1/image.png") is False
+        assert is_image_url("http://10.0.0.1/image.png") is False
+        assert is_image_url("http://172.16.0.1/image.png") is False
 
     def test_blocks_metadata_endpoints(self) -> None:
         """GIVEN cloud metadata endpoint WHEN validated THEN rejected."""
-        assert self.service.validate_image_url("http://169.254.169.254/image.png") is False
+        assert is_image_url("http://169.254.169.254/image.png") is False
 
     def test_allows_public_urls(self) -> None:
         """GIVEN public URL WHEN validated THEN accepted."""
         # Note: This test requires DNS resolution, so we mock the resolver
-        self.mocker.patch.object(self.service, "_resolves_to_public", return_value=True)
-        assert self.service.validate_image_url("https://example.com/image.png") is True
+        self.mocker.patch("llm.pictures.resolves_to_public", return_value=True)
+        assert is_image_url("https://example.com/image.png") is True
 
     def test_resolver_fails_closed(self) -> None:
         """GIVEN DNS resolution failure WHEN checking host THEN blocked."""
         assert (
-            self.service._resolves_to_public(
-                "http://definitely-not-a-valid-hostname-12345.invalid/x.png"
-            )
+            resolves_to_public("http://definitely-not-a-valid-hostname-12345.invalid/x.png")
             is False
         )
 
@@ -494,46 +494,27 @@ class TestDownloadImageBytes:
 
     def _serve(self, content_type: str) -> Mock:
         return self.mocker.patch(
-            "llm.service.fetch_public_bytes", return_value=(self.DATA, content_type)
+            "llm.pictures.fetch_public_bytes", return_value=(self.DATA, content_type)
         )
 
     def test_a_public_image_downloads(self) -> None:
         """A bare Content-Type with no parameters names the extension."""
         self._serve("image/png")
 
-        assert self.service._download_image_bytes(self.URL) == (self.DATA, "png")
+        assert pictures.download(self.URL, log=self.service.log) == (self.DATA, "png")
 
     def test_an_unsafe_url_is_never_fetched(self) -> None:
         fetch = self._serve("image/png")
 
-        assert self.service._download_image_bytes("http://127.0.0.1/cat.png") is None
+        assert pictures.download("http://127.0.0.1/cat.png", log=self.service.log) is None
         fetch.assert_not_called()
 
     def test_a_refused_fetch_is_none(self) -> None:
         """A private address, redirect, oversize body or deadline: the pinned
         fetch refuses (see test_pinned_fetch.py) and nothing is returned."""
-        self.mocker.patch("llm.service.fetch_public_bytes", return_value=None)
+        self.mocker.patch("llm.pictures.fetch_public_bytes", return_value=None)
 
-        assert self.service._download_image_bytes(self.URL) is None
-
-
-class TestFilterImages:
-    """Image URLs pasted into @ask reach the vision model once validated."""
-
-    def test_valid_urls_pass_and_invalid_ones_drop(self, make_service, mocker) -> None:  # type: ignore[no-untyped-def]
-        service, _plugin = make_service()
-        mocker.patch.object(service, "_resolves_to_public", return_value=True)
-
-        kept = service._filter_images(
-            ["https://x.example/a.png", "javascript:alert(1).png", "https://x.example/b.jpg"]
-        )
-
-        assert kept == ["https://x.example/a.png", "https://x.example/b.jpg"]
-
-    def test_nothing_valid_is_none(self, make_service) -> None:  # type: ignore[no-untyped-def]
-        service, _plugin = make_service()
-        assert service._filter_images(["javascript:alert(1).png"]) is None
-        assert service._filter_images([]) is None
+        assert pictures.download(self.URL, log=self.service.log) is None
 
 
 class TestDrawAutoRewrite:
@@ -581,8 +562,8 @@ class TestDrawAutoRewrite:
         self.mocker.patch("llm.service.provider.draw", side_effect=[empty_resp, success_resp])
         self.mocker.patch("llm.service.provider.chat", return_value=rewrite_resp)
         self.mocker.patch.object(
-            self.service,
-            "_save_image_bytes",
+            self.service.web,
+            "save_image",
             return_value="https://example.com/llm/img_local.png",
         )
         result = self.service.image_generation("a dangerous cat")
@@ -604,8 +585,8 @@ class TestDrawAutoRewrite:
         )
         self.mocker.patch("llm.service.provider.chat", return_value=rewrite_resp)
         self.mocker.patch.object(
-            self.service,
-            "_save_image_bytes",
+            self.service.web,
+            "save_image",
             return_value="https://example.com/llm/img_local.png",
         )
         result = self.service.image_generation("bad prompt")
@@ -629,8 +610,8 @@ class TestDrawAutoRewrite:
             side_effect=[rewrite1, rewrite2],
         )
         self.mocker.patch.object(
-            self.service,
-            "_save_image_bytes",
+            self.service.web,
+            "save_image",
             return_value="https://example.com/llm/img_local.png",
         )
         result = self.service.image_generation("test prompt")
@@ -741,7 +722,7 @@ class TestDrawAutoRewrite:
         self.mocker.patch("llm.service.provider.draw", side_effect=[empty_resp, success_resp])
         self.mocker.patch("llm.service.provider.chat", return_value=rewrite_resp)
         self.mocker.patch.object(
-            self.service, "_save_image_bytes", return_value="https://example.com/llm/img_a.png"
+            self.service.web, "save_image", return_value="https://example.com/llm/img_a.png"
         )
         result = self.service.image_generation("test prompt")
 
@@ -907,7 +888,7 @@ class TestImageGenerationPaths:
     def test_xai_model_kwargs(self) -> None:
         """GIVEN xai model WHEN _attempt_image_generation called THEN asks for high quality."""
         mock_img_gen = self.mocker.patch("llm.service.provider.draw", return_value=_picture())
-        self.mocker.patch.object(self.service, "_save_image_bytes", return_value=None)
+        self.mocker.patch.object(self.service.web, "save_image", return_value=None)
 
         self.service._attempt_image_generation("cat", "xai/grok-imagine-image", 30)
 
@@ -928,7 +909,7 @@ class TestImageGenerationPaths:
         16:9 (2026-09-19). The planner knows it is a poster; it says so.
         """
         mock_img_gen = self.mocker.patch("llm.service.provider.draw", return_value=_picture())
-        self.mocker.patch.object(self.service, "_save_image_bytes", return_value=None)
+        self.mocker.patch.object(self.service.web, "save_image", return_value=None)
 
         self.service._attempt_image_generation("cat", "xai/grok-imagine-image", 30, aspect=aspect)
 
@@ -937,7 +918,7 @@ class TestImageGenerationPaths:
     def test_unknown_aspect_is_ignored(self) -> None:
         """GIVEN a shape the map does not know WHEN drawing THEN xAI keeps `auto`."""
         mock_img_gen = self.mocker.patch("llm.service.provider.draw", return_value=_picture())
-        self.mocker.patch.object(self.service, "_save_image_bytes", return_value=None)
+        self.mocker.patch.object(self.service.web, "save_image", return_value=None)
 
         self.service._attempt_image_generation("cat", "xai/grok-imagine-image", 30, aspect="wide")
 
@@ -947,7 +928,7 @@ class TestImageGenerationPaths:
         """GIVEN a picture but save fails WHEN _attempt_image_generation called
         THEN returns error, still carrying the generation the provider billed."""
         self.mocker.patch("llm.service.provider.draw", return_value=_picture(cost=0.07))
-        self.mocker.patch.object(self.service, "_save_image_bytes", return_value=None)
+        self.mocker.patch.object(self.service.web, "save_image", return_value=None)
 
         result = self.service._attempt_image_generation("cat", "xai/grok-imagine-image", 30)
 
@@ -1080,7 +1061,7 @@ class TestXaiModerationArmsTheRewrite:
             return_value=make_completion_response("a tasteful party scene"),
         )
         mocker.patch.object(
-            service, "_save_image_bytes", return_value="https://example.com/llm/img_a.png"
+            service.web, "save_image", return_value="https://example.com/llm/img_a.png"
         )
 
         result = service.image_generation("bunga bunga party")

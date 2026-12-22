@@ -2,51 +2,40 @@
 
 from __future__ import annotations
 
-import base64
 import contextlib
 import hashlib
-import html
-import ipaddress
 import json
 import random
 import re
-import socket
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, tzinfo
-from pathlib import Path
 from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple
-from urllib.parse import urlparse
 
-import markdown
-import nh3
-import supybot.conf as conf
 import supybot.ircdb as ircdb
 import supybot.ircmsgs as ircmsgs
 import supybot.ircutils as ircutils
 import supybot.log as log
-from pygments.formatters import HtmlFormatter
 from supybot.i18n import PluginInternationalization
-from supybot.utils.file import AtomicFile
 
-from . import agenda, apikeys, github, provider
+from . import agenda, apikeys, github, pictures, provider
 from .context import Role
 from .delivery import irc_has_caps, truncate_to_word_boundary
 from .identity import Caller
+from .pages import embed_illustrations, strip_images
 from .prompts import (
     MEME_PICK_PROMPT,
     MEME_SEARCH_NOTE,
     MEMORY_CLEANUP_PROMPT,
     MEMORY_EXTRACTION_PROMPT,
 )
-from .redirects import no_redirect_opener
-from .reply_guards import image_url_host
-from .safe_fetch import fetch_public_bytes, validate_external_url
+from .safe_fetch import validate_external_url
 from .tracing import TraceFilter
 from .turn import AssistantResult, AssistantTurn, TurnRequest
 from .typing_holds import TypingHolds
 from .usertz import SOURCE_CTCP, SOURCE_SET, UTC_DEFAULT, UserTz
+from .webroot import WebRoot
 
 # When a safety rewrite has grown enough to be worth a log line. Not a limit --
 # the rewrite is allowed to say the thing another way, and another way is
@@ -158,152 +147,6 @@ def account_from_server_tags(msg: IrcMsg) -> str | None:
         return tag
     return None
 
-
-# Pre-generated Pygments CSS for a light syntax theme (constant across calls).
-# Light to match the reading-friendly page background; "friendly" is soft on the
-# eyes while keeping good token contrast on an off-white code block.
-_PYGMENTS_CSS: str = HtmlFormatter(style="friendly").get_style_defs(".highlight")
-
-# Head/CSS blocks for generated HTML pages. Two themes: the storybook parchment
-# for @story pages and a plain readable default for answers and code pastes.
-# Saved pages are baked static files — a theme change only affects future pages.
-
-_STORYBOOK_FONTS_HEAD: str = """\
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Cinzel+Decorative:wght@700;900&family=Playfair+Display:ital,wght@0,600;0,800;1,600&family=EB+Garamond:ital,wght@0,400;0,500;1,400;1,500&display=swap">"""
-
-_STORYBOOK_CSS: str = r"""
-:root {
-  --ink: #3a2c1c; --ink-soft: #5c4a35; --accent: #8a2b2b; --gold: #9a7b3f;
-  --parchment: #f4e8cf; --parchment-deep: #ecdcb8; --desk: #271d15;
-}
-* { box-sizing: border-box; }
-html {
-  background: var(--desk);
-  background-image:
-    radial-gradient(ellipse at 50% 18%, rgba(120,90,55,0.45), transparent 60%),
-    radial-gradient(ellipse at 50% 120%, rgba(0,0,0,0.55), transparent 70%);
-  min-height: 100%;
-}
-body {
-  max-width: 720px; margin: 44px auto; padding: 60px 64px;
-  background-color: var(--parchment);
-  background-image:
-    radial-gradient(ellipse at 50% 0%, rgba(255,250,235,0.55), transparent 55%),
-    url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='160' height='160'%3E%3Cfilter id='n'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.85' numOctaves='2'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23n)' opacity='0.05'/%3E%3C/svg%3E");
-  color: var(--ink);
-  font-family: 'EB Garamond', Georgia, 'Times New Roman', serif;
-  font-size: 1.24rem; line-height: 1.78; text-align: justify; hyphens: auto;
-  text-rendering: optimizeLegibility; font-feature-settings: "liga", "kern";
-  border: 1px solid rgba(122,45,45,0.35);
-  box-shadow:
-    0 0 0 7px var(--parchment), 0 0 0 9px rgba(154,123,63,0.55),
-    0 26px 60px rgba(0,0,0,0.55), inset 0 0 130px rgba(120,80,40,0.18);
-  animation: pageIn 0.8s ease both;
-}
-@keyframes pageIn { from { opacity: 0; transform: translateY(14px); } to { opacity: 1; transform: none; } }
-::selection { background: rgba(154,123,63,0.32); }
-p { margin: 1em 0; }
-body > p:first-of-type::first-letter {
-  font-family: 'Cinzel Decorative', serif; font-weight: 700;
-  font-size: 4.4rem; line-height: 0.74; float: left;
-  margin: 0.06em 0.1em -0.04em 0; color: var(--accent);
-  text-shadow: 1px 1px 0 rgba(154,123,63,0.45);
-}
-strong { color: var(--accent); font-weight: 600; }
-em { font-style: italic; }
-a { color: var(--accent); text-decoration: underline; text-decoration-color: rgba(154,123,63,0.6); text-underline-offset: 2px; }
-h1, h2, h3, h4 { color: var(--ink); line-height: 1.25; margin-top: 1.6em; }
-h1 {
-  font-family: 'Cinzel Decorative', serif; font-weight: 900;
-  font-size: 2.5rem; text-align: center; letter-spacing: 0.5px;
-  margin: 0.1em 0 0.2em;
-}
-h1::after { content: "\2766"; display: block; text-align: center; color: var(--gold); font-size: 1.1rem; margin-top: 0.35em; }
-h2, h3, h4 { font-family: 'Playfair Display', Georgia, serif; }
-h2 { font-size: 1.7rem; font-weight: 800; border-bottom: 1px solid rgba(154,123,63,0.4); padding-bottom: 0.18em; }
-h3 { font-size: 1.4rem; }
-hr { border: 0; margin: 2.4em 0; text-align: center; }
-hr::before { content: "\2766 \2059 \2766"; color: var(--gold); letter-spacing: 0.45em; font-size: 1rem; }
-blockquote {
-  margin: 1.3em 0; padding: 0.2em 1.2em; font-style: italic;
-  color: var(--ink-soft); border-left: 3px solid var(--gold);
-  background: rgba(154,123,63,0.08);
-}
-ul, ol { margin: 1em 0; padding-left: 2em; }
-li { margin: 0.3em 0; }
-li::marker { color: var(--gold); }
-img { display: block; max-width: 100%; height: auto; margin: 1.6em auto; border: 1px solid rgba(154,123,63,0.55); border-radius: 4px; box-shadow: 0 6px 22px rgba(0,0,0,0.30); }
-img + em { display: block; text-align: center; color: var(--ink-soft); font-size: 0.95rem; margin-top: -0.8em; }
-pre {
-  padding: 18px 20px; overflow-x: auto; margin: 1.4em 0;
-  background: var(--parchment-deep); border: 1px solid rgba(154,123,63,0.5);
-  border-radius: 3px; box-shadow: inset 0 1px 5px rgba(90,60,30,0.2);
-  text-align: left; hyphens: none;
-}
-code { font-family: 'SF Mono', 'Fira Code', Consolas, 'Liberation Mono', monospace; font-size: 0.92em; }
-p > code, li > code { background: rgba(154,123,63,0.16); border: 1px solid rgba(154,123,63,0.3); color: var(--accent); padding: 1px 5px; border-radius: 4px; }
-.highlight { border-radius: 3px; padding: 0; box-shadow: inset 0 1px 5px rgba(90,60,30,0.2); }
-.highlight pre { margin: 0; padding: 18px 20px; background: transparent; border: 0; box-shadow: none; }
-/* Storybook overrides: warm code panels instead of the Pygments default gray.
-   !important so this wins over the generated Pygments rules appended later. */
-pre, .highlight { background: var(--parchment-deep) !important; }
-"""
-
-_PLAIN_CSS: str = r"""
-:root {
-  --ink: #1f2328; --ink-soft: #59636e; --accent: #0a5bb5;
-  --paper: #ffffff; --panel: #f6f8fa; --line: #d1d9e0;
-}
-* { box-sizing: border-box; }
-body {
-  max-width: 860px; margin: 40px auto; padding: 0 24px 48px;
-  background: var(--paper); color: var(--ink);
-  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif;
-  font-size: 1rem; line-height: 1.6;
-}
-p { margin: 1em 0; }
-a { color: var(--accent); }
-h1, h2, h3, h4 { line-height: 1.25; margin-top: 1.6em; }
-h1 { font-size: 1.7rem; border-bottom: 1px solid var(--line); padding-bottom: 0.3em; }
-h2 { font-size: 1.4rem; border-bottom: 1px solid var(--line); padding-bottom: 0.25em; }
-h3 { font-size: 1.15rem; }
-hr { border: 0; border-top: 1px solid var(--line); margin: 2em 0; }
-blockquote { margin: 1.3em 0; padding: 0.2em 1.2em; color: var(--ink-soft); border-left: 4px solid var(--line); }
-ul, ol { margin: 1em 0; padding-left: 2em; }
-li { margin: 0.3em 0; }
-table { border-collapse: collapse; margin: 1.2em 0; }
-th, td { border: 1px solid var(--line); padding: 6px 13px; }
-img { display: block; max-width: 100%; height: auto; margin: 1.6em auto; border-radius: 6px; }
-pre {
-  padding: 16px; overflow-x: auto; margin: 1.4em 0;
-  background: var(--panel); border: 1px solid var(--line); border-radius: 6px;
-}
-code { font-family: ui-monospace, 'SF Mono', 'Fira Code', Consolas, 'Liberation Mono', monospace; font-size: 0.9em; }
-p > code, li > code { background: var(--panel); border: 1px solid var(--line); padding: 1px 5px; border-radius: 4px; }
-.highlight { border: 1px solid var(--line); border-radius: 6px; margin: 1.4em 0; }
-.highlight pre { margin: 0; border: 0; }
-"""
-
-# KaTeX math rendering — answer pages only; story pages don't need it and
-# skip the three CDN fetches.
-_KATEX_HEAD: str = """\
-<!-- KaTeX CSS -->
-<link rel="stylesheet" href="https://cdn.jsdelivr.net/npm/katex@0.16.21/dist/katex.min.css" integrity="sha384-zh0CIslj+VczCZtlzBcjt5ppRcsAmDnRem7ESsYwWwg3m/OaJ2l4x7YBZl9Kxxib" crossorigin="anonymous">"""
-
-_KATEX_BODY: str = r"""
-<!-- KaTeX JS + auto-render -->
-<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.21/dist/katex.min.js" integrity="sha384-Rma6DA2IPUwhNxmrB/7S3Tno0YY7sFu9WSYMCuulLhIqYSGZ2gKCJWIqhBWqMQfh" crossorigin="anonymous"></script>
-<script defer src="https://cdn.jsdelivr.net/npm/katex@0.16.21/dist/contrib/auto-render.min.js" integrity="sha384-hCXGrW6PitJEwbkoStFjeJxv+fSOOQKOPbJxSfM6G5sWZjAyWhXiTIIAmQqnlLlh" crossorigin="anonymous"
-    onload="renderMathInElement(document.body, {
-        delimiters: [
-            {left: '$$', right: '$$', display: true},
-            {left: '\\[', right: '\\]', display: true},
-            {left: '$', right: '$', display: false},
-            {left: '\\(', right: '\\)', display: false}
-        ]
-    });"></script>"""
 
 # JSON schema for structured output from memory extraction
 _EXTRACTION_SCHEMA: dict = {
@@ -520,24 +363,6 @@ if TYPE_CHECKING:
     from .plugin import LLM
 
 
-# What a chat image may be: the formats Anthropic and xAI both take, told
-# apart by their leading bytes (WebP also needs "WEBP" at offset 8), and
-# Anthropic's per-image ceiling.
-_IMAGE_MAGIC = (
-    (b"\x89PNG\r\n\x1a\n", "image/png"),
-    (b"\xff\xd8\xff", "image/jpeg"),
-    (b"GIF87a", "image/gif"),
-    (b"GIF89a", "image/gif"),
-    (b"RIFF", "image/webp"),
-)
-_INLINE_IMAGE_MAX_BYTES = 5 * 1024 * 1024
-# Fetching happens before the model is called, so it is time the user waits:
-# a few images, a short deadline each, and one budget for the turn.
-_INLINE_IMAGE_MAX_COUNT = 4
-_INLINE_IMAGE_SECONDS = 10.0
-_INLINE_IMAGE_TURN_SECONDS = 20.0
-
-
 def _extract_json_object(text: str | None) -> dict | None:
     """Best-effort extract a single JSON object from possibly-prose model output.
 
@@ -676,7 +501,7 @@ class LLMService:
         # holder — planner turns and chat replies. Its
         # keepalive thread starts on the first hold. See typing_holds.py.
         self.typing = TypingHolds(self.send_typing_indicator, self.log)
-        self._cleanup_lock = threading.Lock()
+        self.web = WebRoot(plugin_instance, self.log)
         # (model, cache lane) -> monotonic timestamp of the last completion,
         # for the gap_s field on completion_timing. See _cache_gap_seconds.
         self._cache_gap_last: dict[tuple[str, str], float] = {}
@@ -798,101 +623,6 @@ class LLMService:
             sanitized.append(line)
         return "\n".join(sanitized)
 
-    def _sanitize_html(self, html: str) -> str:
-        """Sanitize HTML to prevent XSS attacks.
-
-        Allows safe tags for code display and syntax highlighting
-        while stripping potentially dangerous elements.
-
-        Args:
-            html: Raw HTML content
-
-        Returns:
-            Sanitized HTML safe for display
-        """
-        return nh3.clean(
-            html,
-            tags={
-                "p",
-                "br",
-                "hr",
-                "div",
-                "span",
-                "h1",
-                "h2",
-                "h3",
-                "h4",
-                "h5",
-                "h6",
-                "ul",
-                "ol",
-                "li",
-                "pre",
-                "code",
-                "strong",
-                "em",
-                "b",
-                "i",
-                "u",
-                "s",
-                "del",
-                "ins",
-                "a",
-                "table",
-                "thead",
-                "tbody",
-                "tr",
-                "th",
-                "td",
-                "blockquote",
-                "img",
-            },
-            attributes={
-                "a": {"href", "title"},
-                "code": {"class"},
-                "pre": {"class"},
-                "span": {"class"},
-                "div": {"class"},
-                "td": {"align"},
-                "th": {"align"},
-                "img": {"src", "alt", "title"},
-            },
-            url_schemes={"http", "https", "mailto"},
-        )
-
-    def _restrict_img_srcs(self, html: str, url_base: str) -> str:
-        """Drop <img> whose src is neither a bare relative filename nor under one
-        of our own bases (url_base, or the network's file host).
-
-        Storybook embeds its illustrations by relative filename (same http_root as
-        the page), so legitimate images survive; externally-hosted images (tracking
-        pixels / SSRF-on-view) are removed from every pastebin page. Images on the
-        file host are embedded absolutely, so its origin is allowed too.
-        """
-        allowed = [url_base.rstrip("/") + "/"]
-        endpoint = self._filehost_endpoint()
-        if endpoint:
-            parsed = urlparse(endpoint)
-            allowed.append(f"{parsed.scheme}://{parsed.netloc}/")
-
-        def _ok(src: str) -> bool:
-            s = src.strip()
-            if "://" in s or s.startswith("//"):
-                return any(s.startswith(base) for base in allowed)
-            # Relative: allow only a bare filename in the same dir. Absolute
-            # paths are rejected outright — nothing we generate emits them
-            # (url_base is always absolute http(s), so they can't match it).
-            if s.startswith("/"):
-                return False
-            return "/" not in s.split("?", 1)[0]
-
-        def _sub(m):
-            tag = m.group(0)
-            src_m = re.search(r'src\s*=\s*"([^"]*)"', tag)
-            return tag if (src_m and _ok(src_m.group(1))) else ""
-
-        return re.sub(r"<img\b[^>]*>", _sub, html)
-
     def _get_channel_topic(self, irc: Irc, channel: str) -> str | None:
         """Get channel topic.
 
@@ -946,7 +676,7 @@ class LLMService:
             lines.append(f"Build: {build_info}")
 
         # Bot help URL
-        _, help_url = self.get_http_paths()
+        _, help_url = self.web.paths()
         if help_url:
             lines.append(f"Bot help: {help_url}")
 
@@ -1192,46 +922,6 @@ class LLMService:
             )
 
         return ValidationResult(True)
-
-    def validate_image_url(self, url: str) -> bool:
-        """Validate image URL for safety.
-
-        Security checks:
-        - Only http/https schemes allowed (blocks javascript:, data:, file:, ftp:)
-        - No path traversal attempts (blocks ../ in path)
-        - Must have valid image extension (checked on path, ignoring query string)
-        - SSRF protection via the shared pair: ``validate_external_url``
-          (scheme + literal-IP policy, no DNS) then ``_resolves_to_public``
-          (every resolved IP must be globally routable, fail-closed) — the
-          same policy as provider-URL downloads, replacing an older weaker
-          single-A-record check.
-
-        Note: still a TOCTOU check — DNS may resolve differently when the provider
-        later fetches the URL — but resolving all records and requiring
-        is_global narrows the rebinding window.
-
-        Args:
-            url: Image URL to validate
-
-        Returns:
-            True if valid and safe, False otherwise
-        """
-        from urllib.parse import urlparse
-
-        try:
-            parsed = urlparse(url)
-        except ValueError:
-            return False
-
-        if ".." in parsed.path:
-            return False
-
-        valid_extensions = (".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp")
-        if not any(parsed.path.lower().endswith(ext) for ext in valid_extensions):
-            return False
-
-        # Cheap static policy first (scheme, literal private IPs), DNS last.
-        return validate_external_url(url) and self._resolves_to_public(url)
 
     @staticmethod
     def _is_xai_model(model: str) -> bool:
@@ -1873,7 +1563,7 @@ class LLMService:
         if data is None:
             return ImageResult(content="", cost=cost, model=model, error=error)
         try:
-            hosted = self._save_image_bytes(data, "png")
+            hosted = self.web.save_image(data, "png")
         except Exception as exc:  # noqa: BLE001
             self.log.warning("image_edit save failed: %s", str(exc)[:200])
             hosted = None
@@ -2437,7 +2127,7 @@ Examples (echo → action_prompt: ""):
                         completion_tokens += res.completion_tokens
                         cost += res.cost
                     if res and res.url and not res.error:
-                        drawn[it["id"]] = (it["caption"], self._page_image_ref(res.url))
+                        drawn[it["id"]] = (it["caption"], self.web.image_ref(res.url))
                     else:
                         self.log.warning(
                             "storybook: image id=%s failed (error=%s)",
@@ -2446,11 +2136,11 @@ Examples (echo → action_prompt: ""):
                         )
         self.log.info("storybook: drew %i/%i illustrations", len(drawn), len(wanted))
 
-        body = self._strip_untrusted_markup(story["story_markdown"])[:max_chars]
-        embedded, used = self._embed_illustrations(body, drawn)
+        body = strip_images(story["story_markdown"])[:max_chars]
+        embedded, used = embed_illustrations(body, drawn)
         title = story["title"] or "An Untitled Tale"
         markdown_doc = f"# {title}\n\n{embedded}\n"
-        url = self.save_markdown_to_http(markdown_doc, title=title, style="story")
+        url = self.web.save_page(markdown_doc, title=title, style="story")
         if not url:
             return None
         return StorybookResult(
@@ -2658,7 +2348,7 @@ Examples (echo → action_prompt: ""):
         )
         if picture.data is None:
             return None
-        url = self._save_image_bytes(picture.data, "png")
+        url = self.web.save_image(picture.data, "png")
         if url:
             return ImageResult(content=url, cost=picture.cost, model=model, url=url)
         error_content = _("Error: Failed to save generated image")
@@ -2897,497 +2587,6 @@ Examples (echo → action_prompt: ""):
         """
         return self._missing_key_error(IMAGE_MODEL)
 
-    def own_image_hosts(self) -> frozenset[str]:
-        """Hosts that only this bot can legitimately publish images to.
-
-        Both destinations `_save_image_bytes` can return: the configured
-        network's file host and the local HTTP root it falls back to
-        (``httpUrlBase``). An image URL on one of these that the
-        current turn did not mint is stale or invented -- see
-        :func:`unminted_image_urls`. A URL anywhere else is somebody else's
-        image and is none of our business.
-        """
-        candidates = [self.get_http_paths()[1], self._filehost_endpoint()]
-        return frozenset(h for c in candidates if (h := image_url_host(c)))
-
-    def get_http_paths(self) -> tuple[str, str]:
-        """Get HTTP root directory and URL base for file storage.
-
-        Uses plugin config if set, otherwise falls back to Limnoria's
-        built-in web directory and HTTP server URL.
-
-        Returns:
-            Tuple of (http_root_path, url_base)
-        """
-        # Get configured values (may be empty)
-        http_root = self.plugin.registryValue("httpRoot")
-        url_base = self.plugin.registryValue("httpUrlBase")
-
-        # Fall back to Limnoria's web directory if not configured
-        if not http_root:
-            # Use Limnoria's data/web/llm/ directory
-            http_root = conf.supybot.directories.data.web.dirize("llm")
-
-        # Fall back to Limnoria's HTTP server URL if not configured
-        if not url_base:
-            public_url = conf.supybot.servers.http.publicUrl()
-            if public_url:
-                # Remove trailing slash and add /llm
-                url_base = public_url.rstrip("/") + "/llm"
-            else:
-                # Construct from host and port
-                port = conf.supybot.servers.http.port()
-                url_base = f"http://localhost:{port}/llm"
-
-        return http_root, url_base
-
-    @staticmethod
-    def _title_from_markdown(content: str | None, *, fallback: str = "Answer") -> str:
-        """Derive a useful page title from Markdown content, deterministically.
-
-        Prefers the first ATX heading (e.g. ``# versedump #chan``); otherwise the
-        first non-empty line, stripped of Markdown emphasis. No LLM call, so it is
-        safe on background/deferred paths. Callers that already have an LLM summary
-        should pass it as ``title`` instead.
-        """
-        for raw in (content or "").splitlines():
-            line = raw.strip()
-            if not line:
-                continue
-            heading = re.match(r"^#{1,6}\s+(.*)$", line)
-            if heading:
-                line = heading.group(1)
-            # A <title> is plain text: drop any inline HTML/Markdown markup so the
-            # tag can't be polluted with raw tags or stray syntax.
-            line = re.sub(r"<[^>]*>", " ", line)
-            line = " ".join(line.strip("`*_# ").split())
-            if line:
-                return line[:120]
-        return fallback
-
-    def save_markdown_to_http(
-        self, content: str | None, *, title: str | None = None, style: str = "answer"
-    ) -> str | None:
-        """Save Markdown answer content to HTTP server as HTML and return URL.
-
-        ``title`` becomes the page ``<title>`` (echoed by URL-title bots). When
-        omitted it is derived from the content; pass an LLM summary to reuse it.
-        ``style`` picks the page theme: ``"answer"`` (plain, with KaTeX) or
-        ``"story"`` (storybook parchment), and the matching filename prefix.
-        """
-        return self._save_markdown_to_http(
-            content,
-            title=title or self._title_from_markdown(content),
-            filename_prefix="story" if style == "story" else "answer",
-            style=style,
-        )
-
-    def _save_markdown_to_http(
-        self, content: str | None, *, title: str, filename_prefix: str, style: str = "answer"
-    ) -> str | None:
-        """Render Markdown content to an HTML file and return its public URL."""
-        if not content:
-            return None
-
-        # Collapse to one line, cap length, and HTML-escape: the title is
-        # interpolated into <title>…</title> and may come from an LLM summary
-        # or arbitrary content, so it must never break the tag or inject markup.
-        title = " ".join((title or "").split())[:120] or "Answer"
-        safe_title = html.escape(title, quote=True)
-
-        http_root, url_base = self.get_http_paths()
-
-        # Create unique filename
-        hash_input = f"{content}{time.time()}".encode()
-        hash_str = hashlib.sha256(hash_input).hexdigest()[:16]
-        filename = f"{filename_prefix}_{hash_str}.html"
-        filepath = Path(http_root) / filename
-
-        # Protect LaTeX delimiters from markdown escaping
-        # Markdown treats \[ as escaped [, stripping the backslash
-        protected = content.replace("\\[", "\x00DISPLAY_OPEN\x00")
-        protected = protected.replace("\\]", "\x00DISPLAY_CLOSE\x00")
-        protected = protected.replace("\\(", "\x00INLINE_OPEN\x00")
-        protected = protected.replace("\\)", "\x00INLINE_CLOSE\x00")
-
-        # Convert markdown to HTML with syntax highlighting. guess_lang off:
-        # fenced blocks still highlight via their language tag, but plain text
-        # and unfenced blocks no longer get speculatively (mis)colourized.
-        md = markdown.Markdown(
-            extensions=[
-                "fenced_code",
-                "codehilite",
-            ],
-            extension_configs={
-                "codehilite": {
-                    "css_class": "highlight",
-                    "guess_lang": False,
-                    "use_pygments": True,
-                }
-            },
-        )
-        rendered = md.convert(protected)
-
-        # Restore LaTeX delimiters
-        rendered = rendered.replace("\x00DISPLAY_OPEN\x00", "\\[")
-        rendered = rendered.replace("\x00DISPLAY_CLOSE\x00", "\\]")
-        rendered = rendered.replace("\x00INLINE_OPEN\x00", "\\(")
-        rendered = rendered.replace("\x00INLINE_CLOSE\x00", "\\)")
-
-        # Sanitize HTML to prevent XSS attacks
-        rendered = self._sanitize_html(rendered)
-        rendered = self._restrict_img_srcs(rendered, url_base)
-
-        # Theme selection: storybook parchment for @story pages, plain readable
-        # theme elsewhere. KaTeX only on answer pages (math never appears in
-        # stories); Google Fonts only on story pages.
-        if style == "story":
-            fonts_head = "\n<!-- Storybook typography -->\n" + _STORYBOOK_FONTS_HEAD
-            page_css = _STORYBOOK_CSS
-        else:
-            fonts_head = ""
-            page_css = _PLAIN_CSS
-        katex_head = "\n" + _KATEX_HEAD if style == "answer" else ""
-        katex_body = _KATEX_BODY if style == "answer" else ""
-
-        # Pastebin-style HTML with syntax highlighting
-        html_doc = f"""<!DOCTYPE html>
-<html>
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>{safe_title}</title>{fonts_head}
-<style>
-{page_css}
-{_PYGMENTS_CSS}
-</style>{katex_head}
-</head>
-<body>
-{rendered}{katex_body}
-</body>
-</html>"""
-
-        try:
-            Path(http_root).mkdir(parents=True, exist_ok=True)
-            with AtomicFile(str(filepath), "w") as f:
-                f.write(html_doc)
-            return f"{url_base}/{filename}"
-        except OSError as e:
-            self.log.error("Failed to save output file: %s", e)
-            return None
-
-    @staticmethod
-    def _detect_image_format(image_bytes: bytes) -> str | None:
-        """Detect image format from magic bytes.
-
-        Returns:
-            Extension string ("png", "jpg", "webp", "gif") or None if unknown.
-        """
-        if image_bytes[:8] == b"\x89PNG\r\n\x1a\n":
-            return "png"
-        if image_bytes[:3] == b"\xff\xd8\xff":
-            return "jpg"
-        if image_bytes[:4] == b"RIFF" and image_bytes[8:12] == b"WEBP":
-            return "webp"
-        if image_bytes[:6] in (b"GIF87a", b"GIF89a"):
-            return "gif"
-        return None
-
-    @staticmethod
-    def _strip_untrusted_markup(story_markdown: str) -> str:
-        """Remove model-echoed raw image syntax so only server-placed markers
-        (re-inserted from validated structured fields) are honored."""
-        return re.sub(r"!\[[^\]]*\]\([^)]*\)", "", story_markdown)
-
-    @staticmethod
-    def _embed_illustrations(
-        story_markdown: str, illos: dict[int, tuple[str, str]]
-    ) -> tuple[str, set[int]]:
-        """Replace [[illustration:N]] with ![caption](url) + emphasised caption.
-
-        Single regex pass (no 1-vs-11 substring collision). First marker per id
-        wins; later duplicates and orphan markers are removed. Returns
-        (markdown, used_ids).
-        """
-        used: set[int] = set()
-
-        def repl(m: re.Match[str]) -> str:
-            n = int(m.group(1))
-            if n in illos and n not in used:
-                used.add(n)
-                caption, url = illos[n]
-                return f"![{caption}]({url})\n\n*{caption}*"
-            return ""
-
-        out = re.sub(r"\[\[illustration:(\d+)\]\]", repl, story_markdown)
-        return out, used
-
-    def _convert_png_to_jpeg(self, image_bytes: bytes, quality: int = 85) -> tuple[bytes, str]:
-        """Convert PNG bytes to JPEG for smaller file size.
-
-        Falls back to the original PNG bytes on any error.
-
-        Args:
-            image_bytes: Raw PNG image bytes
-            quality: JPEG quality (1-100)
-
-        Returns:
-            Tuple of (image_bytes, extension) — JPEG on success, original PNG on failure.
-        """
-        try:
-            from io import BytesIO
-
-            from PIL import Image
-
-            with Image.open(BytesIO(image_bytes)) as img:
-                if img.mode in ("RGBA", "LA", "P"):
-                    img = img.convert("RGB")
-                buf = BytesIO()
-                img.save(buf, format="JPEG", quality=quality)
-                return buf.getvalue(), "jpg"
-        except Exception:
-            self.log.debug("PNG→JPEG conversion failed, keeping PNG")
-            return image_bytes, "png"
-
-    _IMAGE_MIME_TYPES = {
-        "png": "image/png",
-        "jpg": "image/jpeg",
-        "jpeg": "image/jpeg",
-        "webp": "image/webp",
-        "gif": "image/gif",
-    }
-
-    def _filehost_endpoint(self) -> str:
-        """Upload URL the IRC network advertises (draft/FILEHOST), or "" for none."""
-        url = self.plugin.filehost_endpoint()
-        return url if isinstance(url, str) and validate_external_url(url) else ""
-
-    def _upload_image(self, image_bytes: bytes, extension: str) -> str | None:
-        """Upload to the network's file host and return the public link.
-
-        Returns None for every failure, so the caller stores the image locally.
-        Each upload asks for its own token: they are single-use. The link gets
-        posted to channels, so only an image on the host we uploaded to counts.
-        """
-        import urllib.error
-        import urllib.request
-        from urllib.parse import urljoin
-
-        # The server chooses this address, and validate_external_url does no DNS.
-        endpoint = self._filehost_endpoint()
-        if not endpoint or not self._resolves_to_public(endpoint):
-            return None
-        token = self.plugin.filehost_token(endpoint)
-        if not token:
-            return None
-        req = urllib.request.Request(
-            endpoint,
-            data=image_bytes,
-            headers={
-                "Authorization": f"Bearer {token}",
-                "Content-Type": self._IMAGE_MIME_TYPES.get(extension, "application/octet-stream"),
-                "User-Agent": "VibeBot/8",
-            },
-        )
-        # A redirect could carry the bearer token to a host nobody checked.
-        try:
-            with no_redirect_opener().open(req, timeout=DRAW_TIMEOUT) as resp:  # noqa: S310
-                location = resp.headers.get("Location") or ""
-        except urllib.error.HTTPError as e:
-            reason = e.read(200).decode("utf-8", "replace")
-            self.log.warning("Filehost upload to %s failed: HTTP %i: %s", endpoint, e.code, reason)
-            return None
-        except Exception as e:
-            self.log.warning("Filehost upload to %s failed: %s", endpoint, e)
-            return None
-
-        # Comparing scheme and netloc also refuses "evil.example\\@host/x.png", which
-        # urlparse calls host but a browser opens on evil.example.
-        try:
-            url = urljoin(endpoint, location)
-            parsed = urlparse(url)
-            ours = urlparse(endpoint)
-            usable = (
-                (parsed.scheme, parsed.netloc) == (ours.scheme, ours.netloc)
-                and not re.search(r"[\s\\]", url)
-                and ".." not in parsed.path
-                and parsed.path.lower().endswith((".png", ".jpg", ".jpeg", ".webp", ".gif"))
-            )
-        except ValueError:
-            usable = False
-        if not usable:
-            self.log.warning("Filehost upload returned an unusable link: %s", location[:200])
-            return None
-        return url
-
-    def _page_image_ref(self, url: str) -> str:
-        """Reference to embed in a generated page: a bare filename for images we
-        host next to the page, the absolute URL for externally-hosted ones."""
-        _, url_base = self.get_http_paths()
-        return url.rsplit("/", 1)[-1] if url.startswith(url_base.rstrip("/") + "/") else url
-
-    def _save_image_bytes(self, image_bytes: bytes, extension: str = "png") -> str | None:
-        """Save raw image bytes and return their public URL.
-
-        Uploads to the network's file host when it has one, otherwise (and on
-        any upload failure) writes to the local HTTP root.
-
-        Args:
-            image_bytes: Raw image bytes
-            extension: Fallback file extension if magic-byte detection fails
-
-        Returns:
-            Public URL to saved image or None on error
-        """
-        # Prefer actual format from magic bytes over caller-supplied extension
-        detected = self._detect_image_format(image_bytes)
-        if detected:
-            extension = detected
-
-        # Convert PNG to JPEG for smaller file size
-        if extension == "png":
-            image_bytes, extension = self._convert_png_to_jpeg(image_bytes)
-
-        uploaded = self._upload_image(image_bytes, extension)
-        if uploaded:
-            return uploaded
-
-        http_root, url_base = self.get_http_paths()
-
-        # Generate unique filename
-        hash_input = hashlib.sha256(image_bytes[:256]).hexdigest() + str(time.time())
-        hash_str = hashlib.sha256(hash_input.encode()).hexdigest()[:16]
-        filename = f"img_{hash_str}.{extension}"
-        filepath = Path(http_root) / filename
-
-        try:
-            Path(http_root).mkdir(parents=True, exist_ok=True)
-            with AtomicFile(str(filepath), "wb") as f:
-                f.write(image_bytes)
-            return f"{url_base}/{filename}"
-        except OSError as e:
-            self.log.error("Failed to save image file: %s", e)
-            return None
-
-    def _resolves_to_public(self, url: str) -> bool:
-        """Return True only if every resolved IP for the URL's host is globally
-        routable. Closes the DNS-rebinding gap in validate_external_url (which
-        accepts hostnames without resolving them)."""
-        from urllib.parse import urlparse
-
-        try:
-            host = urlparse(url).hostname
-        except ValueError:
-            # urlparse raises on malformed authorities (e.g. "http://[").
-            # Inside the try so this helper never raises for any caller.
-            return False
-        if not host:
-            return False
-        try:
-            infos = socket.getaddrinfo(host, None)
-        except Exception:  # noqa: BLE001 — getaddrinfo raises UnicodeEncodeError on IDNA
-            # encoding failure, which is not an OSError subclass and would
-            # otherwise escape as a bare exception.
-            return False
-        for info in infos:
-            try:
-                ip = ipaddress.ip_address(info[4][0])
-            except ValueError:
-                return False
-            if not ip.is_global:
-                return False
-        return bool(infos)
-
-    def _download_image_bytes(
-        self, url: str, *, max_bytes: int = 20 * 1024 * 1024, deadline_s: float = DRAW_TIMEOUT
-    ) -> tuple[bytes, str] | None:
-        """Fetch an image from an untrusted URL: ``(bytes, extension)``.
-
-        None on any refusal or failure — unsafe URL, private host, redirect,
-        over ``max_bytes``, past ``deadline_s``, network error. The fetch is
-        :func:`fetch_public_bytes`, which pins the checked address. The
-        extension comes from Content-Type, then the URL path, then ``png``.
-        """
-        # SSRF guard: the URL is untrusted input. The static check fails
-        # closed: a raising guard returns None rather than escape this
-        # method's documented contract.
-        try:
-            valid = validate_external_url(url)
-        except Exception:  # noqa: BLE001 — fail closed, see comment above
-            self.log.warning("URL validation raised for provider URL: %s", url[:200])
-            return None
-        if not valid:
-            self.log.warning("Refusing to fetch unsafe provider URL: %s", url[:200])
-            return None
-
-        fetched = fetch_public_bytes(url, max_bytes=max_bytes, deadline_s=deadline_s)
-        if fetched is None:
-            self.log.warning("Failed to download image from %s", url[:200])
-            return None
-        data, content_type = fetched
-        try:
-            # Infer extension from Content-Type
-            ct_map = {
-                "image/png": "png",
-                "image/jpeg": "jpg",
-                "image/webp": "webp",
-                "image/gif": "gif",
-            }
-            extension = ct_map.get(content_type.split(";")[0].strip().lower(), "")
-
-            # Fall back to URL path extension
-            if not extension:
-                from urllib.parse import urlparse
-
-                path = urlparse(url).path.lower()
-                for ext in ("png", "jpg", "jpeg", "webp", "gif"):
-                    if path.endswith(f".{ext}"):
-                        extension = ext
-                        break
-
-            # Default to png
-            if not extension:
-                extension = "png"
-
-            return data, extension
-
-        except Exception as e:
-            self.log.warning("Failed to download image from %s: %s", url[:200], e)
-            return None
-
-    def _inline_image(self, url: str, *, deadline_s: float) -> str | None:
-        """The image at ``url`` as a ``data:`` URL, or None if it can't be sent.
-
-        The bot fetches it rather than the provider: Anthropic fetches a URL
-        source itself and obeys robots.txt, so a host that disallows crawlers
-        failed the whole turn with HTTP 400 (2026-10-22). The type comes from
-        the bytes, since a host can serve an HTML page under an image URL.
-        """
-        fetched = self._download_image_bytes(
-            url, max_bytes=_INLINE_IMAGE_MAX_BYTES, deadline_s=deadline_s
-        )
-        if fetched is None:
-            return None
-        data, _ext = fetched
-        media_type = next((t for magic, t in _IMAGE_MAGIC if data.startswith(magic)), None)
-        if media_type == "image/webp" and data[8:12] != b"WEBP":
-            media_type = None
-        if media_type is None or len(data) > _INLINE_IMAGE_MAX_BYTES:
-            self.log.warning(
-                "image_not_inlined url=%s bytes=%i type=%s", url[:200], len(data), media_type
-            )
-            return None
-        return f"data:{media_type};base64,{base64.b64encode(data).decode()}"
-
-    def _filter_images(self, images: list[str] | None) -> list[str] | None:
-        """Drop invalid URLs, log how many were dropped, return None if empty."""
-        if not images:
-            return None
-        valid = [url for url in images if self.validate_image_url(url)]
-        if len(valid) != len(images):
-            self.log.warning("Filtered out %i invalid image URLs", len(images) - len(valid))
-        return valid or None
-
     def _build_messages(
         self,
         prompt: str,
@@ -3521,24 +2720,7 @@ Examples (echo → action_prompt: ""):
 
         # Build current message
         if images:
-            # Multi-modal message with images
-            content: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
-            # One budget for the whole turn: the fetches run before the model
-            # is called, so they are time the user waits.
-            budget_end = time.monotonic() + _INLINE_IMAGE_TURN_SECONDS
-            for i, img_url in enumerate(images):
-                remaining = min(_INLINE_IMAGE_SECONDS, budget_end - time.monotonic())
-                inline = (
-                    self._inline_image(img_url, deadline_s=remaining)
-                    if i < _INLINE_IMAGE_MAX_COUNT and remaining > 0
-                    else None
-                )
-                if inline:
-                    content.append({"type": "image_url", "image_url": {"url": inline}})
-                else:
-                    content.append(
-                        {"type": "text", "text": f"(The image at {img_url} could not be loaded.)"}
-                    )
+            content = [{"type": "text", "text": prompt}, *pictures.chat_parts(images, self.log)]
             messages.append({"role": Role.USER, "content": content})
         else:
             # Simple text message
@@ -3578,62 +2760,6 @@ Examples (echo → action_prompt: ""):
             lines.append(f"{nick}: {content}")
 
         return "\n".join(lines)
-
-    def _cleanup_old_files(
-        self,
-        directory: str,
-        max_age_hours: int | None = None,
-        max_files: int | None = None,
-    ) -> None:
-        """Clean up old files from HTTP directory.
-
-        Args:
-            directory: Directory to clean
-            max_age_hours: Delete files older than this (uses config if None)
-            max_files: Keep at most this many files (FILE_CLEANUP_MAX if None)
-        """
-        with self._cleanup_lock:
-            if max_age_hours is None:
-                max_age_hours = self.plugin.registryValue("fileCleanupAge")
-            if max_files is None:
-                max_files = FILE_CLEANUP_MAX
-
-            dir_path = Path(directory)
-            if not dir_path.exists():
-                return
-
-            current_time = time.time()
-            max_age_seconds = max_age_hours * 3600
-
-            # Collect files with mtime
-            files: list[tuple[Path, float]] = []
-            for pattern in ("*.html", "*.png", "*.jpg", "*.jpeg", "*.webp", "*.gif"):
-                for file_path in dir_path.glob(pattern):
-                    with contextlib.suppress(OSError):
-                        files.append((file_path, file_path.stat().st_mtime))
-
-            # Partition into old and recent (no mutation during iteration)
-            old_files = [f for f, mtime in files if current_time - mtime > max_age_seconds]
-            recent_files = [
-                (f, mtime) for f, mtime in files if current_time - mtime <= max_age_seconds
-            ]
-
-            # Delete old files
-            for file_path in old_files:
-                with contextlib.suppress(OSError):
-                    file_path.unlink()
-
-            # If still too many, delete oldest from recent
-            if len(recent_files) > max_files:
-                recent_files.sort(key=lambda x: x[1])  # Sort by mtime
-                for file_path, _ in recent_files[:-max_files]:
-                    with contextlib.suppress(OSError):
-                        file_path.unlink()
-
-    def run_scheduled_cleanup(self) -> None:
-        """Run file cleanup (public interface for scheduler)."""
-        http_root, _ = self.get_http_paths()
-        self._cleanup_old_files(http_root)
 
     def extract_memories(
         self,
