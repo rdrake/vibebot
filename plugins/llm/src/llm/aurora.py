@@ -7,7 +7,6 @@ channels when a storm is worth going outside for (``StormAnnouncer``).
 
 from __future__ import annotations
 
-import json
 import logging
 import threading
 import time
@@ -19,7 +18,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from . import delivery, spaceweather
-from .assistant import ToolResult
+from .assistant import ExtraTools, ToolResult
 from .polling import Poller
 
 if TYPE_CHECKING:
@@ -317,7 +316,7 @@ class AuroraTool:
             }
         }
 
-    def build(self) -> tuple[list[dict], dict[str, Callable[..., ToolResult]]]:
+    def build(self) -> ExtraTools:
         """Build the ``aurora`` tool schema + handler."""
         schema = {
             "type": "function",
@@ -345,9 +344,9 @@ class AuroraTool:
         def handler(arguments: dict[str, Any]) -> ToolResult:
             place = arguments.get("place")
             if not isinstance(place, str) or not place.strip():
-                return ToolResult(content=json.dumps({"error": "Give a place name."}))
+                return ToolResult.of({"error": "Give a place name."})
             payload = self.payload(place, now=datetime.now(UTC))
-            return ToolResult(content=json.dumps(payload))
+            return ToolResult.of(payload)
 
         return [schema], {"aurora": handler}
 

@@ -963,7 +963,7 @@ class AssistantTurn:
             return handler(args)
         except Exception:
             self._log.exception("extra tool handler %s raised; returning tool error", name)
-            return ToolResult(content=json.dumps({"error": "Tool execution failed."}))
+            return ToolResult.of({"error": "Tool execution failed."})
 
     def _note_result(self, name: str, parsed: dict[str, Any], outcome: _StepOutcome) -> None:
         """Remember what a tool's answer means for the rest of the turn."""

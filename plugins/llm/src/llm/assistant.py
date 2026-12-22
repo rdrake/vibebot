@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import logging
 import threading
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, NamedTuple
@@ -24,8 +25,6 @@ from .profile import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
-
     from .context import ConversationContext
     from .persistence import LLMDatabase, UsageSummary
 
@@ -610,6 +609,15 @@ class ToolResult:
     completion_tokens: int = 0
     cost: float = 0.0
 
+    @classmethod
+    def of(cls, payload: dict[str, Any]) -> ToolResult:
+        """``payload`` as the JSON the model reads, at no cost of its own."""
+        return cls(content=json.dumps(payload))
+
+
+# Tools a feature offers for one request: their schemas, and a handler by name.
+ExtraTools = tuple[list[dict[str, Any]], dict[str, Callable[[dict[str, Any]], ToolResult]]]
+
 
 @dataclass(frozen=True)
 class ToolSpec:
@@ -1165,7 +1173,7 @@ class AssistantToolExecutor:
 
     def _tool_search_web(self, arguments: dict[str, Any]) -> ToolResult:
         if not self._search_fn:
-            return ToolResult(content=json.dumps({"error": "Search is unavailable."}))
+            return ToolResult.of({"error": "Search is unavailable."})
         # Locked: one model turn can issue parallel search_web calls.
         with self._search_lock:
             over = self._searches >= MAX_SEARCHES_PER_REQUEST
@@ -1193,7 +1201,7 @@ class AssistantToolExecutor:
 
     def _tool_fetch_url(self, arguments: dict[str, Any]) -> ToolResult:
         if not self._fetch_fn:
-            return ToolResult(content=json.dumps({"error": "URL fetching is unavailable."}))
+            return ToolResult.of({"error": "URL fetching is unavailable."})
         url = arguments.get("url", "")
         return self._fetch_fn(url)
 

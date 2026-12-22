@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 
 import pytest
+from llm import message_tools
 from llm.identity import Caller
 from supybot import ircmsgs
 
@@ -42,7 +43,7 @@ def echo(plugin, irc, msgid: str, *, at: float, mocker, target: str = "#test") -
 
 class TestDeleteLastReply:
     def _delete(self, plugin, irc, msg) -> dict:
-        _, handlers = plugin._build_redact_tool(irc, msg, Caller.from_msg(msg))
+        _, handlers = message_tools.build(plugin, irc, msg, Caller.from_msg(msg))
         return json.loads(handlers["delete_last_reply"]({}).content)
 
     def test_redacts_the_latest_burst_only(self, env, mocker) -> None:
@@ -131,7 +132,7 @@ class TestDeleteLastReply:
 
 class TestNotifyWhenOnline:
     def _call(self, plugin, irc, msg, **args) -> dict:
-        _, handlers = plugin._build_notify_tool(irc, msg, Caller.from_msg(msg))
+        _, handlers = plugin._sign_on_watches.build_tool(irc, Caller.from_msg(msg))
         return json.loads(handlers["notify_when_online"](args).content)
 
     def _serve_monitor(self, plugin, irc, reply: str) -> None:
@@ -201,7 +202,7 @@ class TestNotifyWhenOnline:
 
     def test_per_person_cap(self, env, mocker) -> None:
         plugin, irc, msg = env
-        mocker.patch("llm.plugin._WATCHES_PER_REQUESTER", 1)
+        mocker.patch("llm.sign_on_watch.WATCHES_PER_REQUESTER", 1)
         self._serve_monitor(plugin, irc, "731")
         self._call(plugin, irc, msg, nick="a")
 
@@ -223,7 +224,7 @@ class TestNotifyWhenOnline:
         plugin.db.add_nick_watch("afternet", "larry", "rdrake", "#test")
         plugin.db.add_nick_watch("afternet", "eve", "bob", "#test")
 
-        plugin._resend_monitors(irc)
+        plugin._sign_on_watches.resend(irc)
 
         assert [m.args for m in sent(irc, "MONITOR")] == [("+", "eve,larry")]
 
@@ -234,7 +235,7 @@ class TestNotifyWhenOnline:
         for nick in nicks:
             plugin.db.add_nick_watch("afternet", nick, "rdrake", "#test")
 
-        plugin._resend_monitors(irc)
+        plugin._sign_on_watches.resend(irc)
 
         lines = [m.args for m in sent(irc, "MONITOR")]
         assert len(lines) > 1

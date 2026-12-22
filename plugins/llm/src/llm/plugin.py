@@ -11,12 +11,11 @@ import re
 import subprocess
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, NamedTuple
-from urllib.parse import urlparse
 
 import supybot.callbacks as callbacks
 import supybot.conf as conf
@@ -45,6 +44,7 @@ from . import (
     limnoria_bridge,
     meme,
     meme_maker,
+    message_tools,
     reminders,
     scheduled_tasks,
     status_monitor,
@@ -53,12 +53,14 @@ from . import (
     weather_tools,
 )
 from .assistant import PENDING_TASK_TOOLS
+from .bot_avatar import BotAvatar
 from .config import migrate_command_prefixes
 from .context import ContextConfig, ConversationContext, Role
 from .delivery import irc_has_caps
 from .executor import LLMExecutor
 from .identity import UNAUTHENTICATED_KEY_PREFIX, Caller, Identity, account_from_server_tags
 from .irc_lookup import network_of
+from .line_ids import LineIds
 from .memories import Memories
 from .persistence import (
     LLMDatabase,
@@ -74,6 +76,7 @@ from .profile import (
 )
 from .reply_guards import REMINDER_MUTATION_CONTEXT_NOTES
 from .service import LLMService
+from .sign_on_watch import SignOnWatches
 from .subject_research import research_subjects
 from .tracing import TraceFilter, generate_request_id, request_id
 from .turn import SILENT_TOOLS, AssistantRequestContext, AssistantResult
@@ -93,7 +96,7 @@ if TYPE_CHECKING:
     from supybot.ircmsgs import IrcMsg
 
     from .artist import ImageResult
-    from .assistant import ToolCallbackResult, ToolResult
+    from .assistant import ToolCallbackResult
 _ = PluginInternationalization("LLM")
 
 # Icon shown when Google grounding/search was used in the response
@@ -153,45 +156,6 @@ _REMINDER_MUTATION_TOOLS = frozenset(REMINDER_MUTATION_CONTEXT_NOTES)
 # `vibebot foo`), as opposed to explicit commands. Sticky @rp roleplay (Slice 3)
 # promotes only these to roleplay turns — explicit @ask / @rp stay as-is.
 _AMBIENT_ENTRY_ROUTES = frozenset({"addressed", "invalid_command"})
-
-# How many of the bot's own msgids to remember for +draft/reply addressing.
-# A busy channel sees a few hundred bot lines a day; replies to anything
-# older than that are rare enough to need the nick.
-_OWN_MSGID_CAP = 2000
-
-# How many (channel, nick) -> last msgid entries the react tool remembers.
-# One per recent speaker per channel; anyone quieter than that is too stale
-# to react to anyway.
-_LAST_MSGID_CAP = 2000
-
-
-def _reply_parent(tags: Mapping[str, Any] | None) -> str:
-    """The msgid a message replies to, or ``""``.
-
-    ``+draft/reply`` is what poxchat and Seance send; ``+reply`` is the
-    ratified spelling (Textual-NG). Read both, draft first.
-    """
-    if not tags:
-        return ""
-    return tags.get("+draft/reply") or tags.get("+reply") or ""
-
-
-# Longest emoji the react tool accepts, in code points. ZWJ sequences
-# (👨‍👩‍👧, 🏳️‍🌈) take several; anything longer is text, not a reaction.
-_REACT_EMOJI_MAX_CHARS = 8
-
-# delete_last_reply: how many of the bot's own lines to remember per
-# channel, and how far apart two lines can be and still be one reply (a
-# long answer goes out as several lines over a second or two).
-_OWN_LINES_PER_TARGET = 20
-_REPLY_BURST_SECONDS = 5.0
-
-# notify_when_online limits: MONITOR holds 128 nicks per connection on
-# AfterNET; one person should not fill it, and a watch nobody saw fire in a
-# week is stale.
-_WATCHES_PER_REQUESTER = 5
-_WATCH_MAX_AGE = 7 * 86400
-
 
 # The stored react-only note ("[reacted 👍 to bob's message]"), as the model
 # reproduces it in plain text; see _dispatch_assistant_reply.
@@ -703,31 +667,6 @@ _EXTRA_EXPERIMENTAL_CAPS = frozenset(
 )
 
 
-# The draft/metadata-2 key Seance (and other clients) read as a user's
-# profile picture URL.
-_BOT_AVATAR_KEY = "avatar"
-# Room for the URL in "METADATA * SET avatar :<url>" under the 512-byte line,
-# with margin for the prefix the server adds when it relays the key.
-_BOT_AVATAR_URL_MAX = 400
-
-
-def _bot_avatar_url_problem(url: str) -> str | None:
-    """Why ``url`` cannot be the bot's avatar, or None when it can.
-
-    Clients load the avatar as an image for everyone who sees the bot, so
-    only an https URL with a host qualifies: http would be mixed content in a
-    web client, and data:/javascript:/file: are never images to fetch.
-    """
-    if len(url) > _BOT_AVATAR_URL_MAX:
-        return f"the url is longer than {_BOT_AVATAR_URL_MAX} characters"
-    if any(c.isspace() or ord(c) < 32 or ord(c) == 127 for c in url):
-        return "the url has spaces or control characters in it"
-    parsed = urlparse(url)
-    if parsed.scheme.lower() != "https" or not parsed.hostname:
-        return "the avatar must be an https:// url"
-    return None
-
-
 def _patch_request_caps() -> None:
     """Widen the capability sets Limnoria requests from.
 
@@ -827,20 +766,8 @@ class LLM(callbacks.Plugin):
         # (target, bot nick) -> (consecutive replies, last reply time).
         self._bot_reply_counts: dict[tuple[str, str], tuple[int, float]] = {}
         self._bot_loop_lock = threading.Lock()
-        # msgids of the bot's own lines, learned from echo-message, so an
-        # IRCv3 +draft/reply to one of them counts as addressing the bot.
-        # Bounded LRU keyed (network, msgid); see _remember_own_msgid.
-        self._own_msgids: collections.OrderedDict[tuple[str, str], None] = collections.OrderedDict()
-        self._own_msgids_lock = threading.Lock()
-        # (network, channel, nick) -> msgid of that nick's latest line in the
-        # channel, for the react tool. Bounded LRU; see _remember_last_msgid.
-        self._last_msgids: collections.OrderedDict[tuple[str, str, str], str] = (
-            collections.OrderedDict()
-        )
-        self._last_msgids_lock = threading.Lock()
-        # Entries changed since the last _flush_last_msgids, with seen time.
-        self._last_msgids_dirty: dict[tuple[str, str, str], tuple[str, float]] = {}
-        self._load_last_msgids()
+        self.line_ids = LineIds(self)
+        self.line_ids.load()
         # (network, channel) -> (model, time) of the last assistant reply, for
         # @model. In memory only: a restart forgets it, which @model says.
         self._served_models: dict[tuple[str, str], tuple[str, float]] = {}
@@ -867,10 +794,11 @@ class LLM(callbacks.Plugin):
         # Pending LIST / NAMES queries: fed by do322/do353 et al. on the
         # driver thread, awaited by @channels/@names and the irc_lookup tool.
         self._lookup = irc_lookup.IrcLookup(self.delivery, self.log)
+        self._sign_on_watches = SignOnWatches(self, self._lookup)
+        self._bot_avatar = BotAvatar(self._lookup, self.log)
         # One TOKEN GENERATE in flight: replies carry no id, and ircquery would
         # hand one single-use token to every caller waiting on the same key.
         self._filehost_token_lock = threading.Lock()
-        self._bot_avatar_lock = threading.Lock()
 
         stores = VerseStores(Path(conf.supybot.directories.data()) / "verse")
         self._verse = VerseEngine(self, stores)
@@ -907,9 +835,7 @@ class LLM(callbacks.Plugin):
         )
 
         drop_event("llm_last_msgids_flush")
-        schedule.addPeriodicEvent(
-            self._flush_last_msgids, 60, name="llm_last_msgids_flush", now=False
-        )
+        schedule.addPeriodicEvent(self.line_ids.flush, 60, name="llm_last_msgids_flush", now=False)
 
         self._memes = meme_maker.MemeMaker(self)
         self.status_pages = status_monitor.StatusPages(self)
@@ -943,8 +869,8 @@ class LLM(callbacks.Plugin):
 
         # Clean up expired reminders from database
         if hasattr(self, "db"):
-            if hasattr(self, "_last_msgids_dirty"):
-                self._flush_last_msgids()
+            if hasattr(self, "line_ids"):
+                self.line_ids.flush()
             # Close the main-thread DB connection. Worker-thread thread-local
             # connections are released as those threads exit; we don't track
             # them centrally, so sqlite ResourceWarnings can still appear
@@ -976,94 +902,6 @@ class LLM(callbacks.Plugin):
         except Exception as e:
             self.log.error("Scheduled file cleanup failed: %s", e)
 
-    def _remember_own_msgid(self, irc: callbacks.Irc, msg: IrcMsg) -> None:
-        """Record the msgid of an echoed bot line (PRIVMSG, NOTICE, or the
-        BATCH opener of a multiline reply, which is what clients reply to).
-
-        Needs echo-message; without it nothing is recorded and replies to the
-        bot stay unaddressed, as before.
-        """
-        if msg.command not in ("PRIVMSG", "NOTICE", "BATCH") or not msg.prefix:
-            return
-        if not ircutils.isUserHostmask(msg.prefix) or not ircutils.strEqual(irc.nick, msg.nick):
-            return
-        msgid = (getattr(msg, "server_tags", None) or {}).get("msgid")
-        if not msgid:
-            return
-        with self._own_msgids_lock:
-            self._own_msgids[(irc.network, msgid)] = None
-            while len(self._own_msgids) > _OWN_MSGID_CAP:
-                self._own_msgids.popitem(last=False)
-        # delete_last_reply's view: the bot's recent lines per target. A
-        # multiline reply is one BATCH (its opener's msgid redacts the lot).
-        if msg.command == "BATCH":
-            target = msg.args[2] if len(msg.args) >= 3 else ""
-        else:
-            target = msg.args[0] if msg.args else ""
-        if not target:
-            return
-        own_lines = getattr(self, "_own_lines", None)
-        if own_lines is None:
-            own_lines = self._own_lines = {}
-        key = (irc.network, ircutils.toLower(target))
-        with self._own_msgids_lock:
-            lines = own_lines.setdefault(key, collections.deque(maxlen=_OWN_LINES_PER_TARGET))
-            lines.append((msgid, time.time()))
-
-    def _remember_last_msgid(self, irc: callbacks.Irc, msg: IrcMsg) -> None:
-        """Record the msgid of each channel PRIVMSG under its sender, so the
-        react tool can point at "bob's last message". The bot's own echoed
-        lines count too: reacting to them is a fair ask.
-        """
-        if msg.command != "PRIVMSG" or len(msg.args) < 2 or not msg.prefix:
-            return
-        channel = msg.args[0]
-        if not ircutils.isChannel(channel) or not ircutils.isUserHostmask(msg.prefix):
-            return
-        msgid = (getattr(msg, "server_tags", None) or {}).get("msgid")
-        if not msgid:
-            return
-        key = (irc.network, ircutils.toLower(channel), ircutils.toLower(msg.nick))
-        with self._last_msgids_lock:
-            self._last_msgids[key] = msgid
-            self._last_msgids.move_to_end(key)
-            while len(self._last_msgids) > _LAST_MSGID_CAP:
-                self._last_msgids.popitem(last=False)
-            self._last_msgids_dirty[key] = (msgid, time.time())
-
-    def _load_last_msgids(self) -> None:
-        """Refill the react tool's msgid LRU from the database, so a restart
-        does not forget everyone who spoke before it."""
-        try:
-            rows = self.db.load_last_msgids(_LAST_MSGID_CAP)
-        except Exception:
-            self.log.exception("last_msgids load failed; starting empty")
-            return
-        with self._last_msgids_lock:
-            for network, channel, nick, msgid in rows:
-                self._last_msgids[(network, channel, nick)] = msgid
-
-    def _flush_last_msgids(self) -> None:
-        """Write LRU entries changed since the last flush. Runs every minute
-        and from die(), so a crash loses at most a minute of lines."""
-        with self._last_msgids_lock:
-            dirty, self._last_msgids_dirty = self._last_msgids_dirty, {}
-        if not dirty:
-            return
-        rows = [(n, c, k, m, ts) for (n, c, k), (m, ts) in dirty.items()]
-        try:
-            self.db.save_last_msgids(rows, keep=_LAST_MSGID_CAP)
-        except Exception:
-            self.log.exception("last_msgids flush failed (%s rows)", len(rows))
-
-    def _is_reply_to_own_line(self, irc: callbacks.Irc, msg: IrcMsg) -> bool:
-        """True when msg carries a reply tag pointing at one of the bot's lines."""
-        target = _reply_parent(getattr(msg, "server_tags", None))
-        if not target:
-            return False
-        with self._own_msgids_lock:
-            return (irc.network, target) in self._own_msgids
-
     def inFilter(self, irc: callbacks.Irc, msg: IrcMsg) -> IrcMsg | None:  # noqa: N802
         """Sanitize PRIVMSG text before Limnoria's tokenizer processes it.
 
@@ -1082,8 +920,7 @@ class LLM(callbacks.Plugin):
         """
         if self._capture_history(irc, msg):
             return None
-        self._remember_own_msgid(irc, msg)
-        self._remember_last_msgid(irc, msg)
+        self.line_ids.note(irc, msg)
         if msg.command == "NOTICE":
             self.clock.capture_reply(irc, msg)
             self._capture_ctcp_reply(irc, msg)
@@ -1185,7 +1022,7 @@ class LLM(callbacks.Plugin):
         if (
             not addressed_text
             and not is_pm
-            and self._is_reply_to_own_line(irc, msg)
+            and self.line_ids.is_reply_to_bot(irc, msg)
             and not self._sender_is_bot(irc, msg)
         ):
             addressed_text = text.strip()
@@ -1325,7 +1162,7 @@ class LLM(callbacks.Plugin):
         if msg.args[0] == "TOKEN":
             self._lookup.replies.close("filehost_token", network_of(irc), "FILEHOST", error=error)
         elif msg.args[0] == "METADATA":
-            self._lookup.replies.close("metadata", network_of(irc), _BOT_AVATAR_KEY, error=error)
+            self._bot_avatar.on_fail(irc, error)
 
     def do322(self, irc: callbacks.Irc, msg: IrcMsg) -> None:  # noqa: N802
         """RPL_LIST: ``<me> <channel> <count> :<topic>``."""
@@ -1685,7 +1522,7 @@ class LLM(callbacks.Plugin):
         self._pending_channels.clear()
         self._startup_notified = False
         if hasattr(self, "db"):
-            self._resend_monitors(irc)
+            self._sign_on_watches.resend(irc)
         self._ensure_rejoin_loaded(irc)
 
         # If no channels are configured, send notification immediately
@@ -2044,639 +1881,23 @@ class LLM(callbacks.Plugin):
         history = channel is not None and not self.registryValue("privacyOptInOnly", channel)
         return self._lookup.build_tool(irc, channel or "", history=history)
 
-    @staticmethod
-    def _valid_react_emoji(emoji: str) -> bool:
-        """True for something that reads as one emoji, not as text.
+    # -- Numerics that belong to a feature ------------------------------------
 
-        ASCII is refused outright: a model handing over ":thumbsup:" or
-        "thumbs up" would otherwise go out as a literal-text reaction.
-        """
-        if not emoji or len(emoji) > _REACT_EMOJI_MAX_CHARS:
-            return False
-        return not any(ord(c) < 128 or c.isspace() for c in emoji)
+    def do761(self, irc: callbacks.Irc, msg: IrcMsg) -> None:  # noqa: N802
+        """RPL_KEYVALUE."""
+        self._bot_avatar.on_reply(irc, msg)
 
-    def _build_react_tool(self, irc: callbacks.Irc, msg: IrcMsg, caller: Caller):
-        """Build the per-request ``react`` tool schema + handler.
-
-        With no ``nick`` the
-        reaction lands on the message the request replied to (``+draft/reply``)
-        or, without one, on the request itself; with a nick, on that nick's
-        latest line in this channel (see _remember_last_msgid).
-        Returns ``([schema], {"react": fn})``.
-        """
-        from .assistant import ToolResult
-
-        schema = {
-            "type": "function",
-            "function": {
-                "name": "react",
-                "description": (
-                    "Add an emoji reaction to a message in this channel. With no "
-                    "nick it reacts to the message the user replied to, or to "
-                    "their own message when it is not a reply; with a nick, to "
-                    "that person's most recent message here. A "
-                    "successful reaction IS your whole reply: no text is sent "
-                    "after it. Use one real emoji character, not a :name:."
-                ),
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "emoji": {"type": "string", "description": "One emoji, e.g. 👍"},
-                        "nick": {
-                            "type": "string",
-                            "description": (
-                                "Whose latest message to react to. Omit for the "
-                                "message the user replied to, or their own."
-                            ),
-                        },
-                    },
-                    "required": ["emoji"],
-                },
-            },
-        }
-
-        def handler(arguments: dict[str, Any]) -> ToolResult:
-            emoji = str(arguments.get("emoji", "") or "").strip()
-            nick = str(arguments.get("nick", "") or "").strip()
-            self.log.info("react: emoji=%r nick=%r network=%s", emoji, nick, network_of(irc))
-            if not self._valid_react_emoji(emoji):
-                return ToolResult(
-                    content=json.dumps({"error": "emoji must be one emoji character, like 👍"})
-                )
-            where = caller.reply_target
-            in_channel = not caller.is_private
-            target = where
-            tags = getattr(msg, "server_tags", None) or {}
-            trigger_msgid = tags.get("msgid") or ""
-            reply_msgid = _reply_parent(tags)
-            if not nick and reply_msgid:
-                # A client reply points at the message they mean.
-                target_label = f"the message {msg.nick} replied to"
-                msgid = reply_msgid
-            elif not nick or ircutils.strEqual(nick, msg.nick):
-                # The requester's latest line is the one being answered.
-                target_label = f"{msg.nick}'s message"
-                msgid = trigger_msgid
-            else:
-                msgid = ""
-                if in_channel:
-                    key = (irc.network, ircutils.toLower(where), ircutils.toLower(nick))
-                    with self._last_msgids_lock:
-                        msgid = self._last_msgids.get(key, "")
-                if msgid:
-                    target_label = f"{nick}'s message"
-                elif trigger_msgid and self.llm_service.send_reaction(
-                    irc, target, trigger_msgid, "❌"
-                ):
-                    # Nothing of theirs to point at (they have not spoken
-                    # since the bot started, or this is a PM): a ❌ on the
-                    # request says so, and ends the turn like any reaction.
-                    # Handing the model an error instead let grok write a
-                    # fake "[reacted 🫡 to Larry's last message]" line.
-                    return ToolResult(
-                        content=json.dumps(
-                            {
-                                "status": "ok",
-                                "message": (
-                                    f"no recent message from {nick} to react to; "
-                                    f"reacted ❌ to {msg.nick}'s request"
-                                ),
-                            }
-                        )
-                    )
-                else:
-                    return ToolResult(
-                        content=json.dumps({"error": f"no recent message from {nick} here"})
-                    )
-            if not msgid or not self.llm_service.send_reaction(irc, target, msgid, emoji):
-                return ToolResult(
-                    content=json.dumps(
-                        {"error": "reactions are unavailable here; answer in text instead"}
-                    )
-                )
-            return ToolResult(
-                content=json.dumps(
-                    {"status": "ok", "message": f"reacted {emoji} to {target_label}"}
-                )
-            )
-
-        return [schema], {"react": handler}
-
-    def _build_redact_tool(self, irc: callbacks.Irc, msg: IrcMsg, caller: Caller):
-        """Build the per-request ``delete_last_reply`` tool (IRCv3 REDACT).
-
-        Takes back the bot's latest reply where the request came from: every
-        line it sent within _REPLY_BURST_SECONDS of its newest one. Silent
-        like react. Returns ``([schema], {"delete_last_reply": fn})``.
-        """
-        from .assistant import ToolResult
-
-        schema = {
-            "type": "function",
-            "function": {
-                "name": "delete_last_reply",
-                "description": (
-                    "Delete your own most recent reply in this channel (it "
-                    "disappears for people whose clients support message "
-                    "deletion). Use when someone asks you to delete, remove or "
-                    "take back what you just said. A successful delete IS your "
-                    "whole reply: no text is sent after it."
-                ),
-                "parameters": {"type": "object", "properties": {}},
-            },
-        }
-
-        def handler(arguments: dict[str, Any]) -> ToolResult:
-            target = caller.reply_target
-            self.log.info("delete_last_reply: target=%r network=%s", target, network_of(irc))
-            if "draft/message-redaction" not in getattr(irc.state, "capabilities_ack", set()):
-                return ToolResult(
-                    content=json.dumps({"error": "the server has not granted message deletion"})
-                )
-            key = (irc.network, ircutils.toLower(target))
-            with self._own_msgids_lock:
-                lines = getattr(self, "_own_lines", {}).get(key)
-                if not lines:
-                    burst: list[str] = []
-                else:
-                    newest = lines[-1][1]
-                    burst = [m for m, ts in lines if newest - ts <= _REPLY_BURST_SECONDS]
-                    # Forget them, so a second "delete that" reaches further back.
-                    while lines and lines[-1][0] in burst:
-                        lines.pop()
-            if not burst:
-                return ToolResult(
-                    content=json.dumps(
-                        {"error": "no reply of mine here to delete (I forget them on restart)"}
-                    )
-                )
-            for msgid in burst:
-                self.delivery.queue(
-                    irc,
-                    ircmsgs.IrcMsg(command="REDACT", args=(target, msgid, f"asked by {msg.nick}")),
-                )
-            n = len(burst)
-            return ToolResult(
-                content=json.dumps(
-                    {
-                        "status": "ok",
-                        "message": f"deleted my last reply ({n} line{'s' if n != 1 else ''})",
-                    }
-                )
-            )
-
-        return [schema], {"delete_last_reply": handler}
-
-    def _build_notify_tool(self, irc: callbacks.Irc, msg: IrcMsg, caller: Caller):
-        """Build the per-request ``notify_when_online`` tool (IRC MONITOR).
-
-        Returns ``([schema], {"notify_when_online": fn})``.
-        """
-        from .assistant import ToolResult
-
-        schema = {
-            "type": "function",
-            "function": {
-                "name": "notify_when_online",
-                "description": (
-                    "Tell the asker when a nick comes online (the server "
-                    "pushes the sign-on; nothing polls). action='watch' "
-                    "(default) starts a watch and says whether they are "
-                    "already on; action='cancel' stops one; action='list' "
-                    "shows the asker's watches. A watch fires once, then ends; "
-                    "it lapses after 7 days."
-                ),
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "nick": {"type": "string", "description": "Who to watch for."},
-                        "action": {"type": "string", "enum": ["watch", "cancel", "list"]},
-                    },
-                },
-            },
-        }
-
-        def handler(arguments: dict[str, Any]) -> ToolResult:
-            action = str(arguments.get("action", "") or "watch").strip().lower()
-            nick = str(arguments.get("nick", "") or "").strip()
-            net = network_of(irc)
-            requester = caller.identity.raw_nick
-            target = caller.reply_target
-            self.log.info("notify_when_online: action=%s nick=%r network=%s", action, nick, net)
-
-            def result(payload: dict[str, Any]) -> ToolResult:
-                return ToolResult(content=json.dumps(payload))
-
-            if action == "list":
-                mine = self.db.list_nick_watches(net, requester, max_age=_WATCH_MAX_AGE)
-                return result({"status": "ok", "watching": mine})
-            # MONITOR targets are comma-separated: "a,b" would watch two.
-            if (
-                not nick
-                or len(nick) > 64
-                or "," in nick
-                or not ircutils.isNick(nick, strictRfc=False)
-            ):
-                return result({"error": "nick must be an IRC nick"})
-            if ircutils.strEqual(nick, irc.nick):
-                return result({"error": "that is me"})
-            if action == "cancel":
-                if not self.db.delete_nick_watch(net, nick, requester):
-                    return result({"error": f"you were not watching {nick}"})
-                if nick.lower() not in self.db.list_nick_watches(net):
-                    self.delivery.queue(irc, ircmsgs.IrcMsg(command="MONITOR", args=("-", nick)))
-                return result({"status": "ok", "message": f"stopped watching {nick}"})
-            if action != "watch":
-                return result({"error": "action must be watch, cancel or list"})
-            mine = self.db.list_nick_watches(net, requester, max_age=_WATCH_MAX_AGE)
-            if nick.lower() not in mine and len(mine) >= _WATCHES_PER_REQUESTER:
-                return result({"error": f"you already watch {len(mine)} nicks; cancel one first"})
-            got = self._lookup.collect(
-                irc, "monitor", nick, ircmsgs.IrcMsg(command="MONITOR", args=("+", nick))
-            )
-            status = got[0][0] if got and got[0] else None
-            if got and got[1]:
-                return result({"error": got[1]})
-            if status == "730":
-                if nick.lower() not in self.db.list_nick_watches(net):
-                    self.delivery.queue(irc, ircmsgs.IrcMsg(command="MONITOR", args=("-", nick)))
-                return result({"status": "ok", "online": True, "message": f"{nick} is online now"})
-            # Offline (731), or the server stayed silent: watch either way.
-            self.db.add_nick_watch(net, nick, requester, target)
-            return result(
-                {
-                    "status": "ok",
-                    "online": False,
-                    "message": f"{nick} is offline; {requester} will be told here when they sign on",
-                }
-            )
-
-        return [schema], {"notify_when_online": handler}
-
-    # -- The bot's own avatar (IRCv3 draft/metadata-2) ------------------------
-
-    def _bot_avatar_request(self, irc: callbacks.Irc, *args: str) -> tuple[bool, str | None]:
-        """Send ``METADATA * <args>`` for the avatar key and wait for the answer.
-
-        Returns ``(True, value)`` on RPL_KEYVALUE (761), ``(True, None)`` on
-        RPL_KEYNOTSET (766), and ``(False, reason)`` on a FAIL, a missing cap
-        or silence. One request at a time: 761/766 carry no request id, so a
-        GET and a SET in flight together could not tell their answers apart.
-        """
-        if "draft/metadata-2" not in getattr(irc.state, "capabilities_ack", set()):
-            return False, "the server has not granted draft/metadata-2"
-        with self._bot_avatar_lock:
-            got = self._lookup.collect(
-                irc,
-                "metadata",
-                _BOT_AVATAR_KEY,
-                ircmsgs.IrcMsg(command="METADATA", args=("*", *args)),
-            )
-        if got is None:
-            return False, "the server did not answer"
-        rows, error = got
-        if error:
-            return False, error
-        if not rows:
-            return False, "the server did not answer"
-        return True, rows[-1]
-
-    def _set_bot_avatar(self, irc: callbacks.Irc, url: str | None) -> tuple[bool, str]:
-        """Set the bot's ``avatar`` metadata to ``url``, or clear it with None.
-
-        Returns ``(ok, message)``; the message is safe to show anyone.
-        """
-        if url is not None:
-            reason = _bot_avatar_url_problem(url)
-            if reason:
-                return False, reason
-            ok, value = self._bot_avatar_request(irc, "SET", _BOT_AVATAR_KEY, url)
-        else:
-            ok, value = self._bot_avatar_request(irc, "SET", _BOT_AVATAR_KEY)
-        self.log.info(
-            "bot avatar: %s network=%s ok=%s",
-            "set" if url is not None else "clear",
-            network_of(irc),
-            ok,
-        )
-        if not ok:
-            return False, f"the avatar was not changed: {value}"
-        if url is None:
-            if value is None:
-                return True, "avatar cleared"
-            return False, "the server still reports an avatar"
-        if value != url:
-            return False, "the server did not store the avatar"
-        return True, f"avatar set to {url}"
-
-    def _build_bot_avatar_tool(self, irc: callbacks.Irc, msg: IrcMsg):
-        """Build the per-request ``set_bot_avatar`` tool (METADATA SET avatar).
-
-        Advertised to every speaker like the other live-``irc`` tools, so the
-        channel's cacheable prompt prefix stays byte-stable; only a bot owner
-        can use it, and everyone else gets a refusal from the handler.
-        Returns ``([schema], {"set_bot_avatar": fn})``.
-        """
-        from .assistant import ToolResult
-
-        schema = {
-            "type": "function",
-            "function": {
-                "name": "set_bot_avatar",
-                "description": (
-                    "Change your own IRC profile picture (the image clients show "
-                    "next to your nick; not a verse character). Bot owners only: "
-                    "anyone else is refused. action='set' with an https image "
-                    "url, or action='clear' to remove it."
-                ),
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "action": {"type": "string", "enum": ["set", "clear"]},
-                        "url": {
-                            "type": "string",
-                            "description": "https URL of the image, for action='set'.",
-                        },
-                    },
-                    "required": ["action"],
-                },
-            },
-        }
-
-        def handler(arguments: dict[str, Any]) -> ToolResult:
-            def result(payload: dict[str, Any]) -> ToolResult:
-                return ToolResult(content=json.dumps(payload))
-
-            if not ircdb.checkCapability(msg.prefix, "owner"):
-                self.log.info("set_bot_avatar: refused for %s", msg.nick)
-                return result({"error": "only a bot owner can change my avatar"})
-            action = str(arguments.get("action", "") or "").strip().lower()
-            url = str(arguments.get("url", "") or "").strip()
-            if action == "set":
-                if not url:
-                    return result({"error": "action='set' needs a url"})
-                ok, message = self._set_bot_avatar(irc, url)
-            elif action == "clear":
-                ok, message = self._set_bot_avatar(irc, None)
-            else:
-                return result({"error": "action must be set or clear"})
-            return result({"status": "ok", "message": message} if ok else {"error": message})
-
-        return [schema], {"set_bot_avatar": handler}
-
-    def _bot_avatar_reply(self, irc: callbacks.Irc, msg: IrcMsg) -> None:
-        """761 RPL_KEYVALUE / 766 RPL_KEYNOTSET: ``<me> <target> <key> ...``.
-
-        Only a reply about the bot itself answers the avatar wait; WHOIS uses
-        760, and nothing else here asks for metadata.
-        """
-        args = msg.args
-        if len(args) < 3 or not ircutils.strEqual(args[1], irc.nick):
-            return
-        key = args[2]
-        net = network_of(irc)
-        value = args[4] if msg.command == "761" and len(args) > 4 else None
-        if self._lookup.replies.feed("metadata", net, key, value):
-            self._lookup.replies.close("metadata", net, key)
-
-    do761 = _bot_avatar_reply
-    do766 = _bot_avatar_reply
-
-    # -- MONITOR numerics ----------------------------------------------------
-
-    @staticmethod
-    def _monitor_nicks(msg: IrcMsg) -> list[str]:
-        """Nicks out of a 730/731 target list: ``nick!user@host,nick2,...``."""
-        if len(msg.args) < 2:
-            return []
-        return [t.split("!", 1)[0] for t in msg.args[-1].split(",") if t]
+    do766 = do761  # RPL_KEYNOTSET
 
     def do730(self, irc: callbacks.Irc, msg: IrcMsg) -> None:  # noqa: N802
-        """RPL_MONONLINE: answer a pending watch, or deliver the sign-on."""
-        net = network_of(irc)
-        for nick in self._monitor_nicks(msg):
-            if self._lookup.replies.feed("monitor", net, nick, msg.command):
-                self._lookup.replies.close("monitor", net, nick)
-                continue
-            if msg.command != "730":
-                continue
-            try:
-                watchers = self.db.pop_nick_watches(net, nick, max_age=_WATCH_MAX_AGE)
-            except Exception:
-                self.log.exception("notify_when_online: watch lookup failed for %s", nick)
-                continue
-            for requester, target in watchers:
-                self.log.info(
-                    "notify_when_online: %s is on, telling %s in %s", nick, requester, target
-                )
-                self.delivery.queue(
-                    irc, ircmsgs.privmsg(target, f"{requester}: {nick} is online now.")
-                )
-            # Every row is gone, lapsed ones too: nothing watches the nick, so
-            # free its server slot (the list is capped; 734 means full).
-            self.delivery.queue(irc, ircmsgs.IrcMsg(command="MONITOR", args=("-", nick)))
+        """RPL_MONONLINE."""
+        self._sign_on_watches.on_status(irc, msg)
 
     do731 = do730  # RPL_MONOFFLINE
 
     def do734(self, irc: callbacks.Irc, msg: IrcMsg) -> None:  # noqa: N802
-        """ERR_MONLISTFULL: ``<me> <limit> <targets> :<text>``."""
-        if len(msg.args) >= 3:
-            for nick in msg.args[2].split(","):
-                self._lookup.replies.close(
-                    "monitor", network_of(irc), nick, error="the bot's watch list is full"
-                )
-
-    def _resend_monitors(self, irc: callbacks.Irc) -> None:
-        """MONITOR lists die with the connection: re-add every stored watch."""
-        try:
-            nicks = self.db.list_nick_watches(network_of(irc), max_age=_WATCH_MAX_AGE)
-        except Exception:
-            self.log.exception("notify_when_online: could not reload watches")
-            return
-        chunk: list[str] = []
-        for nick in [*nicks, None]:
-            if nick is not None and len(",".join([*chunk, nick])) < 400:
-                chunk.append(nick)
-                continue
-            if chunk:
-                self.delivery.queue(
-                    irc, ircmsgs.IrcMsg(command="MONITOR", args=("+", ",".join(chunk)))
-                )
-            chunk = [nick] if nick is not None else []
-
-    def _build_bridge_tool(self, irc, msg, channel: str, trace: list | None = None):
-        """Build the per-request Limnoria bridge tool schemas + handlers.
-
-        Returns ``(None, None)`` when the bridge is disabled, the allowlist is
-        empty, or no allowed command is currently exposable. Otherwise returns
-        ``([run_schema, search_schema], {"run_limnoria_command": ...,
-        "search_bridge_commands": ...})`` for injection into
-        ``assistant_completion`` via ``extra_tools`` / ``extra_handlers``.
-
-        When ``trace`` is provided, each successful or failed dispatch appends
-        a ``(plugin, command, args, status)`` tuple — used by the optional
-        ``bridgeDebugInChannel`` reply footer. ``search_bridge_commands`` calls
-        append ``("bridge", "search", query, status)``.
-        """
-        if not self.registryValue("bridgeEnabled", channel):
-            return None, None
-        allowed = frozenset(self.registryValue("bridgeAllowedPlugins", channel) or [])
-        if not allowed:
-            # Empty registry value → fall back to the curated default set.
-            # Limnoria persists every registered value to disk so a code
-            # default change wouldn't reach existing operators on upgrade
-            # (see DEFAULT_ALLOWED_PLUGINS docstring in limnoria_bridge.py).
-            allowed = limnoria_bridge.DEFAULT_ALLOWED_PLUGINS
-
-        commands = list(limnoria_bridge.enumerate_commands(irc, msg, allowed))
-        if not commands:
-            return None, None
-
-        table = "\n".join(
-            f"- {c.plugin}.{c.command}"
-            + (f" — {c.arg_syntax}" if c.arg_syntax else "")
-            + (f" — {c.description}" if c.description else "")
-            for c in commands
-        )
-        schema = {
-            "type": "function",
-            "function": {
-                "name": "run_limnoria_command",
-                "description": (
-                    "Run a Limnoria plugin command on the user's behalf. "
-                    "Available commands:\n" + table
-                ),
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "plugin": {
-                            "type": "string",
-                            "description": "Plugin name (e.g. Misc).",
-                        },
-                        "command": {
-                            "type": "string",
-                            "description": "Leaf command name (e.g. ping).",
-                        },
-                        "args": {
-                            "type": "string",
-                            "description": (
-                                "Argument string passed to the plugin command. "
-                                "Empty string for commands taking no arguments."
-                            ),
-                        },
-                    },
-                    "required": ["plugin", "command", "args"],
-                },
-            },
-        }
-        search_schema = {
-            "type": "function",
-            "function": {
-                "name": "search_bridge_commands",
-                "description": (
-                    "Substring-search the available Limnoria bridge commands "
-                    "by plugin name, command name, argument syntax, and "
-                    "description text. Use this when Misc.apropos returns "
-                    "nothing — apropos only matches command NAMES, this also "
-                    "scans docstrings. Returns up to `limit` matches as "
-                    "Plugin.command — argsyntax — description rows."
-                ),
-                "parameters": {
-                    "type": "object",
-                    "properties": {
-                        "query": {
-                            "type": "string",
-                            "description": (
-                                "Whitespace-separated keywords to match "
-                                "against command name, syntax, and description."
-                            ),
-                        },
-                        "limit": {
-                            "type": "integer",
-                            "description": "Max matches to return (1-25).",
-                            "minimum": 1,
-                            "maximum": 25,
-                        },
-                    },
-                    "required": ["query"],
-                },
-            },
-        }
-
-        from .assistant import ToolResult
-
-        def handler(arguments):
-            plugin_name = str(arguments.get("plugin", ""))
-            command_name = str(arguments.get("command", ""))
-            arg_string = str(arguments.get("args", ""))
-            envelope = limnoria_bridge.dispatch(
-                irc,
-                msg,
-                plugin=plugin_name,
-                command=command_name,
-                arg_string=arg_string,
-                allowed=allowed,
-            )
-            if trace is not None:
-                status = (
-                    "ok" if envelope.get("status") == "ok" else f"err:{envelope.get('error', '?')}"
-                )
-                trace.append((plugin_name, command_name, arg_string, status))
-            return ToolResult(content=json.dumps(envelope))
-
-        def search_handler(arguments):
-            query = str(arguments.get("query", "")).strip()
-            try:
-                raw_limit = int(arguments.get("limit", 10))
-            except TypeError, ValueError:
-                raw_limit = 10
-            limit = max(1, min(25, raw_limit))
-            if not query:
-                envelope = {"error": "query is required"}
-            else:
-                matches = limnoria_bridge.search_commands(commands, query, limit=limit)
-                envelope = {
-                    "status": "ok",
-                    "matches": [
-                        {
-                            "plugin": c.plugin,
-                            "command": c.command,
-                            "arg_syntax": c.arg_syntax,
-                            "description": c.description,
-                        }
-                        for c in matches
-                    ],
-                }
-            if trace is not None:
-                status = (
-                    "ok" if envelope.get("status") == "ok" else f"err:{envelope.get('error', '?')}"
-                )
-                trace.append(("bridge", "search", query, status))
-            return ToolResult(content=json.dumps(envelope))
-
-        return [schema, search_schema], {
-            "run_limnoria_command": handler,
-            "search_bridge_commands": search_handler,
-        }
-
-    @staticmethod
-    def _format_bridge_debug_footer(trace: list) -> str:
-        """Render a one-line debug footer for the optional bridgeDebugInChannel mode.
-
-        This footer is sent to a public channel. Bridge args are LLM-generated
-        and may carry secrets (e.g. an API key in a URL), so the raw arg_string
-        is NEVER echoed — only its length, as a leak-free "args were passed"
-        signal. Operators who need the content can read it from the DEBUG logs.
-        """
-        if not trace:
-            return ""
-        parts = []
-        for plugin_name, command_name, arg_string, status in trace:
-            call = f"{plugin_name}.{command_name}"
-            if arg_string:
-                call += f" ({len(arg_string)} chars)"
-            parts.append(f"{call} [{status}]")
-        return "[bridge: " + " ; ".join(parts) + "]"
+        """ERR_MONLISTFULL."""
+        self._sign_on_watches.on_list_full(irc, msg)
 
     def _dispatch_assistant_reply(
         self,
@@ -3884,31 +3105,28 @@ class LLM(callbacks.Plugin):
                         request_text = request_text.replace(img, "").strip()
 
                 bridge_trace: list = []
-                bridge_schemas, bridge_handlers = self._build_bridge_tool(
-                    irc, msg, channel, trace=bridge_trace
-                )
+                bridge = limnoria_bridge.build_tools(self, irc, msg, channel, trace=bridge_trace)
                 bridge_debug = bool(
-                    bridge_schemas and self.registryValue("bridgeDebugInChannel", channel)
+                    bridge[0] and self.registryValue("bridgeDebugInChannel", channel)
                 )
-                # irc_lookup, react, delete_last_reply, notify_when_online,
-                # set_bot_avatar, make_meme, aurora and the weather tools ride with the bridge extras: they need
-                # the live ``irc`` the same way run_limnoria_command does, and
-                # like it they are advertised to every speaker so the
-                # channel's cacheable prompt prefix stays byte-stable.
+                # Every speaker is offered the same tools, whoever may use
+                # them, so the channel's cached prompt prefix stays the same.
+                bridge_schemas: list[dict] = []
+                bridge_handlers: dict = {}
                 for extra_schemas, extra_handlers in (
+                    bridge,
                     self._build_irc_lookup_tool(irc, caller.channel),
-                    self._build_react_tool(irc, msg, caller),
-                    self._build_redact_tool(irc, msg, caller),
-                    self._build_notify_tool(irc, msg, caller),
-                    self._build_bot_avatar_tool(irc, msg),
+                    message_tools.build(self, irc, msg, caller),
+                    self._sign_on_watches.build_tool(irc, caller),
+                    self._bot_avatar.build_tool(irc, msg),
                     self._memes.build_tool(caller),
                     self._aurora.build(),
                     weather_tools.build(self._weather, self.log),
                 ):
-                    bridge_schemas = [*(bridge_schemas or []), *extra_schemas]
-                    bridge_handlers = {**(bridge_handlers or {}), **extra_handlers}
+                    bridge_schemas += extra_schemas
+                    bridge_handlers |= extra_handlers
                 # Combine bridge tools with any verse tools from the route.
-                bridge_list = list(bridge_schemas) if bridge_schemas else []
+                bridge_list = bridge_schemas
                 verse_list = list(extra_tools_override) if extra_tools_override else []
                 extra_tools = (bridge_list + verse_list) or None
 
@@ -3926,7 +3144,7 @@ class LLM(callbacks.Plugin):
                 if verse_route is not None:
                     verse_handlers = self._verse.handlers_for(verse_route)
                     combined_handlers: dict | None = {
-                        **(bridge_handlers or {}),
+                        **bridge_handlers,
                         **verse_handlers,
                     }
                     # verse_edit (gated): overlay a live handler bound to the
@@ -3956,7 +3174,7 @@ class LLM(callbacks.Plugin):
                 elif verse_list:
                     denial_handlers = make_verse_denial_handlers(verse_list)
                     combined_handlers = {
-                        **(bridge_handlers or {}),
+                        **bridge_handlers,
                         **denial_handlers,
                     }
                     # Slice 2: overlay a LIVE verse_record over its denial handler
@@ -4004,7 +3222,7 @@ class LLM(callbacks.Plugin):
 
                 # Optional in-channel debug footer listing bridge tool calls.
                 if bridge_debug and bridge_trace:
-                    footer = self._format_bridge_debug_footer(bridge_trace)
+                    footer = limnoria_bridge.debug_footer(bridge_trace)
                     if footer:
                         response = f"{response}\n{footer}" if response else footer
 
@@ -4332,7 +3550,7 @@ class LLM(callbacks.Plugin):
             return
         text = (text or "").strip()
         if not text:
-            ok, value = self._bot_avatar_request(irc, "GET", _BOT_AVATAR_KEY)
+            ok, value = self._bot_avatar.get(irc)
             if not ok:
                 self.delivery.error(irc, _("Could not read my avatar: %s") % value)
             elif value is None:
@@ -4341,7 +3559,7 @@ class LLM(callbacks.Plugin):
                 self.delivery.reply(irc, _("My avatar is %s") % value)
             return
         url = None if text.lower() == "clear" else text
-        ok, message = self._set_bot_avatar(irc, url)
+        ok, message = self._bot_avatar.set(irc, url)
         if ok:
             self.delivery.reply(irc, message[0].upper() + message[1:] + ".")
         else:

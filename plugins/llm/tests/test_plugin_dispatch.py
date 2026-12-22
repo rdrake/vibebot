@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import collections
 import inspect
 import threading
 import time
@@ -11,6 +10,7 @@ from typing import TYPE_CHECKING
 import pytest
 from llm import addressing
 from llm.identity import Caller, Identity
+from llm.line_ids import LineIds, reply_parent
 from llm.plugin import PreflightResult
 
 if TYPE_CHECKING:
@@ -45,6 +45,7 @@ class TestDoPrivmsg:
 
         mocker.patch.object(LLM, "__init__", lambda self, irc: None)
         plugin = LLM.__new__(LLM)
+        plugin.line_ids = LineIds(plugin)
         plugin.startup_time = time.time()
         # Every key truthy except privacyOptInOnly, so chatter is tracked.
         plugin.registryValue = mocker.MagicMock(
@@ -68,8 +69,6 @@ class TestDoPrivmsg:
         plugin._bot_probed_at = {}
         plugin._bot_reply_counts = {}
         plugin._bot_loop_lock = threading.Lock()
-        plugin._own_msgids = collections.OrderedDict()
-        plugin._own_msgids_lock = threading.Lock()
 
         try:
             yield plugin, mock_irc, mock_msg
@@ -230,7 +229,7 @@ class TestDoPrivmsg:
         Seance and poxchat send +draft/reply; Textual-NG sends the ratified +reply.
         """
         plugin, mock_irc, mock_msg = plugin_with_mocks
-        plugin._own_msgids[(mock_irc.network, "bot-1")] = None
+        plugin.line_ids._own[(mock_irc.network, "bot-1")] = None
         mock_msg.args = ("#channel", "and what about tomorrow?")
         mock_msg.server_tags = {tag: "bot-1"}
 
@@ -251,7 +250,7 @@ class TestDoPrivmsg:
         that reply made the two bots talk to each other.
         """
         plugin, mock_irc, mock_msg = plugin_with_mocks
-        plugin._own_msgids[(mock_irc.network, "bot-1")] = None
+        plugin.line_ids._own[(mock_irc.network, "bot-1")] = None
         mock_msg.args = ("#channel", "Title: Example Domain (at example.com)")
         mock_msg.server_tags = {"+draft/reply": "bot-1"}
         if signal == "host":
@@ -273,7 +272,7 @@ class TestDoPrivmsg:
     def test_doprivmsg_reply_to_someone_else_is_chatter(self, plugin_with_mocks: tuple) -> None:
         """GIVEN +draft/reply to a msgid the bot never sent WHEN doPrivmsg THEN plain chatter."""
         plugin, mock_irc, mock_msg = plugin_with_mocks
-        plugin._own_msgids[(mock_irc.network, "bot-1")] = None
+        plugin.line_ids._own[(mock_irc.network, "bot-1")] = None
         mock_msg.args = ("#channel", "lol same")
         mock_msg.server_tags = {"+draft/reply": "human-7"}
 
@@ -292,11 +291,7 @@ class TestOwnMsgidTracking:
 
         mocker.patch.object(LLM, "__init__", lambda self, irc: None)
         plugin = LLM.__new__(LLM)
-        plugin._own_msgids = collections.OrderedDict()
-        plugin._own_msgids_lock = threading.Lock()
-        plugin._last_msgids = collections.OrderedDict()
-        plugin._last_msgids_lock = threading.Lock()
-        plugin._last_msgids_dirty = {}
+        plugin.line_ids = LineIds(plugin)
         irc = mocker.MagicMock()
         irc.nick = "botname"
         irc.network = "afternet"
@@ -330,27 +325,27 @@ class TestOwnMsgidTracking:
             self._msg("BATCH", ("+r1", "draft/multiline", "#chan"), sender="botname", msgid="b"),
         )
 
-        assert plugin._is_reply_to_own_line(irc, self._reply("a"))
-        assert plugin._is_reply_to_own_line(irc, self._reply("b"))
+        assert plugin.line_ids.is_reply_to_bot(irc, self._reply("a"))
+        assert plugin.line_ids.is_reply_to_bot(irc, self._reply("b"))
 
     def test_other_speakers_msgids_are_ignored(self, plugin_and_irc: tuple) -> None:
         plugin, irc = plugin_and_irc
         plugin.inFilter(irc, self._msg("PRIVMSG", ("#chan", "hi"), sender="user", msgid="c"))
 
-        assert not plugin._is_reply_to_own_line(irc, self._reply("c"))
+        assert not plugin.line_ids.is_reply_to_bot(irc, self._reply("c"))
 
     def test_memory_is_bounded(self, plugin_and_irc: tuple, mocker: MockerFixture) -> None:
         plugin, irc = plugin_and_irc
-        mocker.patch("llm.plugin._OWN_MSGID_CAP", 2)
+        mocker.patch("llm.line_ids.OWN_LINES_CAP", 2)
         for mid in ("x", "y", "z"):
             plugin.inFilter(irc, self._msg("PRIVMSG", ("#chan", "hi"), sender="botname", msgid=mid))
 
-        assert not plugin._is_reply_to_own_line(irc, self._reply("x"))
-        assert plugin._is_reply_to_own_line(irc, self._reply("z"))
+        assert not plugin.line_ids.is_reply_to_bot(irc, self._reply("x"))
+        assert plugin.line_ids.is_reply_to_bot(irc, self._reply("z"))
 
 
 class TestReplyParent:
-    """_reply_parent reads both reply-tag spellings."""
+    """reply_parent reads both reply-tag spellings."""
 
     @pytest.mark.parametrize(
         ("tags", "expected"),
@@ -365,9 +360,7 @@ class TestReplyParent:
         ],
     )
     def test_reply_parent(self, tags: dict[str, str] | None, expected: str) -> None:
-        from llm.plugin import _reply_parent
-
-        assert _reply_parent(tags) == expected
+        assert reply_parent(tags) == expected
 
 
 class TestInFilterDispatchGate:
@@ -385,6 +378,7 @@ class TestInFilterDispatchGate:
 
         mocker.patch.object(LLM, "__init__", lambda self, irc: None)
         plugin = LLM.__new__(LLM)
+        plugin.line_ids = LineIds(plugin)
         irc = mocker.MagicMock()
         irc.nick = "botname"
         try:
@@ -439,7 +433,9 @@ class TestInFilter:
         from llm.plugin import LLM
 
         mocker.patch.object(LLM, "__init__", lambda self, irc: None)
-        return LLM.__new__(LLM)
+        plugin = LLM.__new__(LLM)
+        plugin.line_ids = LineIds(plugin)
+        return plugin
 
     @pytest.fixture
     def irc(self, mocker: MockerFixture) -> object:
@@ -537,6 +533,7 @@ class TestInvalidCommand:
 
         mocker.patch.object(LLM, "__init__", lambda self, irc: None)
         plugin = LLM.__new__(LLM)
+        plugin.line_ids = LineIds(plugin)
         plugin.startup_time = time.time()
         plugin.ask = mocker.MagicMock()
         plugin.llm_service = mocker.MagicMock()
@@ -922,6 +919,7 @@ class TestGetPluginHelp:
 
         mocker.patch.object(LLM, "__init__", lambda self, irc: None)
         plugin = LLM.__new__(LLM)
+        plugin.line_ids = LineIds(plugin)
         plugin.registryValue = mocker.MagicMock(return_value="https://example.com/help")
 
         help_text = plugin.getPluginHelp()
@@ -1155,6 +1153,7 @@ class TestNickAtEndAddressing:
 
         mocker.patch.object(LLM, "__init__", lambda self, irc: None)
         plugin = LLM.__new__(LLM)
+        plugin.line_ids = LineIds(plugin)
         plugin.startup_time = time.time()
         # Every key truthy except privacyOptInOnly, so chatter is tracked.
         plugin.registryValue = mocker.MagicMock(
@@ -1265,7 +1264,9 @@ class TestInFilterPreservesActions:
         from llm.plugin import LLM
 
         mocker.patch.object(LLM, "__init__", lambda self, irc: None)
-        return LLM.__new__(LLM)
+        plugin = LLM.__new__(LLM)
+        plugin.line_ids = LineIds(plugin)
+        return plugin
 
     @pytest.fixture
     def irc(self, mocker: MockerFixture) -> object:
@@ -1330,6 +1331,7 @@ class TestNickInMiddle:
 
         mocker.patch.object(LLM, "__init__", lambda self, irc: None)
         plugin = LLM.__new__(LLM)
+        plugin.line_ids = LineIds(plugin)
         plugin.startup_time = time.time()
         # Every key truthy except privacyOptInOnly, so chatter is tracked.
         plugin.registryValue = mocker.MagicMock(

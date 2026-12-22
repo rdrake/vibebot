@@ -14,11 +14,13 @@ See docs/adr/0003-limnoria-commands-as-tools.md for why.
 from __future__ import annotations
 
 from collections.abc import Iterator
-from dataclasses import dataclass
-from typing import Any
+from dataclasses import asdict, dataclass
+from typing import Any, NamedTuple, Protocol
 
 from supybot import callbacks
 from supybot import log as supylog
+
+from .assistant import ExtraTools, ToolResult
 
 _log = supylog.getPluginLogger("LLM.bridge")
 
@@ -427,3 +429,152 @@ def dispatch(
     _log.debug("bridge result: %s.%s -> ok reply=%r", plugin, command, reply)
     _log.info("bridge result: %s.%s -> ok (%i chars)", plugin, command, len(reply))
     return {"status": "ok", "reply": reply}
+
+
+# -- the assistant's tools ---------------------------------------------------
+
+_RUN_PARAMETERS: dict[str, Any] = {
+    "type": "object",
+    "properties": {
+        "plugin": {"type": "string", "description": "Plugin name (e.g. Misc)."},
+        "command": {"type": "string", "description": "Leaf command name (e.g. ping)."},
+        "args": {
+            "type": "string",
+            "description": (
+                "Argument string passed to the plugin command. "
+                "Empty string for commands taking no arguments."
+            ),
+        },
+    },
+    "required": ["plugin", "command", "args"],
+}
+
+_SEARCH_SCHEMA: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "search_bridge_commands",
+        "description": (
+            "Substring-search the available Limnoria bridge commands "
+            "by plugin name, command name, argument syntax, and "
+            "description text. Use this when Misc.apropos returns "
+            "nothing — apropos only matches command NAMES, this also "
+            "scans docstrings. Returns up to `limit` matches as "
+            "Plugin.command — argsyntax — description rows."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": (
+                        "Whitespace-separated keywords to match "
+                        "against command name, syntax, and description."
+                    ),
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": "Max matches to return (1-25).",
+                    "minimum": 1,
+                    "maximum": 25,
+                },
+            },
+            "required": ["query"],
+        },
+    },
+}
+
+
+class Host(Protocol):
+    def registryValue(self, name: str, channel: str | None = None) -> Any: ...  # noqa: N802
+
+
+class BridgeCall(NamedTuple):
+    """One tool call, for the optional ``bridgeDebugInChannel`` footer."""
+
+    plugin: str
+    command: str
+    args: str
+    status: str
+
+
+def build_tools(
+    host: Host, irc: Any, msg: Any, channel: str, trace: list[BridgeCall] | None = None
+) -> ExtraTools:
+    """The bridge's two tools, listing what this caller may run here.
+
+    There are none when the bridge is off or no allowed command is loaded.
+    Each call is added to ``trace``.
+    """
+    if not host.registryValue("bridgeEnabled", channel):
+        return [], {}
+    # An empty setting means the curated set. Limnoria writes every setting to
+    # disk, so a new default in the code would never reach an existing bot.
+    allowed = (
+        frozenset(host.registryValue("bridgeAllowedPlugins", channel) or [])
+        or DEFAULT_ALLOWED_PLUGINS
+    )
+    commands = list(enumerate_commands(irc, msg, allowed))
+    if not commands:
+        return [], {}
+
+    def record(plugin: str, command: str, args: str, envelope: dict[str, Any]) -> ToolResult:
+        if trace is not None:
+            ok = envelope.get("status") == "ok"
+            status = "ok" if ok else f"err:{envelope.get('error', '?')}"
+            trace.append(BridgeCall(plugin, command, args, status))
+        return ToolResult.of(envelope)
+
+    def run(arguments: dict[str, Any]) -> ToolResult:
+        plugin = str(arguments.get("plugin", ""))
+        command = str(arguments.get("command", ""))
+        args = str(arguments.get("args", ""))
+        envelope = dispatch(
+            irc, msg, plugin=plugin, command=command, arg_string=args, allowed=allowed
+        )
+        return record(plugin, command, args, envelope)
+
+    def search(arguments: dict[str, Any]) -> ToolResult:
+        query = str(arguments.get("query", "")).strip()
+        try:
+            limit = max(1, min(25, int(arguments.get("limit", 10))))
+        except TypeError, ValueError:
+            limit = 10
+        envelope: dict[str, Any] = {"error": "query is required"}
+        if query:
+            matches = search_commands(commands, query, limit=limit)
+            envelope = {"status": "ok", "matches": [asdict(match) for match in matches]}
+        return record("bridge", "search", query, envelope)
+
+    table = "\n".join(
+        " — ".join(filter(None, (f"- {c.plugin}.{c.command}", c.arg_syntax, c.description)))
+        for c in commands
+    )
+    run_schema = {
+        "type": "function",
+        "function": {
+            "name": "run_limnoria_command",
+            "description": (
+                "Run a Limnoria plugin command on the user's behalf. Available commands:\n" + table
+            ),
+            "parameters": _RUN_PARAMETERS,
+        },
+    }
+    return [run_schema, _SEARCH_SCHEMA], {
+        "run_limnoria_command": run,
+        "search_bridge_commands": search,
+    }
+
+
+def debug_footer(trace: list[BridgeCall]) -> str:
+    """One line naming the bridge calls behind an answer.
+
+    It goes to a public channel, and the model wrote the arguments, which may
+    carry secrets (an API key in a URL): only their length is ever shown.
+    """
+    if not trace:
+        return ""
+    calls = (
+        f"{plugin}.{command}" + (f" ({len(args)} chars)" if args else "") + f" [{status}]"
+        for plugin, command, args, status in trace
+    )
+    return "[bridge: " + " ; ".join(calls) + "]"
