@@ -39,7 +39,6 @@ from .prompts import (
 )
 from .reply_guards import (
     ANY_IMAGE_URL_RE,
-    EVERY_ROUTE_STRIPS,
     IMAGE_FABRICATION_FALLBACK,
     IMAGE_FABRICATION_RETRY_NUDGE,
     MAX_IMAGE_FABRICATION_RETRIES,
@@ -55,11 +54,10 @@ from .reply_guards import (
     is_degraded_reply,
     is_echo_reply,
     is_safety_refusal,
-    strip_degraded,
     strip_failed_attempt_narration,
+    strip_image_failures,
     strip_repeated_replies,
     strip_self_label,
-    strip_verse_denials,
     trim_history_window,
     unminted_image_urls,
 )
@@ -389,8 +387,8 @@ def clean_history(history: History, channel_history: History, *, verse: bool) ->
     """Take the bot's own bad replies out of both windows.
 
     The personal thread and the shared channel summary both carry the bot's
-    lines. A refusal, a collapsed turn or a stuck-record repeat left in either
-    is imitated by the next reply.
+    lines. A failure report or a repeated line left in either is imitated by the
+    next reply.
     """
 
     def own_lines() -> list[str]:
@@ -402,17 +400,13 @@ def clean_history(history: History, channel_history: History, *, verse: bool) ->
 
     dropped: dict[str, int] = {}
     assistant_turns = len(own_lines())
-    for key, strip in EVERY_ROUTE_STRIPS:
-        history = counted_strip(key, strip, history, dropped)
-        channel_history = counted_strip(key, strip, channel_history, dropped)
+    history = counted_strip("image_failure", strip_image_failures, history, dropped)
+    channel_history = counted_strip("image_failure", strip_image_failures, channel_history, dropped)
     if verse:
-        history = counted_strip("verse_denial", strip_verse_denials, history, dropped)
         # A verse turn is a scene between the user and their avatar. Channel
         # chatter bleeds into it, and its terse lines are what the model
         # imitates into one-liners. Continuity comes from verse_record canon.
         channel_history = None
-    history = counted_strip("degraded", strip_degraded, history, dropped)
-    channel_history = counted_strip("degraded", strip_degraded, channel_history, dropped)
 
     # Before the repeats go: a duplicated line is dropped from the prompt but
     # still has to stop the model saying it a third time.
@@ -511,7 +505,6 @@ class AssistantTurn:
 
         # Whether any tool was called at all, worked or not. If none was, a
         # reply reporting that something failed cannot be about this turn.
-        self._any_tool_ran = False
         self._last_tool: str | None = None
         self._last_tool_message = ""
 
@@ -824,7 +817,6 @@ class AssistantTurn:
                 content=content,
                 prompt=self._request.prompt,
                 route_profile=self._request.route_profile,
-                any_tool_ran=self._any_tool_ran,
                 prior_replies=self._prior_replies,
             ),
             self._guard_retries,
@@ -914,7 +906,6 @@ class AssistantTurn:
         """Run the calls. A result means they were the whole answer."""
         # With the thinking blocks, which Anthropic needs back next step.
         self._messages.append(reply.turn())
-        self._any_tool_ran = True
         outcome = _StepOutcome()
         for call in reply.tool_calls:
             self._messages.append(

@@ -129,10 +129,10 @@ That line means the user got a real image. If the retry still skips the tool, th
 
 ### Stuck stock failure line { #stuck-failure-line }
 
-The model copies its own recent output, so a line such as "Image generation failed." in the history teaches it to answer the next request the same way without calling the tool. The bot strips its own past refusals, failure reports, repeated replies and tool complaints from the history before each turn, and re-rolls a reply once if it blames a tool that never ran:
+The model copies its own recent output, so a line such as "Image generation failed." in the history teaches it to answer the next request the same way without calling the tool. The bot drops its own failure reports and repeated replies from the history before each turn, and asks the model again once if a reply nearly repeats an earlier one:
 
 ```
-assistant_completion: reply blamed a tool that never ran, nudging and retrying (1/1)
+assistant_completion: reply near-duplicates a past reply, nudging and retrying (1/1)
 ```
 
 If a phrase still sticks, run `@forget` **in the affected channel**. That clears the caller's own thread and the channel's shared recent history. Run from a private message, or with a channel argument from elsewhere, it clears only the caller's thread and leaves the bad line in the shared window.
@@ -144,7 +144,7 @@ docker logs vibebot 2>&1 | grep history_strip
 ```
 
 ```
-history_strip model=xai/grok-4-1-fast-reasoning channel=#afternet route=chat assistant_turns=14 removed=2 image_failure=1 tool_complaint=1
+history_strip model=xai/grok-4-1-fast-reasoning channel=#afternet route=chat assistant_turns=14 removed=2 image_failure=1 repeat=1
 ```
 
 `removed` out of `assistant_turns` is the rate within one turn. The line is silent on clean turns, so for a rate across the whole log divide by the turn count, `grep -c "op=assistant_step_1"`. The fields are listed under [Per-call log lines](tuning-monitoring.md#per-call-log-lines).
