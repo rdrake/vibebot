@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any, Protocol
@@ -18,7 +17,7 @@ from typing import TYPE_CHECKING, Any, Protocol
 from supybot.i18n import PluginInternationalization
 
 from . import meme, meme_picker, meme_render, meme_topics
-from .assistant import ToolResult
+from .assistant import ExtraTools, ToolResult
 from .pictures import download
 
 if TYPE_CHECKING:
@@ -174,9 +173,7 @@ class MemeMaker:
             error = f"{error} {resolver_error}"
         return hosted, error
 
-    def build_tool(
-        self, caller: Caller
-    ) -> tuple[list[dict[str, Any]], dict[str, Callable[[dict[str, Any]], ToolResult]]]:
+    def build_tool(self, caller: Caller) -> ExtraTools:
         """Build the ``make_meme`` tool schema + handler.
 
         The model transcribes the template name the user said. A miss comes back
@@ -204,7 +201,7 @@ class MemeMaker:
                 "make_meme: template=%r brief=%r lines=%s", template, brief[:80], len(lines)
             )
             if not (template.strip() or brief.strip()):
-                return ToolResult(content=json.dumps({"error": "Give a template or a brief."}))
+                return ToolResult.of({"error": "Give a template or a brief."})
             hosted, error = self.make(
                 caller,
                 template.strip() or brief.strip(),
@@ -213,8 +210,8 @@ class MemeMaker:
                 named=bool(template.strip()),
             )
             if hosted is None:
-                return ToolResult(content=json.dumps({"error": error}))
-            return ToolResult(content=json.dumps({"status": "ok", "message": hosted}))
+                return ToolResult.of({"error": error})
+            return ToolResult.of({"status": "ok", "message": hosted})
 
         return [TOOL_SCHEMA], {"make_meme": handler}
 

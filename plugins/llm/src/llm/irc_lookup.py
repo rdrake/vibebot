@@ -9,7 +9,6 @@ to the shared ``IrcQueryRegistry``.
 from __future__ import annotations
 
 import contextlib
-import json
 import logging
 import time
 from collections.abc import Callable
@@ -20,7 +19,7 @@ import supybot.ircmsgs as ircmsgs
 import supybot.ircutils as ircutils
 
 from . import ircquery
-from .assistant import ToolResult
+from .assistant import ExtraTools, ToolResult
 
 if TYPE_CHECKING:
     import supybot.callbacks as callbacks
@@ -170,9 +169,7 @@ class IrcLookup:
 
     # -- the tool ----------------------------------------------------------
 
-    def build_tool(
-        self, irc: callbacks.Irc, channel: str, *, history: bool
-    ) -> tuple[list[dict[str, Any]], dict[str, Callable[[dict[str, Any]], ToolResult]]]:
+    def build_tool(self, irc: callbacks.Irc, channel: str, *, history: bool) -> ExtraTools:
         """The schema and handler for one request made from ``channel``.
 
         ``history`` offers ``kind='history'``, which reads only that channel
@@ -192,7 +189,7 @@ class IrcLookup:
                 answer = self._history(irc, channel, target, arguments.get("count"))
             else:
                 answer = {"error": "history lookup is off: this channel is privacyOptInOnly"}
-            return ToolResult(content=json.dumps(answer))
+            return ToolResult.of(answer)
 
         return [tool_schema(history=history)], {"irc_lookup": handler}
 

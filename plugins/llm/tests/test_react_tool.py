@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 
 import pytest
+from llm import message_tools
 from llm.identity import Caller, Identity
 from llm.plugin import AssistantResult
 from llm.turn import Spend
@@ -31,7 +32,7 @@ def react_env(plugin_env):
 
 
 def _call(plugin, irc, msg, **args) -> dict:
-    _, handlers = plugin._build_react_tool(irc, msg, Caller.from_msg(msg))
+    _, handlers = message_tools.build(plugin, irc, msg, Caller.from_msg(msg))
     return json.loads(handlers["react"](args).content)
 
 
@@ -41,14 +42,15 @@ class TestLastMsgidTracking:
         plugin.inFilter(irc, privmsg("#test", "Bob", "first", "m1"))
         plugin.inFilter(irc, privmsg("#test", "Bob", "second", "m2"))
 
-        assert plugin._last_msgids[("afternet", "#test", "bob")] == "m2"
+        assert plugin.line_ids.latest("afternet", "#test", "bob") == "m2"
 
     def test_ignores_pms_and_untagged_lines(self, react_env) -> None:
         plugin, irc, _ = react_env
         plugin.inFilter(irc, privmsg("testbot", "bob", "hi", "m1"))
         plugin.inFilter(irc, privmsg("#test", "bob", "hi", None))
 
-        assert not plugin._last_msgids
+        assert not plugin.line_ids.latest("afternet", "#test", "bob")
+        assert not plugin.line_ids.latest("afternet", "testbot", "bob")
 
     @pytest.mark.parametrize(
         ("command", "args"),
@@ -63,15 +65,16 @@ class TestLastMsgidTracking:
         other.server_tags["msgid"] = "m2"
         plugin.inFilter(irc, other)
 
-        assert plugin._last_msgids[("afternet", "#test", "bob")] == "m1"
+        assert plugin.line_ids.latest("afternet", "#test", "bob") == "m1"
 
     def test_lru_is_bounded(self, react_env, mocker) -> None:
         plugin, irc, _ = react_env
-        mocker.patch("llm.plugin._LAST_MSGID_CAP", 2)
+        mocker.patch("llm.line_ids.LATEST_CAP", 2)
         for i in range(3):
             plugin.inFilter(irc, privmsg("#test", f"n{i}", "x", f"m{i}"))
 
-        assert list(plugin._last_msgids.values()) == ["m1", "m2"]
+        latest = [plugin.line_ids.latest("afternet", "#test", f"n{i}") for i in range(3)]
+        assert latest == ["", "m1", "m2"]
 
 
 class TestReactHandler:
@@ -264,8 +267,8 @@ class TestLastMsgidPersistence:
         plugin, irc, _ = react_env
         plugin.inFilter(irc, privmsg("#test", "Larry", "hi", "larry-1"))
 
-        plugin._flush_last_msgids()
-        plugin._flush_last_msgids()
+        plugin.line_ids.flush()
+        plugin.line_ids.flush()
 
         plugin.db.save_last_msgids.assert_called_once()
         rows = plugin.db.save_last_msgids.call_args.args[0]
@@ -273,10 +276,9 @@ class TestLastMsgidPersistence:
 
     def test_load_refills_the_lru(self, react_env) -> None:
         plugin, irc, msg = react_env
-        plugin._last_msgids.clear()
         plugin.db.load_last_msgids.return_value = [("afternet", "#test", "larry", "old-1")]
 
-        plugin._load_last_msgids()
+        plugin.line_ids.load()
         payload = _call(plugin, irc, msg, emoji="🫡", nick="Larry")
 
         assert payload["status"] == "ok"

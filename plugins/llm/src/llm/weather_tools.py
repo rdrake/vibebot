@@ -4,11 +4,10 @@ from __future__ import annotations
 
 import json
 import logging
-from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any
 
-from .assistant import ToolResult
+from .assistant import ExtraTools, ToolResult
 
 if TYPE_CHECKING:
     from .weather import Weather
@@ -64,9 +63,7 @@ _AVIATION_DESCRIPTION = (
 )
 
 
-def build(
-    weather: Weather, log: logging.Logger
-) -> tuple[list[dict], dict[str, Callable[..., ToolResult]]]:
+def build(weather: Weather, log: logging.Logger) -> ExtraTools:
     """Build the ``weather`` and ``aviation_weather`` tool schemas + handlers."""
     weather_schema = {
         "type": "function",
@@ -142,7 +139,7 @@ def build(
     def weather_handler(arguments: dict[str, Any]) -> ToolResult:
         place = arguments.get("place")
         if not isinstance(place, str) or not place.strip():
-            return ToolResult(content=json.dumps({"error": "Give a place name."}))
+            return ToolResult.of({"error": "Give a place name."})
         units = arguments.get("units")
         try:
             payload = weather.ground(
@@ -161,7 +158,7 @@ def build(
         if isinstance(stations, str):
             stations = stations.replace(",", " ").split()
         if not isinstance(stations, list) or not stations:
-            return ToolResult(content=json.dumps({"error": "Give one or more ICAO airport ids."}))
+            return ToolResult.of({"error": "Give one or more ICAO airport ids."})
         try:
             payload = weather.aviation(
                 stations,

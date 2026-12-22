@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 
 import pytest
-from llm import plugin as plugin_module
+from llm import bot_avatar
 from supybot import ircmsgs
 
 from .conftest import make_registry_side_effect
@@ -72,7 +72,7 @@ def behave_like_nefarious(args: tuple[str, ...]) -> ircmsgs.IrcMsg:
 
 
 def call_tool(plugin, irc, msg, **arguments) -> dict:
-    _, handlers = plugin._build_bot_avatar_tool(irc, msg)
+    _, handlers = plugin._bot_avatar.build_tool(irc, msg)
     return json.loads(handlers["set_bot_avatar"](arguments).content)
 
 
@@ -129,7 +129,7 @@ class TestSetBotAvatarTool:
     def test_longest_allowed_url_is_sent(self, env, owner) -> None:
         plugin, irc, msg = env
         serve(plugin, irc, behave_like_nefarious)
-        url = "https://e.net/" + "a" * (plugin_module._BOT_AVATAR_URL_MAX - len("https://e.net/"))
+        url = "https://e.net/" + "a" * (bot_avatar.URL_MAX_CHARS - len("https://e.net/"))
 
         assert call_tool(plugin, irc, msg, action="set", url=url)["status"] == "ok"
         assert sent(irc) == [("*", "SET", "avatar", url)]

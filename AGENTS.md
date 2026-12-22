@@ -62,7 +62,7 @@ For `plugins/llm/src/llm/`:
 - `prompts.py`: the four framework system prompts, the memory-pipeline prompts, and the shared `IRC_OUTPUT_FORMAT` block
 - `executor.py`: `LLMExecutor` (`BoundedSemaphore` + `ThreadPoolExecutor`); every blocking LLM call goes through `permit()` or `submit()`
 - `persistence.py`: SQLite store for memories, reminders, scheduled tasks, and usage; uses the `_write_txn` context manager for atomic writes
-- `limnoria_bridge.py`: allowlisted Limnoria-as-tool surface (mutation gating plus a curated default allowlist)
+- `limnoria_bridge.py`: other Limnoria plugins' commands as two assistant tools (mutation gating plus a curated default allowlist)
 - `config.py`: Limnoria registry configuration (models, prompt overlays, context, memory, rate limits, verse, bridge, status page). No API keys — those come from the environment; see `apikeys.py`
 - `context.py`: conversation history and thread-safe state
 - `identity.py`: `Identity` and `Caller` value types (storage key, personal key, reply target); resolved once per message by `LLM._resolve_caller`
@@ -72,6 +72,10 @@ For `plugins/llm/src/llm/`:
 - `status_monitor.py`: which status pages are read, their cached readings, the `check_service_status` answer (`StatusPages`) and the incident announcer (`StatusAnnouncer`)
 - `meme_maker.py`: `MemeMaker` — picks, renders, illustrates and hosts a meme for `@meme` and the `make_meme` tool; `meme_picker.py` asks a model which template fits, `meme.py` resolves names and `meme_render.py` draws
 - `irc_lookup.py`: `IrcLookup` — sends LIST/NAMES/WHOIS and friends, waits for the answer, and serves the `irc_lookup` tool; `ircquery.py` matches replies to queries
+- `line_ids.py`: `LineIds` — the msgids of the bot's own lines and of each person's latest line, so replies, reactions and deletions can point at one
+- `message_tools.py`: the `react` and `delete_last_reply` tools
+- `sign_on_watch.py`: `SignOnWatches` — the `notify_when_online` tool and the MONITOR replies behind it
+- `bot_avatar.py`: `BotAvatar` — the bot's own profile picture, for `@botavatar` and the `set_bot_avatar` tool
 - `reminders.py`: `Reminders` — sets, lists, amends and cancels reminders for `@remind` and the reminder tools
 - `agenda_runner.py`: `AgendaRunner` — the one scheduler wakeup; fires what `agenda.py` says is due and settles it
 - `scheduled_tasks.py`: `ScheduledTasks` — an `@ask` that runs later: sets, lists, cancels and fires them

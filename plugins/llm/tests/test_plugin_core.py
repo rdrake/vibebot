@@ -8,7 +8,7 @@ import time
 from typing import TYPE_CHECKING
 
 import pytest
-from llm import addressing, agenda, delivery, irc_lookup
+from llm import addressing, agenda, delivery, irc_lookup, limnoria_bridge
 from llm.delivery import Delivery
 from llm.identity import Caller, Identity
 from llm.turn import AssistantResult, Spend
@@ -398,7 +398,7 @@ class TestPluginHelperMethods:
 
 
 class TestBuildBridgeTool:
-    """Tests for LLM._build_bridge_tool — per-request bridge tool builder."""
+    """Tests for limnoria_bridge.build_tools — per-request bridge tool builder."""
 
     def test_returns_none_when_disabled(self, plugin_env):
         plugin, irc, msg = plugin_env
@@ -412,10 +412,7 @@ class TestBuildBridgeTool:
             else None
         )
 
-        schema, handlers = plugin._build_bridge_tool(irc, msg, "#test")
-
-        assert schema is None
-        assert handlers is None
+        assert limnoria_bridge.build_tools(plugin, irc, msg, "#test") == ([], {})
 
     def test_disabled_exposes_nothing_even_with_commands_loaded(self, plugin_env, mocker):
         """bridgeEnabled False (the default) removes every bridge tool, even
@@ -429,7 +426,7 @@ class TestBuildBridgeTool:
             ],
         )
 
-        assert plugin._build_bridge_tool(irc, msg, "#test") == (None, None)
+        assert limnoria_bridge.build_tools(plugin, irc, msg, "#test") == ([], {})
 
     def test_run_handler_returns_the_dispatch_envelope(self, plugin_env, mocker):
         """The model sees the command's output: the handler hands back the
@@ -449,7 +446,7 @@ class TestBuildBridgeTool:
         envelope = {"status": "ok", "output": "12:00"}
         mocker.patch("llm.limnoria_bridge.dispatch", return_value=envelope)
 
-        _schema, handlers = plugin._build_bridge_tool(irc, msg, "#test")
+        _schema, handlers = limnoria_bridge.build_tools(plugin, irc, msg, "#test")
         result = handlers["run_limnoria_command"]({"plugin": "Time", "command": "time"})
 
         assert json.loads(result.content) == envelope
@@ -470,10 +467,7 @@ class TestBuildBridgeTool:
         )
         irc.callbacks = []
 
-        schema, handlers = plugin._build_bridge_tool(irc, msg, "#test")
-
-        assert schema is None
-        assert handlers is None
+        assert limnoria_bridge.build_tools(plugin, irc, msg, "#test") == ([], {})
 
     def test_empty_allowlist_falls_back_to_curated_default(self, plugin_env, mocker):
         """T2-A: empty bridgeAllowedPlugins + bridgeEnabled True →
@@ -497,7 +491,7 @@ class TestBuildBridgeTool:
             ],
         )
 
-        plugin._build_bridge_tool(irc, msg, "#test")
+        limnoria_bridge.build_tools(plugin, irc, msg, "#test")
 
         called_allowed = enum_mock.call_args.args[2]
         assert called_allowed == lb.DEFAULT_ALLOWED_PLUGINS
@@ -522,7 +516,7 @@ class TestBuildBridgeTool:
             ],
         )
 
-        plugin._build_bridge_tool(irc, msg, "#test")
+        limnoria_bridge.build_tools(plugin, irc, msg, "#test")
 
         called_allowed = enum_mock.call_args.args[2]
         assert called_allowed == frozenset({"Misc"})
@@ -544,7 +538,7 @@ class TestBuildBridgeTool:
             "llm.limnoria_bridge.dispatch", return_value={"error": "denied: Alias.add"}
         )
 
-        _schema, handlers = plugin._build_bridge_tool(irc, msg, "#test")
+        _schema, handlers = limnoria_bridge.build_tools(plugin, irc, msg, "#test")
         handlers["run_limnoria_command"]({"plugin": "Alias", "command": "add", "args": "x"})
 
         assert dispatch.call_args.kwargs["allowed"] == frozenset({"Time"})
@@ -570,10 +564,8 @@ class TestBuildBridgeTool:
         ]
         mocker.patch("llm.limnoria_bridge.enumerate_commands", return_value=fake_cmds)
 
-        schemas, handlers = plugin._build_bridge_tool(irc, msg, "#test")
+        schemas, handlers = limnoria_bridge.build_tools(plugin, irc, msg, "#test")
 
-        assert schemas is not None
-        assert handlers is not None
         names = [s["function"]["name"] for s in schemas]
         assert "run_limnoria_command" in names
         assert "search_bridge_commands" in names
@@ -609,7 +601,7 @@ class TestBuildBridgeTool:
         ]
         mocker.patch("llm.limnoria_bridge.enumerate_commands", return_value=fake_cmds)
 
-        _, handlers = plugin._build_bridge_tool(irc, msg, "#test")
+        _, handlers = limnoria_bridge.build_tools(plugin, irc, msg, "#test")
         result = handlers["search_bridge_commands"]({"query": "pong"})
 
         import json
@@ -638,7 +630,7 @@ class TestBuildBridgeTool:
             ],
         )
 
-        _, handlers = plugin._build_bridge_tool(irc, msg, "#test")
+        _, handlers = limnoria_bridge.build_tools(plugin, irc, msg, "#test")
         result = handlers["search_bridge_commands"]({"query": ""})
 
         import json
@@ -665,7 +657,7 @@ class TestBuildBridgeTool:
         ]
         mocker.patch("llm.limnoria_bridge.enumerate_commands", return_value=fake_cmds)
 
-        _, handlers = plugin._build_bridge_tool(irc, msg, "#test")
+        _, handlers = limnoria_bridge.build_tools(plugin, irc, msg, "#test")
         # Over the cap → clamped to 25
         result_over = handlers["search_bridge_commands"]({"query": "ping", "limit": 999})
         # Under the floor → clamped to 1
@@ -710,7 +702,7 @@ class TestBuildBridgeTool:
             if k == "bridgeDebugInChannel"
             else None
         )
-        schemas, _ = plugin._build_bridge_tool(irc, msg, "#test")
+        schemas, _ = limnoria_bridge.build_tools(plugin, irc, msg, "#test")
         desc = schemas[0]["function"]["description"]
         assert "later.notes" in desc.lower()
         assert "later.tell" not in desc.lower()
@@ -799,24 +791,20 @@ class TestSafeQueue:
 
 
 class TestBridgeDebugFooter:
-    """``_format_bridge_debug_footer`` is sent to a public channel, so it must
+    """``debug_footer`` is sent to a public channel, so it must
     never echo raw bridge args — they are LLM-generated and may carry secrets
     (e.g. an API key in a URL)."""
 
     def test_footer_excludes_raw_args(self) -> None:
-        from llm.plugin import LLM
-
         trace = [("Web", "fetch", "https://api.example.com/v1?key=sk-SECRET-XYZ", "ok")]
-        footer = LLM._format_bridge_debug_footer(trace)
+        footer = limnoria_bridge.debug_footer(trace)
         assert "sk-SECRET-XYZ" not in footer
         assert "Web.fetch" in footer
         assert "[ok]" in footer
 
     def test_footer_signals_args_present_without_content(self) -> None:
-        from llm.plugin import LLM
-
         trace = [("Note", "send", "bob hello there", "ok")]
-        footer = LLM._format_bridge_debug_footer(trace)
+        footer = limnoria_bridge.debug_footer(trace)
         assert "bob hello there" not in footer
         # Length is a leak-free signal that args were passed.
         assert str(len("bob hello there")) in footer
@@ -2231,15 +2219,15 @@ class TestChatProfileBridgeWiring:
             plugin="Misc", command="ping", arg_syntax="", description="Replies with pong."
         )
         mocker.patch("llm.limnoria_bridge.enumerate_commands", return_value=[fake_cmd])
-        real_build = plugin._build_bridge_tool
+        real_build = limnoria_bridge.build_tools
 
-        def build(irc, msg, channel, trace=None):
-            built = real_build(irc, msg, channel, trace=trace)
+        def build(host, irc, msg, channel, trace=None):
+            built = real_build(host, irc, msg, channel, trace=trace)
             assert trace is not None
             trace.append(("Misc", "ping", "", "ok"))
             return built
 
-        mocker.patch.object(plugin, "_build_bridge_tool", side_effect=build)
+        mocker.patch.object(limnoria_bridge, "build_tools", side_effect=build)
         plugin.llm_service.detect_images.return_value = []
         plugin.llm_service.assistant_completion.return_value = self._make_assistant_result()
 

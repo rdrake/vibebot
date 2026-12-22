@@ -133,7 +133,7 @@ class TestDeliveryGoesToTheNick:
         caller = make_caller(irc, msg, NICK, account=ACCOUNT)
         plugin.db.list_nick_watches.return_value = []
 
-        _, handlers = plugin._build_notify_tool(irc, msg, caller)
+        _, handlers = plugin._sign_on_watches.build_tool(irc, caller)
         handlers["notify_when_online"]({"action": "list"})
 
         assert plugin.db.list_nick_watches.call_args.args[1] == NICK

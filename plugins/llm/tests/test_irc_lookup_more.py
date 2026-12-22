@@ -448,7 +448,7 @@ class TestHistory:
             "01:12 <Larry> * salutes",
         ]
         # Replayed lines must not refill the react memory either.
-        assert not plugin._last_msgids
+        assert not plugin.line_ids.latest("afternet", "#test", "larry")
 
     @pytest.mark.parametrize(("count", "sent"), [(2, "2"), (500, "100"), (0, "1"), (None, "50")])
     def test_count_is_the_limit_asked_for(self, env, mocker, count, sent) -> None:

@@ -714,7 +714,7 @@ class LLMService:
             )
         except Exception as e:
             self.log.exception("%s failed: %s", log_label, self._sanitize(str(e)))
-            return ToolResult(content=json.dumps({"error": error_message}))
+            return ToolResult.of({"error": error_message})
 
     def search_model(self, channel: str) -> str:
         """The model web search runs on in ``channel``.
