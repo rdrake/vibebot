@@ -10,6 +10,7 @@ import pytest
 from llm import delivery
 from llm.assistant import ToolCallbackResult
 from llm.delivery import Delivery
+from llm.reminders import Reminders
 
 from .conftest import make_registry_side_effect, make_reminder_row
 
@@ -107,7 +108,7 @@ class TestDeliveryLine:
 
 
 class TestPendingTaskFns:
-    """Phase 2 follow-up — unified `_pending_task_fns` helper wiring.
+    """Phase 2 follow-up — unified `Reminders.tool_callbacks` wiring.
 
     Replaces the older split between `_reminder_fns` and
     `_scheduled_llm_task_fns`; the LLM-facing list/cancel surface now spans
@@ -121,10 +122,17 @@ class TestPendingTaskFns:
         right backend by id prefix."""
         from llm.identity import Caller, Identity
         from llm.persistence import ScheduledLlmTaskRow
-        from llm.plugin import LLM
         from llm.service import ScheduleLlmTaskResult
 
         stand_in = mocker.MagicMock()
+        reminders = Reminders(stand_in)
+        for name in (
+            "owned_by",
+            "set_for_assistant",
+            "delete_for_assistant",
+            "clear_for_assistant",
+        ):
+            mocker.patch.object(reminders, name)
         stand_in.llm_service = mocker.MagicMock()
         stand_in.llm_service.schedule_llm_task.return_value = ScheduleLlmTaskResult(
             status="ok",
@@ -158,29 +166,24 @@ class TestPendingTaskFns:
             message="Cancelled.",
             note=None,
         )
-        # Reminder side: stub _get_user_reminders + the per-id helpers used
+        # Reminder side: stub owned_by + the per-id helpers used
         # internally by cancel_pending_task_fn.
-        stand_in._get_user_reminders.return_value = [
-            (
-                "llm_remind_rdrake_abc123",
-                make_reminder_row(
-                    event_name="llm_remind_rdrake_abc123",
-                    nick="rdrake",
-                    channel="#t",
-                    message="check build",
-                    fire_at=1_800_000_000.0,
-                ),
+        reminders.owned_by.return_value = [
+            make_reminder_row(
+                event_name="llm_remind_rdrake_abc123",
+                nick="rdrake",
+                channel="#t",
+                message="check build",
+                fire_at=1_800_000_000.0,
             ),
         ]
-        stand_in._remind_set_for_assistant.return_value = ToolCallbackResult(
-            True, "I'll remind you."
-        )
-        stand_in._remind_delete_for_assistant.return_value = ToolCallbackResult(
+        reminders.set_for_assistant.return_value = ToolCallbackResult(True, "I'll remind you.")
+        reminders.delete_for_assistant.return_value = ToolCallbackResult(
             True, "Deleted reminder abc123."
         )
-        stand_in._remind_clear_for_assistant.return_value = "Cancelled 1 reminder."
+        reminders.clear_for_assistant.return_value = "Cancelled 1 reminder."
 
-        helper = LLM._pending_task_fns.__get__(stand_in, LLM)
+        helper = reminders.tool_callbacks
         caller = Caller(Identity(raw_nick="rdrake", account="rdrake_a"), "#t")
         irc = mocker.MagicMock()
         msg = mocker.MagicMock()
@@ -207,10 +210,10 @@ class TestPendingTaskFns:
             when_natural="at 9am",
             prompt="ping me",
             reply_target=None,
-            user_tz=stand_in._resolve_user_tz.return_value,
+            user_tz=stand_in.clock.resolve.return_value,
         )
         # A user-initiated wall-clock schedule may probe the client clock.
-        stand_in._resolve_user_tz.assert_called_once_with(caller.identity, irc=irc)
+        stand_in.clock.resolve.assert_called_once_with(caller.identity, irc=irc)
 
         # list_pending_tasks_fn merges reminders + scheduled tasks with
         # `kind` discriminators.
@@ -238,7 +241,7 @@ class TestPendingTaskFns:
 
         cancelled_reminder = fns["cancel_pending_task_fn"]("abc123")
         assert cancelled_reminder["kind"] == "reminder"
-        stand_in._remind_delete_for_assistant.assert_called_once()
+        reminders.delete_for_assistant.assert_called_once()
 
     def test_cancel_all_reports_only_the_tasks_that_went(self, mocker: MockerFixture) -> None:
         """The model repeats the count to the user, so it must be the truth.
@@ -246,10 +249,17 @@ class TestPendingTaskFns:
         A task whose cancel failed still fires, and must not be counted.
         """
         from llm.identity import Caller, Identity
-        from llm.plugin import LLM
         from llm.service import ScheduleLlmTaskResult
 
         stand_in = mocker.MagicMock()
+        reminders = Reminders(stand_in)
+        for name in (
+            "owned_by",
+            "set_for_assistant",
+            "delete_for_assistant",
+            "clear_for_assistant",
+        ):
+            mocker.patch.object(reminders, name)
         stand_in.llm_service.list_scheduled_llm_tasks.return_value = [
             mocker.MagicMock(event_name=f"llm_task_{n}") for n in ("a", "b", "c")
         ]
@@ -257,8 +267,8 @@ class TestPendingTaskFns:
             ScheduleLlmTaskResult(status=status, event_name=f"llm_task_{n}", message="")
             for n, status in (("a", "ok"), ("b", "error"), ("c", "ok"))
         ]
-        stand_in._remind_clear_for_assistant.return_value = "Cancelled 1 reminder."
-        fns = LLM._pending_task_fns.__get__(stand_in, LLM)(
+        reminders.clear_for_assistant.return_value = "Cancelled 1 reminder."
+        fns = reminders.tool_callbacks(
             caller=Caller(Identity(raw_nick="rdrake", account="rdrake_a"), "#t"),
             irc=mocker.MagicMock(),
             msg=mocker.MagicMock(),
@@ -271,12 +281,19 @@ class TestPendingTaskFns:
 
     def test_cancel_all_with_no_tasks_reports_zero(self, mocker: MockerFixture) -> None:
         from llm.identity import Caller, Identity
-        from llm.plugin import LLM
 
         stand_in = mocker.MagicMock()
+        reminders = Reminders(stand_in)
+        for name in (
+            "owned_by",
+            "set_for_assistant",
+            "delete_for_assistant",
+            "clear_for_assistant",
+        ):
+            mocker.patch.object(reminders, name)
         stand_in.llm_service.list_scheduled_llm_tasks.return_value = []
-        stand_in._remind_clear_for_assistant.return_value = "No reminders."
-        fns = LLM._pending_task_fns.__get__(stand_in, LLM)(
+        reminders.clear_for_assistant.return_value = "No reminders."
+        fns = reminders.tool_callbacks(
             caller=Caller(Identity(raw_nick="rdrake", account="rdrake_a"), "#t"),
             irc=mocker.MagicMock(),
             msg=mocker.MagicMock(),
@@ -310,7 +327,7 @@ class TestAgendaWakeup:
 
     def test_nothing_pending_arms_nothing(self, plugin, mocker: MockerFixture) -> None:
         add_event = mocker.patch("llm.plugin.schedule.addEvent")
-        plugin._arm_agenda()
+        plugin.agenda_runner.arm()
         assert self._armed(add_event) == []
 
     def test_only_ever_moves_earlier(self, plugin, mocker: MockerFixture) -> None:
@@ -318,11 +335,11 @@ class TestAgendaWakeup:
         add_event = mocker.patch("llm.plugin.schedule.addEvent")
         now = time.time()
         plugin.db.save_reminder("llm_remind_a", "u", "#t", "a", now + 600)
-        plugin._arm_agenda()
+        plugin.agenda_runner.arm()
         plugin.db.save_reminder("llm_remind_b", "u", "#t", "b", now + 900)
-        plugin._arm_agenda()
+        plugin.agenda_runner.arm()
         plugin.db.save_reminder("llm_remind_c", "u", "#t", "c", now + 300)
-        plugin._arm_agenda()
+        plugin.agenda_runner.arm()
         assert self._armed(add_event) == [now + 600, now + 300]
 
     def test_check_remove_add_is_serialised(self, plugin, mocker: MockerFixture) -> None:
@@ -338,10 +355,10 @@ class TestAgendaWakeup:
             release.wait(5)
 
         add_event = mocker.patch("llm.plugin.schedule.addEvent", side_effect=slow_add)
-        first = threading.Thread(target=plugin._arm_agenda)
+        first = threading.Thread(target=plugin.agenda_runner.arm)
         first.start()
         assert entered.wait(5)
-        second = threading.Thread(target=plugin._arm_agenda)
+        second = threading.Thread(target=plugin.agenda_runner.arm)
         second.start()
         second.join(0.2)
         assert second.is_alive()  # blocked on the lock, not racing addEvent
@@ -354,18 +371,18 @@ class TestAgendaWakeup:
         """A one-shot whose delivery blows up on the scheduler thread is
         removed rather than retried every second forever."""
         plugin.db.save_reminder("llm_remind_a", "u", "#t", "a", time.time() - 5)
-        mocker.patch.object(plugin, "_fire_reminder", side_effect=RuntimeError("boom"))
+        mocker.patch.object(plugin.agenda_runner, "fire_reminder", side_effect=RuntimeError("boom"))
 
-        plugin._agenda_tick()
+        plugin.agenda_runner.tick()
 
         assert plugin.db.get_reminder("llm_remind_a") is None
 
     def test_tick_does_nothing_while_closing(self, plugin, mocker: MockerFixture) -> None:
         plugin.db.save_reminder("llm_remind_a", "u", "#t", "a", time.time() - 5)
-        fire = mocker.patch.object(plugin, "_fire_reminder")
+        fire = mocker.patch.object(plugin.agenda_runner, "fire_reminder")
         plugin._llm_executor.closing = True
 
-        plugin._agenda_tick()
+        plugin.agenda_runner.tick()
 
         fire.assert_not_called()
         assert plugin.db.get_reminder("llm_remind_a") is not None

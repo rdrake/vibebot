@@ -16,8 +16,8 @@ from zoneinfo import ZoneInfo
 import pytest
 from llm import agenda
 from llm.agenda import next_rrule_fire
+from llm.client_clock import ClientClock
 from llm.identity import Caller, Identity
-from llm.plugin import LLM
 from llm.service import ReminderParseResult
 from llm.usertz import SOURCE_CTCP, SOURCE_DEFAULT, SOURCE_SET, UTC_DEFAULT, UserTz
 
@@ -93,11 +93,11 @@ class TestResolveUserTz:
         plugin.db.get_user_timezone.return_value = "America/Toronto"
         plugin.db.get_clock_offset.return_value = (3600, time.time())
 
-        assert plugin._resolve_user_tz(Identity("rdrake", None), irc=mock_irc) == UTC_DEFAULT
+        assert plugin.clock.resolve(Identity("rdrake", None), irc=mock_irc) == UTC_DEFAULT
         plugin.db.get_user_timezone.assert_not_called()
         plugin.db.get_clock_offset.assert_not_called()
         plugin.db.save_clock_offset.assert_not_called()
-        plugin._probe_ctcp_tz.assert_not_called()
+        plugin.clock._probe.assert_not_called()
 
     def test_accountless_reminder_parses_in_utc(self, plugin_env, mocker: MockerFixture) -> None:
         plugin, mock_irc, mock_msg = plugin_env
@@ -107,7 +107,7 @@ class TestResolveUserTz:
         )
         mocker.patch("llm.plugin.schedule.addEvent")
 
-        plugin._schedule_reminder(
+        plugin.reminders.schedule(
             mock_irc, mock_msg, Caller.from_row("rdrake", None, mock_msg.args[0]), "at 5pm x"
         )
 
@@ -117,57 +117,57 @@ class TestResolveUserTz:
         plugin, mock_irc, _ = plugin_env
         plugin.db.get_user_timezone.return_value = "America/Toronto"
 
-        tz = plugin._resolve_user_tz(Identity("rdrake", "rdrake"), irc=mock_irc)
+        tz = plugin.clock.resolve(Identity("rdrake", "rdrake"), irc=mock_irc)
 
         assert tz == UserTz(tz=TORONTO, source=SOURCE_SET)
-        plugin._probe_ctcp_tz.assert_not_called()
+        plugin.clock._probe.assert_not_called()
 
     def test_account_is_the_storage_key(self, plugin_env) -> None:
         plugin, mock_irc, _ = plugin_env
 
-        plugin._resolve_user_tz(Identity("rd_phone", "rdrake"), irc=mock_irc)
+        plugin.clock.resolve(Identity("rd_phone", "rdrake"), irc=mock_irc)
 
         plugin.db.get_user_timezone.assert_called_once_with("rdrake")
 
     def test_falls_back_to_ctcp(self, plugin_env) -> None:
         plugin, mock_irc, _ = plugin_env
         offset = timezone(timedelta(hours=-4))
-        plugin._probe_ctcp_tz.return_value = offset
+        plugin.clock._probe.return_value = offset
 
-        tz = plugin._resolve_user_tz(Identity("rdrake", "rdrake"), irc=mock_irc)
+        tz = plugin.clock.resolve(Identity("rdrake", "rdrake"), irc=mock_irc)
 
         assert tz == UserTz(tz=offset, source=SOURCE_CTCP)
-        plugin._probe_ctcp_tz.assert_called_once_with(mock_irc, "rdrake")
+        plugin.clock._probe.assert_called_once_with(mock_irc, "rdrake")
 
     def test_no_irc_means_no_probe(self, plugin_env) -> None:
         plugin, _, _ = plugin_env
 
-        assert plugin._resolve_user_tz(Identity("rdrake", "rdrake")) == UTC_DEFAULT
-        plugin._probe_ctcp_tz.assert_not_called()
+        assert plugin.clock.resolve(Identity("rdrake", "rdrake")) == UTC_DEFAULT
+        plugin.clock._probe.assert_not_called()
 
     def test_fresh_answer_skips_probe(self, plugin_env) -> None:
         plugin, mock_irc, _ = plugin_env
         plugin.db.get_clock_offset.return_value = (3600, time.time())
 
-        tz = plugin._resolve_user_tz(Identity("RDrake", "RDrake"), irc=mock_irc)
+        tz = plugin.clock.resolve(Identity("RDrake", "RDrake"), irc=mock_irc)
 
         assert tz == UserTz(tz=timezone(timedelta(hours=1)), source=SOURCE_CTCP)
         plugin.db.get_clock_offset.assert_called_once_with("RDrake")
-        plugin._probe_ctcp_tz.assert_not_called()
+        plugin.clock._probe.assert_not_called()
 
     def test_fresh_silence_is_utc_without_probe(self, plugin_env) -> None:
         plugin, mock_irc, _ = plugin_env
         plugin.db.get_clock_offset.return_value = (None, time.time())
 
-        assert plugin._resolve_user_tz(Identity("rdrake", "rdrake"), irc=mock_irc) == UTC_DEFAULT
-        plugin._probe_ctcp_tz.assert_not_called()
+        assert plugin.clock.resolve(Identity("rdrake", "rdrake"), irc=mock_irc) == UTC_DEFAULT
+        plugin.clock._probe.assert_not_called()
 
     def test_week_old_answer_is_reprobed(self, plugin_env) -> None:
         plugin, mock_irc, _ = plugin_env
         plugin.db.get_clock_offset.return_value = (3600, time.time() - 8 * 86400)
-        plugin._probe_ctcp_tz.return_value = timezone(timedelta(hours=-5))
+        plugin.clock._probe.return_value = timezone(timedelta(hours=-5))
 
-        tz = plugin._resolve_user_tz(Identity("rdrake", "rdrake"), irc=mock_irc)
+        tz = plugin.clock.resolve(Identity("rdrake", "rdrake"), irc=mock_irc)
 
         assert tz.tz == timezone(timedelta(hours=-5))
         plugin.db.save_clock_offset.assert_called_once_with("rdrake", -5 * 3600)
@@ -178,23 +178,23 @@ class TestResolveUserTz:
         plugin, _, _ = plugin_env
         plugin.db.get_clock_offset.return_value = (-4 * 3600, 0.0)
 
-        tz = plugin._resolve_user_tz(Identity("rdrake", "rdrake"))
+        tz = plugin.clock.resolve(Identity("rdrake", "rdrake"))
 
         assert tz == UserTz(tz=timezone(timedelta(hours=-4)), source=SOURCE_CTCP)
 
     def test_probe_result_is_saved_under_account(self, plugin_env) -> None:
         plugin, mock_irc, _ = plugin_env
-        plugin._probe_ctcp_tz.return_value = timezone(timedelta(hours=-4))
+        plugin.clock._probe.return_value = timezone(timedelta(hours=-4))
 
-        plugin._resolve_user_tz(Identity("rd_phone", "rdrake"), irc=mock_irc)
+        plugin.clock.resolve(Identity("rd_phone", "rdrake"), irc=mock_irc)
 
-        plugin._probe_ctcp_tz.assert_called_once_with(mock_irc, "rd_phone")
+        plugin.clock._probe.assert_called_once_with(mock_irc, "rd_phone")
         plugin.db.save_clock_offset.assert_called_once_with("rdrake", -4 * 3600)
 
     def test_silence_is_saved(self, plugin_env) -> None:
         plugin, mock_irc, _ = plugin_env
 
-        plugin._resolve_user_tz(Identity("rdrake", "rdrake"), irc=mock_irc)
+        plugin.clock.resolve(Identity("rdrake", "rdrake"), irc=mock_irc)
 
         plugin.db.save_clock_offset.assert_called_once_with("rdrake", None)
 
@@ -205,7 +205,7 @@ class TestCtcpTimeProbe:
     @pytest.fixture
     def plugin(self, plugin_env, monkeypatch: pytest.MonkeyPatch):
         plugin, mock_irc, _ = plugin_env
-        monkeypatch.setattr(LLM, "_CTCP_TIME_TIMEOUT_SECONDS", 2.0)
+        monkeypatch.setattr("llm.client_clock.REPLY_TIMEOUT", 2.0)
         return plugin, mock_irc
 
     @staticmethod
@@ -231,13 +231,13 @@ class TestCtcpTimeProbe:
         reply = f"\x01TIME {local.strftime('%a %b %d %H:%M:%S %Y')}\x01"
         self._answer_when_sent(plugin, mock_irc, self._notice(mocker, "rdrake", reply))
 
-        offset = LLM._probe_ctcp_tz(plugin, mock_irc, "rdrake")
+        offset = ClientClock._probe(plugin.clock, mock_irc, "rdrake")
 
         assert offset == timezone(timedelta(hours=-4))
         sent = mock_irc.queueMsg.call_args.args[0]
         assert sent.command == "PRIVMSG"
         assert sent.args == ("rdrake", "\x01TIME\x01")
-        assert plugin._ctcp_tz_waiters == {}
+        assert plugin.clock._waiters == {}
 
     def test_other_notices_do_not_answer_the_probe(self, plugin, mocker: MockerFixture) -> None:
         """GIVEN the probed client sends an auto-away NOTICE before its TIME
@@ -258,14 +258,14 @@ class TestCtcpTimeProbe:
 
         mock_irc.queueMsg.side_effect = on_queue
 
-        assert LLM._probe_ctcp_tz(plugin, mock_irc, "rdrake") == timezone(timedelta(hours=-4))
+        assert ClientClock._probe(plugin.clock, mock_irc, "rdrake") == timezone(timedelta(hours=-4))
 
     def test_silence_is_none(self, plugin, monkeypatch: pytest.MonkeyPatch) -> None:
         plugin, mock_irc = plugin
-        monkeypatch.setattr(LLM, "_CTCP_TIME_TIMEOUT_SECONDS", 0.0)
+        monkeypatch.setattr("llm.client_clock.REPLY_TIMEOUT", 0.0)
 
-        assert LLM._probe_ctcp_tz(plugin, mock_irc, "rdrake") is None
-        assert plugin._ctcp_tz_waiters == {}
+        assert ClientClock._probe(plugin.clock, mock_irc, "rdrake") is None
+        assert plugin.clock._waiters == {}
 
     def test_reply_from_another_nick_is_ignored(
         self, plugin, mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch
@@ -273,16 +273,16 @@ class TestCtcpTimeProbe:
         plugin, mock_irc = plugin
         forged = self._notice(mocker, "mallory", "\x01TIME Sat, 26 Sep 2026 09:00:00 +1400\x01")
         self._answer_when_sent(plugin, mock_irc, forged)
-        monkeypatch.setattr(LLM, "_CTCP_TIME_TIMEOUT_SECONDS", 0.3)
+        monkeypatch.setattr("llm.client_clock.REPLY_TIMEOUT", 0.3)
 
-        assert LLM._probe_ctcp_tz(plugin, mock_irc, "rdrake") is None
+        assert ClientClock._probe(plugin.clock, mock_irc, "rdrake") is None
 
     def test_unsolicited_reply_is_ignored(self, plugin, mocker: MockerFixture) -> None:
         plugin, mock_irc = plugin
 
         plugin.inFilter(mock_irc, self._notice(mocker, "rdrake", "\x01TIME 12:00:00\x01"))
 
-        assert plugin._ctcp_tz_waiters == {}
+        assert plugin.clock._waiters == {}
 
 
 class TestScheduleReminderUsesZone:
@@ -294,7 +294,7 @@ class TestScheduleReminderUsesZone:
         )
         mocker.patch("llm.plugin.schedule.addEvent")
 
-        plugin._schedule_reminder(
+        plugin.reminders.schedule(
             mock_irc,
             mock_msg,
             Caller.from_row("testnick", "testnick", mock_msg.args[0]),
@@ -311,14 +311,14 @@ class TestScheduleReminderUsesZone:
         )
         mocker.patch("llm.plugin.schedule.addEvent")
 
-        plugin._schedule_reminder(
+        plugin.reminders.schedule(
             mock_irc,
             mock_msg,
             Caller.from_row("Rubin", "Rubin", mock_msg.args[0]),
             "remind d0nk when its going to rain",
         )
 
-        plugin._probe_ctcp_tz.assert_not_called()
+        plugin.clock._probe.assert_not_called()
         assert plugin.llm_service.parse_reminder.call_args.kwargs["user_tz"] == UTC_DEFAULT
 
     def test_relative_time_still_uses_stored_answer(
@@ -332,7 +332,7 @@ class TestScheduleReminderUsesZone:
         )
         mocker.patch("llm.plugin.schedule.addEvent")
 
-        plugin._schedule_reminder(
+        plugin.reminders.schedule(
             mock_irc, mock_msg, Caller.from_row("Rubin", "Rubin", mock_msg.args[0]), "in 1 hour x"
         )
 
@@ -345,11 +345,11 @@ class TestScheduleReminderUsesZone:
         )
         mocker.patch("llm.plugin.schedule.addEvent")
 
-        plugin._schedule_reminder(
+        plugin.reminders.schedule(
             mock_irc, mock_msg, Caller.from_row("Rubin", "Rubin", mock_msg.args[0]), "at 5pm x"
         )
 
-        plugin._probe_ctcp_tz.assert_called_once_with(mock_irc, "Rubin")
+        plugin.clock._probe.assert_called_once_with(mock_irc, "Rubin")
 
 
 class TestNextRruleFireInZone:
@@ -439,7 +439,7 @@ class TestAgendaRescheduleUsesOwnerZone:
         name, fire_at = plugin.db.update_reminder_fire_at.call_args.args
         local = datetime.fromtimestamp(fire_at, TORONTO)
         assert (name, local.hour, local.minute) == ("llm_remind_x", 9, 0)
-        plugin._probe_ctcp_tz.assert_not_called()
+        plugin.clock._probe.assert_not_called()
 
 
 class TestScheduledTaskUsesZone:
@@ -482,14 +482,14 @@ class TestOwnerTz:
         plugin, _, _ = plugin_env
         plugin.db.get_user_timezone.return_value = "America/Toronto"
 
-        assert plugin._owner_tz("rd_phone", "rdrake") == TORONTO
+        assert plugin.clock.owner_zone("rd_phone", "rdrake") == TORONTO
         plugin.db.get_user_timezone.assert_called_once_with("rdrake")
-        plugin._probe_ctcp_tz.assert_not_called()
+        plugin.clock._probe.assert_not_called()
 
 
 class TestScheduleFnProbing:
     def _fns(self, plugin, mocker: MockerFixture, *, from_fire: bool):
-        return plugin._pending_task_fns(
+        return plugin.reminders.tool_callbacks(
             caller=Caller(Identity("rdrake", "rdrake"), "#t"),
             irc=mocker.MagicMock(),
             msg=mocker.MagicMock(),
@@ -501,18 +501,18 @@ class TestScheduleFnProbing:
         self._fns(plugin, mocker, from_fire=False)["schedule_llm_task_fn"](
             when_natural="at 9am", prompt="x"
         )
-        plugin._probe_ctcp_tz.assert_called_once()
+        plugin.clock._probe.assert_called_once()
 
     def test_action_fire_does_not_probe(self, plugin_env, mocker: MockerFixture) -> None:
         plugin, _, _ = plugin_env
         self._fns(plugin, mocker, from_fire=True)["schedule_llm_task_fn"](
             when_natural="at 9am", prompt="x"
         )
-        plugin._probe_ctcp_tz.assert_not_called()
+        plugin.clock._probe.assert_not_called()
 
     def test_relative_time_does_not_probe(self, plugin_env, mocker: MockerFixture) -> None:
         plugin, _, _ = plugin_env
         self._fns(plugin, mocker, from_fire=False)["schedule_llm_task_fn"](
             when_natural="in 2 hours", prompt="check the build"
         )
-        plugin._probe_ctcp_tz.assert_not_called()
+        plugin.clock._probe.assert_not_called()

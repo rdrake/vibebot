@@ -32,6 +32,9 @@ src/llm/
 ├── meme_maker.py       # Picks, illustrates and hosts a meme; the make_meme tool
 ├── ircquery.py         # LIST / NAMES / WHOIS reply correlation
 ├── irc_lookup.py       # Sends those queries; the irc_lookup tool
+├── reminders.py        # Sets, lists and cancels reminders; the reminder tools
+├── agenda_runner.py    # The one scheduler wakeup: fires whatever is due
+├── client_clock.py     # A user's time zone, stored or asked of their client
 ├── github.py           # Reads GitHub links through GitHub's public API
 ├── spaceweather.py     # Space-weather feeds, parsing and astronomy
 ├── aurora.py           # The aurora tool and the storm announcer

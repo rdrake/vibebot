@@ -9,7 +9,7 @@ Ontario (observed 2026-09-26). Two sources fill the gap, in this order:
    offset only, not a zone: good enough for a one-shot reminder, and a
    recurring one drifts by an hour across a DST change until ``@tz`` is set.
 
-Everything here is pure; the plugin owns the probe and the cache.
+Everything here is pure; ``client_clock`` owns the probe and the cache.
 """
 
 from __future__ import annotations

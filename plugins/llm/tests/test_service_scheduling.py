@@ -95,7 +95,7 @@ def test_schedule_llm_task_creates_db_row_and_schedules_event(
     assert row.recurrence_rrule is None
 
     # The row is the schedule; the plugin's one agenda wakeup is re-armed.
-    llm_service.plugin._arm_agenda.assert_called_once()
+    llm_service.plugin.agenda_runner.arm.assert_called_once()
     assert row.fire_at == pytest.approx(_time.time() + 60, abs=2)
 
 
@@ -465,7 +465,7 @@ def test_fired_task_cannot_schedule_a_nested_task(llm_service, db, mocker: Mocke
     plugin._gather_history.return_value = ([], [])
     plugin._get_user_memories.return_value = []
     mocker.patch.object(plugin.db, "get_instruction", return_value="")
-    plugin._pending_task_fns.return_value = {}
+    plugin.reminders.tool_callbacks.return_value = {}
     # The fire plumbing lives in plugin._run_unattended_assistant (shared
     # with reminder action fires); bind the real helpers to the mock plugin
     # so the dispatch path reaches the patched assistant_completion.
@@ -755,7 +755,7 @@ def test_reply_target_overrides_dispatch_target(llm_service, db, mocker: MockerF
     plugin._gather_history.return_value = ([], [])
     plugin._get_user_memories.return_value = []
     mocker.patch.object(plugin.db, "get_instruction", return_value="")
-    plugin._pending_task_fns.return_value = {}
+    plugin.reminders.tool_callbacks.return_value = {}
 
     # Run the real line formatting so a real PRIVMSG (not a mock) is queued.
     _bind_real_delivery(plugin)
@@ -826,7 +826,7 @@ def _fire_with_answer(
     plugin._gather_history.return_value = ([], [])
     plugin._get_user_memories.return_value = []
     mocker.patch.object(plugin.db, "get_instruction", return_value=instruction)
-    plugin._pending_task_fns.return_value = {}
+    plugin.reminders.tool_callbacks.return_value = {}
     plugin.llm_service = llm_service
     from llm.plugin import LLM
 
@@ -1057,7 +1057,9 @@ def test_scheduled_fire_settles_with_the_agenda_after_the_turn(
 
     llm_service.fire_scheduled_llm_task(row, 123.0)
 
-    llm_service.plugin._finish_agenda.assert_called_once_with(Kind.TASK, "llm_task_abc", 123.0)
+    llm_service.plugin.agenda_runner.finish.assert_called_once_with(
+        Kind.TASK, "llm_task_abc", 123.0
+    )
 
 
 def test_scheduled_fire_without_irc_settles_without_a_worker(
@@ -1073,7 +1075,9 @@ def test_scheduled_fire_without_irc_settles_without_a_worker(
     llm_service.fire_scheduled_llm_task(row, 123.0)
 
     llm_service.plugin._llm_executor.submit.assert_not_called()
-    llm_service.plugin._finish_agenda.assert_called_once_with(Kind.TASK, "llm_task_abc", 123.0)
+    llm_service.plugin.agenda_runner.finish.assert_called_once_with(
+        Kind.TASK, "llm_task_abc", 123.0
+    )
 
 
 def test_scheduled_fire_books_usage_while_closing(llm_service, mocker: MockerFixture) -> None:

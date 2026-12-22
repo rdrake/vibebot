@@ -916,9 +916,9 @@ class TestWatchModeReminderMigration:
         plugin._llm_executor.closing = False
         mocker.patch("llm.plugin.world.ircs", [irc])
         plugin._check_rate_limit = mocker.MagicMock(return_value=False)
-        finish = mocker.patch.object(plugin, "_finish_agenda")
+        finish = mocker.patch.object(plugin.agenda_runner, "finish")
 
-        plugin._fire_reminder(self._row("evt-1", action_prompt="say hi"), 100.0)
+        plugin.agenda_runner.fire_reminder(self._row("evt-1", action_prompt="say hi"), 100.0)
         plugin._llm_executor.submit.assert_called_once()
         label = plugin._llm_executor.submit.call_args[0][0]
         assert label.startswith("reminder:")
@@ -931,9 +931,9 @@ class TestWatchModeReminderMigration:
         plugin._llm_executor.closing = False
         mocker.patch("llm.plugin.world.ircs", [irc])
         plugin.llm_service.sanitize_output.side_effect = lambda x: x
-        finish = mocker.patch.object(plugin, "_finish_agenda")
+        finish = mocker.patch.object(plugin.agenda_runner, "finish")
 
-        plugin._fire_reminder(self._row("evt-2"), 100.0)
+        plugin.agenda_runner.fire_reminder(self._row("evt-2"), 100.0)
         plugin._llm_executor.submit.assert_not_called()
         irc.queueMsg.assert_called_once()
         finish.assert_called_once_with(agenda.Kind.REMINDER, "evt-2", 100.0)
@@ -946,7 +946,7 @@ class TestWatchModeReminderMigration:
         plugin._check_rate_limit = mocker.MagicMock(return_value=True)
         plugin.llm_service.sanitize_output.side_effect = lambda x: x
 
-        plugin._fire_reminder(self._row("evt-3", action_prompt="say hi"), 100.0)
+        plugin.agenda_runner.fire_reminder(self._row("evt-3", action_prompt="say hi"), 100.0)
         plugin._llm_executor.submit.assert_not_called()
         # Skip notice queued via Delivery.queue → irc.queueMsg.
         irc.queueMsg.assert_called()
@@ -956,9 +956,9 @@ class TestWatchModeReminderMigration:
         plugin._llm_executor = mocker.MagicMock()
         plugin._llm_executor.closing = False
         mocker.patch("llm.plugin.world.ircs", [])
-        finish = mocker.patch.object(plugin, "_finish_agenda")
+        finish = mocker.patch.object(plugin.agenda_runner, "finish")
 
-        plugin._fire_reminder(self._row("evt-4", action_prompt="say hi"), 100.0)
+        plugin.agenda_runner.fire_reminder(self._row("evt-4", action_prompt="say hi"), 100.0)
         plugin._llm_executor.submit.assert_not_called()
         finish.assert_called_once_with(agenda.Kind.REMINDER, "evt-4", 100.0)
 
@@ -969,7 +969,7 @@ class TestWatchModeReminderMigration:
         mocker.patch("llm.plugin.world.ircs", [irc])
         plugin._check_rate_limit = mocker.MagicMock(return_value=False)
 
-        plugin._fire_reminder(self._row("evt-5", action_prompt="say hi"), 100.0)
+        plugin.agenda_runner.fire_reminder(self._row("evt-5", action_prompt="say hi"), 100.0)
         plugin._llm_executor.submit.assert_not_called()
         # A dying plugin leaves the row alone: it fires again next start.
         plugin.db.delete_reminder.assert_not_called()
@@ -1563,7 +1563,7 @@ class TestAgendaRestart:
             mocker.patch.object(LLM, "registryValue", side_effect=make_registry_side_effect())
             mocks = plugin_init_patches(mocker, mock_database=False)
             mocks["LLMService"].return_value.sanitize_output.side_effect = lambda x: x
-            mocker.patch("llm.plugin.world").ircs = [mock_irc]
+            mocker.patch("llm.agenda_runner.world").ircs = [mock_irc]
             plugin = LLM(mock_irc)
             return plugin, mocks["addEvent"]
 
@@ -2643,7 +2643,7 @@ def test_unattended_assistant_reads_state_under_account_key(mocker: MockerFixtur
     plugin._gather_history.return_value = ([], [])
     plugin._get_user_memories.return_value = []
     plugin.db.get_instruction.return_value = ""
-    plugin._pending_task_fns.return_value = {}
+    plugin.reminders.tool_callbacks.return_value = {}
 
     LLM._run_unattended_assistant(
         plugin,

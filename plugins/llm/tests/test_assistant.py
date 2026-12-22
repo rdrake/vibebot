@@ -2889,7 +2889,7 @@ class TestReminderMetaHelpers:
     def test_remind_set_for_assistant_success(
         self, plugin, mocker: MockerFixture, mock_irc: MagicMock
     ) -> None:
-        """GIVEN valid reminder text WHEN _remind_set_for_assistant THEN returns confirmation."""
+        """GIVEN valid reminder text WHEN set_for_assistant THEN returns confirmation."""
         from llm.service import ReminderParseResult
 
         plugin.llm_service.parse_reminder.return_value = ReminderParseResult(
@@ -2903,7 +2903,7 @@ class TestReminderMetaHelpers:
         msg = mocker.MagicMock()
         msg.args = ["#test"]
 
-        result = plugin._remind_set_for_assistant(
+        result = plugin.reminders.set_for_assistant(
             mock_irc,
             msg,
             Caller.from_row("testuser", None, msg.args[0]),
@@ -2917,7 +2917,7 @@ class TestReminderMetaHelpers:
     def test_remind_set_for_assistant_clarify(
         self, plugin, mocker: MockerFixture, mock_irc: MagicMock
     ) -> None:
-        """GIVEN clarify action WHEN _remind_set_for_assistant THEN nothing is set:
+        """GIVEN clarify action WHEN set_for_assistant THEN nothing is set:
         the tool fails (so the chat reply carrying the question isn't dropped as
         a redundant ack), passes the question on, and reacts neither ⏰ nor ❌.
         On 2026-10-19 a question read as success showed ⏰ and the user never
@@ -2933,7 +2933,7 @@ class TestReminderMetaHelpers:
         msg = mocker.MagicMock()
         msg.args = ["#test"]
 
-        result = plugin._remind_set_for_assistant(
+        result = plugin.reminders.set_for_assistant(
             mock_irc, msg, Caller.from_row("testuser", None, msg.args[0]), "remind me"
         )
 
@@ -2959,7 +2959,7 @@ class TestReminderMetaHelpers:
         msg = mocker.MagicMock()
         msg.args = ["#test"]
 
-        plugin._remind_set(
+        plugin.reminders._set(
             mock_irc, msg, Caller.from_row("testuser", None, msg.args[0]), "remind me"
         )
 
@@ -2980,7 +2980,7 @@ class TestReminderMetaHelpers:
         plugin.db.load_pending_reminders.return_value = [row]
         plugin.db.get_reminder.return_value = row
 
-        result = plugin._remind_delete_for_assistant(
+        result = plugin.reminders.delete_for_assistant(
             Identity(raw_nick="testuser", account=None), "abc123def456"
         )
 
@@ -2991,7 +2991,7 @@ class TestReminderMetaHelpers:
     def test_remind_delete_for_assistant_not_found(self, plugin) -> None:
         """GIVEN unknown reminder ID WHEN _remind_delete_for_assistant THEN error."""
 
-        result = plugin._remind_delete_for_assistant(
+        result = plugin.reminders.delete_for_assistant(
             Identity(raw_nick="testuser", account=None), "nonexistent"
         )
 
@@ -4245,7 +4245,7 @@ class TestOverlayReadsViaProfiles:
         plugin = LLM(mock_irc)
         plugin.llm_service.sanitize_output.side_effect = lambda x: x
 
-        mock_world = mocker.patch("llm.plugin.world")
+        mock_world = mocker.patch("llm.agenda_runner.world")
         active_irc = mocker.MagicMock()
         active_irc.nick = "testbot"
         mock_world.ircs = [active_irc]
@@ -4267,7 +4267,7 @@ class TestOverlayReadsViaProfiles:
             action_prompt="do x",
             account=None,
         )
-        plugin._fire_reminder(row, 1_800_000_000.0)
+        plugin.agenda_runner.fire_reminder(row, 1_800_000_000.0)
 
         # Sentinel key was looked up; hardcoded key was NOT.
         assert "SENTINEL_REMIND_OVERLAY" in registry_calls
@@ -4296,7 +4296,7 @@ class TestReminderActionFireDepth:
         plugin = LLM(mock_irc)
         plugin.llm_service.sanitize_output.side_effect = lambda x: x
 
-        mock_world = mocker.patch("llm.plugin.world")
+        mock_world = mocker.patch("llm.agenda_runner.world")
         active_irc = mocker.MagicMock()
         active_irc.nick = "testbot"
         mock_world.ircs = [active_irc]
@@ -4317,7 +4317,7 @@ class TestReminderActionFireDepth:
             action_prompt="every day remind me to stretch",
             account="alice",
         )
-        plugin._fire_reminder(row, 1_800_000_000.0)
+        plugin.agenda_runner.fire_reminder(row, 1_800_000_000.0)
 
         plugin.llm_service.assistant_completion.assert_called_once()
         fired_msg = plugin.llm_service.assistant_completion.call_args.kwargs["msg"]
