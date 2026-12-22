@@ -12,7 +12,7 @@ import time
 from collections.abc import Callable, Generator
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
-from unittest.mock import MagicMock
+from unittest.mock import DEFAULT, MagicMock
 
 import pytest
 from llm import provider
@@ -795,19 +795,14 @@ def make_service(mocker: MockerFixture) -> Callable[..., tuple[LLMService, Mock]
 
         plugin._llm_executor.submit.side_effect = _sync_submit
 
-        # _safe_queue is the worker-side wrapper around irc.queueMsg.
+        # Delivery.queue is the worker-side wrapper around irc.queueMsg.
         # Existing tests assert directly on irc.queueMsg, so make
-        # _safe_queue a passthrough that calls queueMsg.
-        def _passthrough_safe_queue(irc, msg):
+        # it a passthrough that calls queueMsg.
+        def _passthrough_queue(irc, msg):
             irc.queueMsg(msg)
             return True
 
-        plugin._safe_queue.side_effect = _passthrough_safe_queue
-
-        # Every raw-queue send builds its IrcMsg with _safe_privmsg (the
-        # safeArgument counterpart to irc.reply's). Use the real staticmethod so
-        # tests inspecting queueMsg see an actual PRIVMSG, not a bare Mock.
-        plugin._safe_privmsg.side_effect = LLM._safe_privmsg
+        plugin.delivery.queue.side_effect = _passthrough_queue
 
         service = LLMService(plugin)
         built.append(service)
@@ -1064,7 +1059,7 @@ def spaceweather_plugin():
 
     - ``obj._places``: label -> Place, None (no match) or an exception to raise
     - ``obj._samples``: list of Samples, or an exception to raise
-    - ``obj._queue_ok``: channel -> bool, what ``_safe_queue`` returns
+    - ``obj._queue_ok``: channel -> bool, what ``Delivery.queue`` returns
     - ``obj.sent``: (channel, line) for every queued line
     """
     from datetime import UTC, datetime
@@ -1106,15 +1101,14 @@ def spaceweather_plugin():
     obj.sent = []
     obj._queue_ok = {}
     obj._irc_for_channel = lambda channel: f"irc:{channel}"
-    obj._safe_privmsg = lambda channel, line: (channel, line)
 
     def fake_queue(_irc, msg):
-        ok = obj._queue_ok.get(msg[0], True)
+        ok = obj._queue_ok.get(msg.args[0], True)
         if ok:
-            obj.sent.append(msg)
+            obj.sent.append(tuple(msg.args))
         return ok
 
-    obj._safe_queue = fake_queue
+    obj.delivery.queue = fake_queue
 
     obj._sw_lock = threading.Lock()
     obj._sw_cache = {}
@@ -1195,16 +1189,12 @@ def announcing_plugin(status_plugin):
 
     plugin.llm_service = MagicMock()
     plugin.llm_service.sanitize_output = MagicMock(side_effect=lambda t: t or "")
-    plugin._collapse_for_irc = MagicMock(side_effect=lambda t: t)
 
-    def fake_privmsg(target, text):
-        plugin._sent_text.append(text)
-        msg = MagicMock()
-        msg.args = (target, text)
-        return msg
+    def record(_irc, msg):
+        plugin._sent_text.append(msg.args[1])
+        return DEFAULT  # so a test's ``return_value`` still decides
 
-    plugin._safe_privmsg = MagicMock(side_effect=fake_privmsg)
-    plugin._safe_queue = MagicMock(return_value=True)
+    plugin.delivery.queue = MagicMock(return_value=True, side_effect=record)
     plugin._irc_for_channel = MagicMock(return_value=MagicMock())
     plugin._status_rewrite = MagicMock(return_value=None)
     # Must be bound, not left as a MagicMock attribute: _announce_status

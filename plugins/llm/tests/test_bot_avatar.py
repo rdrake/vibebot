@@ -204,7 +204,7 @@ class TestBotAvatarCommand:
     def test_owner_sets_and_is_told(self, env, owner, mocker) -> None:
         plugin, irc, msg = env
         serve(plugin, irc, behave_like_nefarious)
-        reply = mocker.patch.object(plugin, "_safe_reply")
+        reply = mocker.patch.object(plugin.delivery, "reply")
 
         plugin.botavatar(irc, msg, [URL])
 
@@ -214,7 +214,7 @@ class TestBotAvatarCommand:
     def test_clear(self, env, owner, mocker) -> None:
         plugin, irc, msg = env
         serve(plugin, irc, behave_like_nefarious)
-        reply = mocker.patch.object(plugin, "_safe_reply")
+        reply = mocker.patch.object(plugin.delivery, "reply")
 
         plugin.botavatar(irc, msg, ["clear"])
 
@@ -224,7 +224,7 @@ class TestBotAvatarCommand:
     def test_no_argument_reads_the_current_avatar(self, env, owner, mocker) -> None:
         plugin, irc, msg = env
         serve(plugin, irc, lambda args: numeric("761", "testbot", "avatar", "*", URL))
-        reply = mocker.patch.object(plugin, "_safe_reply")
+        reply = mocker.patch.object(plugin.delivery, "reply")
 
         plugin.botavatar(irc, msg, [])
 
@@ -234,7 +234,7 @@ class TestBotAvatarCommand:
     def test_no_argument_with_none_set(self, env, owner, mocker) -> None:
         plugin, irc, msg = env
         serve(plugin, irc, behave_like_nefarious)
-        reply = mocker.patch.object(plugin, "_safe_reply")
+        reply = mocker.patch.object(plugin.delivery, "reply")
 
         plugin.botavatar(irc, msg, [])
 
@@ -242,7 +242,7 @@ class TestBotAvatarCommand:
 
     def test_bad_url_is_an_error(self, env, owner, mocker) -> None:
         plugin, irc, msg = env
-        error = mocker.patch.object(plugin, "_safe_error")
+        error = mocker.patch.object(plugin.delivery, "error")
 
         plugin.botavatar(irc, msg, ["http://example.net/a.png"])
 

@@ -46,6 +46,8 @@ make docs
 For `plugins/llm/src/llm/`:
 
 - `plugin.py`: IRC protocol layer, command routing, and command wrappers
+- `addressing.py`: pure text rules for whether a line is meant for the bot, plus the duplicate-line guard
+- `delivery.py`: shapes replies into IRC lines, and `Delivery`, the only path a worker thread may send through
 - `service.py`: business logic: completions, tool loop, sanitisation, output shaping
 - `provider.py`: the only code that talks to model providers: stdlib HTTP to Anthropic (`anthropic/`) and xAI (`xai/`), wire formats, prices, error mapping
 - `assistant.py`: tool-using chat profile, tool schemas, and tool wrappers
@@ -66,7 +68,7 @@ For `plugins/llm/src/llm/`:
 
 Keep those boundaries intact:
 
-- IRC command parsing and reply flow belong in `plugin.py`.
+- IRC command parsing and reply flow belong in `plugin.py`; line formatting and thread-safe sending belong in `delivery.py`, and nothing below the plugin imports `plugin.py`.
 - Provider wire calls belong in `provider.py`; sanitization and output shaping belong in `service.py`.
 - Registry options belong in `config.py`.
 - Shared mutable state must remain thread-safe because `Plugin.threaded = True`.

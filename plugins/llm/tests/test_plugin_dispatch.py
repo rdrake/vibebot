@@ -9,6 +9,7 @@ import time
 from typing import TYPE_CHECKING
 
 import pytest
+from llm import addressing
 from llm.identity import Caller, Identity
 from llm.plugin import PreflightResult
 
@@ -562,8 +563,8 @@ class TestInvalidCommand:
         plugin._roleplay_sticky_active = mocker.MagicMock(return_value=False)
         plugin._ambient_inline_story = mocker.MagicMock(return_value=False)
         plugin._ambient_storybook_brief = mocker.MagicMock(return_value=None)
-        # Dedup guard reads an in-memory dict/lock that the no-op __init__ skips.
-        plugin._is_duplicate_dispatch = mocker.MagicMock(return_value=False)
+        # The no-op __init__ skips the dedup guard.
+        plugin._recent_dispatches = addressing.RecentLines()
 
         return plugin, mock_irc, mock_msg
 

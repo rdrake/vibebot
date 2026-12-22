@@ -1,6 +1,6 @@
 /-
-  Model of plugin.py `_finish_irc_line` (pastebin branch) with
-  `_trim_long_reply_teaser` + service.py `truncate_to_word_boundary`.
+  Model of delivery.py `finish_line` (pastebin branch) with
+  `trim_teaser` + `truncate_to_word_boundary`.
 
   Python `len()` counts code points, so `List Char` + `List.length` is exact.
   The IRC budget `allowed` (supybot.reply.mores.length) is enforced by
@@ -78,14 +78,14 @@ def truncWord (text : List Char) (maxC : Nat) : List Char :=
   if maxC = 0 ∨ text.length ≤ maxC then text
   else rstripBy isSpace (cutAtLastSpace (rstripBy isSpace (text.take maxC)))
 
-/-- plugin.py `_trim_long_reply_teaser` (input already whitespace-collapsed). -/
+/-- delivery.py `trim_teaser` (input already whitespace-collapsed). -/
 def trimTeaser (teaser : List Char) (maxC : Nat) : List Char :=
   let teaser := if teaser = [] then label else teaser
   let tr := truncWord teaser maxC
   let tr := if tr ≠ teaser then rstripBy isTrail tr else tr
   if tr = [] then label else tr
 
-/-- plugin.py `_finish_irc_line`, pastebin branch, save succeeded (`url ≠ ""`). -/
+/-- delivery.py `finish_line`, pastebin branch, save succeeded (`url ≠ ""`). -/
 def finishCurrent (allowed : Nat) (nick teaser url : List Char) (cap : Option Nat) : List Char :=
   let suffix := " - Full answer: ".toList ++ url
   let maxC := allowed - suffix.length - nick.length
@@ -153,7 +153,7 @@ def clip (raw : List Char) (maxB : Nat) : List Char :=
 theorem bytes_clip_le (raw : List Char) (maxB : Nat) : bytes (clip raw maxB) ≤ maxB :=
   bytes_trail_le _ _ _ (bytes_truncWordB_le _ _)
 
-/-- plugin.py `_finish_irc_line` as fixed, pastebin branch, save succeeded.
+/-- delivery.py `finish_line` as fixed, pastebin branch, save succeeded.
     `teaserFn` is arbitrary: in production it is an LLM summary. -/
 def finishFixed (allowed : Nat) (nick content url : List Char) (cap : Option Nat)
     (teaserFn : List Char → Nat → List Char) : List Char :=

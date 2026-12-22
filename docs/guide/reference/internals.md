@@ -55,6 +55,8 @@ inline instead: `owner` for `@memories <nick>`, `@memories cleanup <nick>` and `
 ```
 plugins/llm/src/llm/
 ├── plugin.py          # IRC command surface + Limnoria glue
+├── addressing.py      # Is a line meant for the bot?
+├── delivery.py        # Line shaping and thread-safe sending
 ├── service.py         # Completions, tool loop, sanitisation, output shaping
 ├── provider.py        # Stdlib HTTP to Anthropic and xAI
 ├── assistant.py       # Tool schemas and per-route visibility (function calling)

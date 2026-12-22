@@ -85,7 +85,7 @@ class TestDeliveryGoesToTheNick:
         plugin, irc, msg = plugin_env
         caller = make_caller(irc, msg, NICK, account=ACCOUNT)
         action = mocker.patch("llm.plugin.ircmsgs.action", return_value=mocker.sentinel.action)
-        mocker.patch.object(plugin, "_safe_queue", return_value=True)
+        mocker.patch.object(plugin.delivery, "queue", return_value=True)
 
         plugin._dispatch_assistant_reply(
             irc, msg, _result("/me waves"), caller=caller, response="/me waves"
@@ -104,7 +104,7 @@ class TestDeliveryGoesToTheNick:
 
         service._begin_typing(irc, msg)()
 
-        targets = {call.args[1].args[0] for call in plugin._safe_queue.call_args_list}
+        targets = {call.args[1].args[0] for call in plugin.delivery.queue.call_args_list}
         assert targets == {NICK}
 
     def test_pm_story_reaches_the_nick_and_books_the_account(
@@ -119,12 +119,11 @@ class TestDeliveryGoesToTheNick:
         )
         mocker.patch.object(plugin._llm_executor, "submit", side_effect=lambda _l, fn, *a: fn(*a))
         mocker.patch("llm.plugin.world.ircs", [irc])
-        mocker.patch.object(plugin, "_safe_queue", return_value=True)
-        privmsg = mocker.patch.object(plugin, "_safe_privmsg", side_effect=lambda t, m: (t, m))
+        queue = mocker.patch.object(plugin.delivery, "queue", return_value=True)
 
         plugin._submit_storybook_job(caller=caller, persona="", brief="a tale")
 
-        assert privmsg.call_args.args[0] == NICK
+        assert queue.call_args.args[1].args[0] == NICK
         assert plugin.db.log_usage.call_args.kwargs["nick"] == ACCOUNT
 
     def test_pm_reaction_tools_target_the_nick(self, plugin_env) -> None:

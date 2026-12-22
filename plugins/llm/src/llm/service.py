@@ -37,8 +37,9 @@ from pygments.formatters import HtmlFormatter
 from supybot.i18n import PluginInternationalization
 from supybot.utils.file import AtomicFile
 
-from . import agenda, apikeys, github, provider
+from . import agenda, apikeys, delivery, github, provider
 from .context import Role
+from .delivery import irc_has_caps, truncate_to_word_boundary
 from .identity import Caller
 from .persistence import ScheduledLlmTaskRow
 from .profile import (
@@ -451,7 +452,7 @@ _CONTROL_TOKEN_PATTERN = re.compile(r"<\|[^|>]*\|>")
 # delimiter (so a model that emits one inside an ACTION payload closes the CTCP
 # early and appends whatever it likes after it). Everything else in C0 is left
 # alone on purpose — \x02/\x03/\x0f/\x1d/\x1f are legitimate IRC formatting, and
-# the real line breaks are handled by _collapse_for_irc / safeArgument.
+# the real line breaks are handled by delivery.collapse_lines / safeArgument.
 _IRC_STRUCTURAL_CONTROL_RE = re.compile("[\x00\x01]")
 
 
@@ -1470,48 +1471,6 @@ def account_from_server_tags(msg: IrcMsg) -> str | None:
     if tag and tag != "*":
         return tag
     return None
-
-
-def truncate_to_word_boundary(text: str, max_chars: int) -> str:
-    """Truncate ``text`` to ``max_chars``, breaking at the last word boundary."""
-    if max_chars <= 0 or len(text) <= max_chars:
-        return text
-    trimmed = text[:max_chars].rstrip()
-    last_space = trimmed.rfind(" ")
-    if last_space > 0:
-        trimmed = trimmed[:last_space].rstrip()
-    return trimmed
-
-
-def truncate_to_byte_budget(text: str, max_bytes: int) -> str:
-    """Truncate ``text`` to ``max_bytes`` of UTF-8, breaking at the last word boundary.
-
-    The byte twin of :func:`truncate_to_word_boundary`, for anything that has
-    to fit an IRC line: the wire limit counts bytes, and a character budget
-    lets CJK or emoji text through at three or four times the size. Unlike the
-    character version, a budget of zero or less yields ``""``.
-    """
-    encoded = text.encode("utf-8")
-    if len(encoded) <= max_bytes:
-        return text
-    if max_bytes <= 0:
-        return ""
-    # A byte cut can split a character; "ignore" drops only that partial tail.
-    trimmed = encoded[:max_bytes].decode("utf-8", "ignore").rstrip()
-    last_space = trimmed.rfind(" ")
-    if last_space > 0:
-        trimmed = trimmed[:last_space].rstrip()
-    return trimmed
-
-
-def irc_has_caps(irc: Irc, *names: str) -> bool:
-    """Return True iff every named IRCv3 capability is in ``capabilities_ack``.
-
-    Tolerates a partially-initialized ``irc`` (missing state or capability
-    set) by treating absence as "not acked".
-    """
-    caps = getattr(getattr(irc, "state", None), "capabilities_ack", None) or ()
-    return all(name in caps for name in names)
 
 
 # Pre-generated Pygments CSS for a light syntax theme (constant across calls).
@@ -2619,10 +2578,10 @@ class LLMService:
                 "+draft/reply": msgid,
             },
         )
-        # Serialize on _irc_send_lock like every other worker-thread send:
+        # Hold the send lock like every other worker-thread send:
         # reactions fire from executor workers and race the typing keepalive
         # and reply sends on Limnoria's unguarded IrcMsgQueue.
-        return self.plugin._safe_queue(irc, msg)
+        return self.plugin.delivery.queue(irc, msg)
 
     def send_typing_indicator(self, irc: Irc, target: str, state: str = "active") -> None:
         """Send IRCv3 typing indicator.
@@ -2644,10 +2603,10 @@ class LLMService:
             args=(target,),
             server_tags={"+typing": state},
         )
-        # Serialize on _irc_send_lock via _safe_queue: TypingHolds' keepalive
+        # Hold the send lock via Delivery.queue: TypingHolds' keepalive
         # daemon thread sends this every ~4s, concurrent with the worker's
         # reply on the same unguarded IrcMsgQueue.
-        self.plugin._safe_queue(irc, msg)
+        self.plugin.delivery.queue(irc, msg)
 
     def _begin_typing(self, irc: Irc | None, msg: IrcMsg | None) -> Callable[[], None]:
         """Hold the +typing indicator on ``msg``'s target until the returned
@@ -4583,7 +4542,7 @@ Examples (echo → action_prompt: ""):
 
             # Cap output tokens on conversational profiles. The cap bounds
             # the worst-case generation time (~50 tok/s); long-form replies
-            # cross the IRC line threshold and pastebin via _send_long_reply
+            # cross the IRC line threshold and pastebin via Delivery.long_reply
             # so the user gets a teaser+URL anyway. The cap was 600 originally
             # but truncated explicit story / essay requests in the URL itself —
             # bumped to 2000 (~1500 words, ~40s worst case) so long-form asks
@@ -6573,7 +6532,7 @@ Examples (echo → action_prompt: ""):
 
         # Resolve irc on the main (scheduler) thread. The captured
         # connection may go stale if IRC reconnects between fire()
-        # and worker dispatch — `_safe_queue` will silently drop
+        # and worker dispatch — `Delivery.queue` will silently drop
         # writes through the dead connection rather than crash.
         irc = world.getIrc(row.network) or (world.ircs[0] if world.ircs else None)
         if irc is None:
@@ -6625,9 +6584,9 @@ Examples (echo → action_prompt: ""):
                 row.creator_nick,
             )
             try:
-                self.plugin._safe_queue(
+                self.plugin.delivery.queue(
                     irc,
-                    self.plugin._safe_privmsg(
+                    delivery.privmsg(
                         target,
                         f"{row.creator_nick}: Scheduled task auto-cancelled — "
                         "you no longer have permission to use @ask.",
@@ -6642,9 +6601,9 @@ Examples (echo → action_prompt: ""):
             return
 
         if plugin._unattended_ask_rate_limited(account=row.account, nick=row.creator_nick, now=now):
-            self.plugin._safe_queue(
+            self.plugin.delivery.queue(
                 irc,
-                self.plugin._safe_privmsg(
+                delivery.privmsg(
                     target,
                     f"{row.creator_nick}: Scheduled task skipped — ask rate limit reached.",
                 ),
@@ -6680,10 +6639,10 @@ Examples (echo → action_prompt: ""):
             return
         safe_response = self.sanitize_output(response)
         # One IRC-safe line, pastebinned when long (matches the reminder/async
-        # paths), sent through _safe_privmsg so CR/LF/NUL in model output
+        # paths), sent through delivery.privmsg so CR/LF/NUL in model output
         # cannot smuggle a second IRC command past the raw-queue path.
-        line = self.plugin._format_delivery_line(row.creator_nick, safe_response, target)
-        self.plugin._safe_queue(irc, self.plugin._safe_privmsg(target, line))
+        line = self.plugin.delivery.unattended_line(row.creator_nick, safe_response, target)
+        self.plugin.delivery.queue(irc, delivery.privmsg(target, line))
 
     def list_scheduled_llm_tasks(
         self, *, creator_nick: str, account: str | None

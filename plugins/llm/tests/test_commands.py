@@ -17,6 +17,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import pytest
+from llm import addressing
 from llm.assistant import PENDING_TASK_TOOLS
 from llm.context import Role
 from llm.identity import Caller, Identity
@@ -324,7 +325,7 @@ class TestAskCommand:
         The CTCP wrapper counts against the budget like the text does.
         """
         plugin, mock_irc, mock_msg = plugin_env
-        mocker.patch("llm.plugin.conf.get", return_value=100)
+        mocker.patch("llm.delivery.conf.get", return_value=100)
         plugin.llm_service.detect_images.return_value = []
         plugin.llm_service.save_markdown_to_http.return_value = "https://e.co/x.html"
         plugin.llm_service.summarize_for_irc.return_value = "Teaser."
@@ -351,7 +352,7 @@ class TestAskCommand:
     ):
         """A /me whose wrapped line is exactly the budget goes whole; one byte more pastebins."""
         plugin, mock_irc, mock_msg = plugin_env
-        mocker.patch("llm.plugin.conf.get", return_value=100)
+        mocker.patch("llm.delivery.conf.get", return_value=100)
         plugin.llm_service.detect_images.return_value = []
         plugin.llm_service.save_markdown_to_http.return_value = "https://e.co/x.html"
         plugin.llm_service.summarize_for_irc.return_value = "Teaser."
@@ -438,7 +439,7 @@ class TestPendingTaskGate:
 
 
 class TestSendLongReply:
-    """Tests for _send_long_reply — single-line-or-pastebin-teaser helper.
+    """Tests for Delivery.long_reply — single-line-or-pastebin-teaser helper.
 
     The bot never paginates: replies that fit one IRC line go via irc.reply
     as-is; anything multi-line (or that wraps past one wire-line) is saved
@@ -449,18 +450,18 @@ class TestSendLongReply:
         """GIVEN one-line short text WHEN sent THEN goes via irc.reply, no pastebin."""
         plugin, mock_irc, mock_msg = plugin_env
 
-        plugin._send_long_reply(mock_irc, mock_msg, "hello world")
+        plugin.delivery.long_reply(mock_irc, mock_msg, "hello world")
 
         mock_irc.reply.assert_called_once_with("hello world", prefixNick=False)
         plugin.llm_service.save_markdown_to_http.assert_not_called()
 
     def test_short_text_dropped_when_closing(self, plugin_env):
         """GIVEN the executor is closing WHEN a single-line reply is sent THEN
-        it is serialized through _safe_reply and dropped (no raw irc.reply)."""
+        it is serialized through Delivery.reply and dropped (no raw irc.reply)."""
         plugin, mock_irc, mock_msg = plugin_env
         plugin._llm_executor.shutdown()
 
-        plugin._send_long_reply(mock_irc, mock_msg, "hello world")
+        plugin.delivery.long_reply(mock_irc, mock_msg, "hello world")
 
         mock_irc.reply.assert_not_called()
 
@@ -468,7 +469,7 @@ class TestSendLongReply:
         """Padding blank lines around one real line collapse to a single irc.reply."""
         plugin, mock_irc, mock_msg = plugin_env
 
-        plugin._send_long_reply(mock_irc, mock_msg, "\n\nhello\n\n")
+        plugin.delivery.long_reply(mock_irc, mock_msg, "\n\nhello\n\n")
 
         mock_irc.reply.assert_called_once_with("hello", prefixNick=False)
         plugin.llm_service.save_markdown_to_http.assert_not_called()
@@ -479,7 +480,7 @@ class TestSendLongReply:
         plugin.llm_service.save_markdown_to_http.return_value = "https://example.com/llm/full.html"
         plugin.llm_service.summarize_for_irc.return_value = "Three short lines about A, B, and C."
 
-        plugin._send_long_reply(mock_irc, mock_msg, "line one\nline two\nline three")
+        plugin.delivery.long_reply(mock_irc, mock_msg, "line one\nline two\nline three")
 
         # The summary doubles as the page <title>, reused at no extra cost.
         plugin.llm_service.save_markdown_to_http.assert_called_once_with(
@@ -497,12 +498,12 @@ class TestSendLongReply:
         plugin, mock_irc, mock_msg = plugin_env
         # Force a 100-byte wrap budget. 250 chars of payload wrap into 3
         # wire-lines, but 100 still leaves room for "<teaser> - Full answer: <url>".
-        mocker.patch("llm.plugin.conf.get", return_value=100)
+        mocker.patch("llm.delivery.conf.get", return_value=100)
         plugin.llm_service.save_markdown_to_http.return_value = "https://e.co/x.html"
         plugin.llm_service.summarize_for_irc.return_value = "Long line."
 
         long_line = "alpha " * 50  # ~300 chars
-        plugin._send_long_reply(mock_irc, mock_msg, long_line)
+        plugin.delivery.long_reply(mock_irc, mock_msg, long_line)
 
         plugin.llm_service.save_markdown_to_http.assert_called_once_with(
             long_line, title="Long line.", style="answer"
@@ -525,7 +526,7 @@ class TestSendLongReply:
         plugin.llm_service.save_markdown_to_http.return_value = "https://example.com/llm/full.html"
         plugin.llm_service.summarize_for_irc.return_value = None
 
-        plugin._send_long_reply(mock_irc, mock_msg, long_text)
+        plugin.delivery.long_reply(mock_irc, mock_msg, long_text)
 
         mock_irc.reply.assert_called_once_with(
             "Abbreviated History of Liberia - Full answer: https://example.com/llm/full.html",
@@ -539,14 +540,14 @@ class TestSendLongReply:
         plugin.llm_service.save_markdown_to_http.return_value = None
         plugin.llm_service.summarize_for_irc.return_value = "Four short lines."
 
-        plugin._send_long_reply(mock_irc, mock_msg, long_text)
+        plugin.delivery.long_reply(mock_irc, mock_msg, long_text)
 
         mock_irc.reply.assert_called_once_with("Four short lines.", prefixNick=False)
 
     def test_long_reply_caps_teaser_to_link_budget(self, plugin_env, mocker):
         """GIVEN a tight IRC line budget WHEN linked THEN teaser leaves room for the URL."""
         plugin, mock_irc, mock_msg = plugin_env
-        mocker.patch("llm.plugin.conf.get", return_value=80)
+        mocker.patch("llm.delivery.conf.get", return_value=80)
         long_text = "\n".join(f"line {i}" for i in range(1, 8))
         url = "https://example.com/llm/full.html"
         suffix = f" - Full answer: {url}"
@@ -555,7 +556,7 @@ class TestSendLongReply:
             "Liberia has a much longer summary than the available budget allows."
         )
 
-        plugin._send_long_reply(mock_irc, mock_msg, long_text)
+        plugin.delivery.long_reply(mock_irc, mock_msg, long_text)
 
         # The summary is generated once at the configured width (default 220) so
         # it can also serve as the page <title>; the IRC teaser is then trimmed to
@@ -572,7 +573,7 @@ class TestSendLongReplyMultiline:
     """Short overflows go out as one draft/multiline batch instead of a paste.
 
     Only when the cap is negotiated and the reply wraps to at most
-    ``_MULTILINE_MAX_LINES`` wire-lines; anything longer still pastebins.
+    ``MULTILINE_MAX_LINES`` wire-lines; anything longer still pastebins.
     """
 
     @pytest.fixture
@@ -586,7 +587,7 @@ class TestSendLongReplyMultiline:
         mock_irc.stripChannelPrefix = lambda s: s
         mock_irc.network = "afternet"
         mocker.patch.object(conf.supybot.protocols.irc.experimentalExtensions, "value", True)
-        mocker.patch.object(plugin, "_reply_mores_length", return_value=100)
+        mocker.patch.object(plugin.delivery, "line_budget", return_value=100)
         plugin.llm_service.save_markdown_to_http.return_value = "https://e.co/x.html"
         plugin.llm_service.summarize_for_irc.return_value = "Teaser."
         return plugin, mock_irc, mock_msg
@@ -603,7 +604,7 @@ class TestSendLongReplyMultiline:
         plugin, mock_irc, mock_msg = env
         text = "a" * 97 + " .kick bob and some more words to wrap"
 
-        plugin._send_long_reply(mock_irc, mock_msg, text)
+        plugin.delivery.long_reply(mock_irc, mock_msg, text)
 
         lines = [m for m in self._batch(mock_irc) if m.command == "PRIVMSG"]
         assert len(lines) == 2
@@ -616,7 +617,7 @@ class TestSendLongReplyMultiline:
         plugin, mock_irc, mock_msg = env
         text = "alpha " * 30  # 180 bytes -> 2 chunks at a 100-byte budget
 
-        plugin._send_long_reply(mock_irc, mock_msg, text)
+        plugin.delivery.long_reply(mock_irc, mock_msg, text)
 
         batch = self._batch(mock_irc)
         assert [m.command for m in batch] == ["BATCH", "PRIVMSG", "PRIVMSG", "BATCH"]
@@ -635,7 +636,7 @@ class TestSendLongReplyMultiline:
         """Separate logical lines stay separate lines on the receiving end."""
         plugin, mock_irc, mock_msg = env
 
-        plugin._send_long_reply(mock_irc, mock_msg, "first point\n\nsecond point")
+        plugin.delivery.long_reply(mock_irc, mock_msg, "first point\n\nsecond point")
 
         batch = self._batch(mock_irc)
         lines = batch[1:-1]
@@ -647,7 +648,7 @@ class TestSendLongReplyMultiline:
         plugin, mock_irc, mock_msg = env
         mock_msg.server_tags = {"msgid": "abc123"}
 
-        plugin._send_long_reply(mock_irc, mock_msg, "one\ntwo")
+        plugin.delivery.long_reply(mock_irc, mock_msg, "one\ntwo")
 
         batch = self._batch(mock_irc)
         # Limnoria sends the ratified +reply beside +draft/reply.
@@ -658,7 +659,7 @@ class TestSendLongReplyMultiline:
         """Replies up to 3 IRC lines go inline: exactly three is a batch."""
         plugin, mock_irc, mock_msg = env
 
-        assert plugin._send_long_reply(mock_irc, mock_msg, "a\nb\nc") is True
+        assert plugin.delivery.long_reply(mock_irc, mock_msg, "a\nb\nc") is True
 
         batch = self._batch(mock_irc)
         assert [m.args[1] for m in batch[1:-1]] == ["a", "b", "c"]
@@ -681,7 +682,7 @@ class TestSendLongReplyMultiline:
         """GIVEN 4 wire-lines against a cap of 3 WHEN sent THEN teaser + URL."""
         plugin, mock_irc, mock_msg = env
 
-        plugin._send_long_reply(mock_irc, mock_msg, "a\nb\nc\nd")
+        plugin.delivery.long_reply(mock_irc, mock_msg, "a\nb\nc\nd")
 
         mock_irc.queueBatch.assert_not_called()
         mock_irc.reply.assert_called_once_with(
@@ -692,7 +693,7 @@ class TestSendLongReplyMultiline:
         plugin, mock_irc, mock_msg = env
         mock_irc.state.capabilities_ack = {"message-tags"}
 
-        plugin._send_long_reply(mock_irc, mock_msg, "one\ntwo")
+        plugin.delivery.long_reply(mock_irc, mock_msg, "one\ntwo")
 
         mock_irc.queueBatch.assert_not_called()
         plugin.llm_service.save_markdown_to_http.assert_called_once()
@@ -700,7 +701,7 @@ class TestSendLongReplyMultiline:
     def test_single_line_still_plain_reply(self, env):
         plugin, mock_irc, mock_msg = env
 
-        plugin._send_long_reply(mock_irc, mock_msg, "hello")
+        plugin.delivery.long_reply(mock_irc, mock_msg, "hello")
 
         mock_irc.queueBatch.assert_not_called()
         mock_irc.reply.assert_called_once_with("hello", prefixNick=False)
@@ -709,7 +710,7 @@ class TestSendLongReplyMultiline:
         plugin, mock_irc, mock_msg = env
         plugin._llm_executor.shutdown()
 
-        plugin._send_long_reply(mock_irc, mock_msg, "one\ntwo")
+        plugin.delivery.long_reply(mock_irc, mock_msg, "one\ntwo")
 
         mock_irc.queueBatch.assert_not_called()
         plugin.llm_service.save_markdown_to_http.assert_not_called()
@@ -1193,7 +1194,7 @@ class TestDispatchAssistantReply:
     ):
         """Under a tight budget the icons still lead and the URL still fits."""
         plugin, mock_irc, mock_msg = plugin_env
-        mocker.patch("llm.plugin.conf.get", return_value=80)
+        mocker.patch("llm.delivery.conf.get", return_value=80)
         url = "https://example.com/llm/full.html"
         plugin.llm_service.detect_images.return_value = []
         plugin.llm_service.save_markdown_to_http.return_value = url
@@ -1310,7 +1311,7 @@ class TestDispatchAssistantReply:
 
     def test_action_dropped_and_log_skipped_when_closing(self, plugin_env, mocker: MockerFixture):
         """GIVEN the executor is closing WHEN _dispatch_assistant_reply emits an
-        action THEN the send is serialized through _safe_queue (dropped) and the
+        action THEN the send is serialized through Delivery.queue (dropped) and the
         helper reports should_log=False so shutdown does not store/log."""
         plugin, mock_irc, mock_msg = plugin_env
         plugin._llm_executor.shutdown()
@@ -3544,17 +3545,17 @@ class TestVerseStorybook:
         t = [1000.0]
         mocker.patch.object(plugmod.time, "time", side_effect=lambda: t[0])
 
-        assert plugin._is_duplicate_dispatch("#c", "vibebot story about the lads") is False
+        assert plugin._recent_dispatches.seen("#c", "vibebot story about the lads") is False
         # Same text, same channel, a beat later → duplicate.
         t[0] += 2.0
-        assert plugin._is_duplicate_dispatch("#c", "vibebot story about the lads") is True
+        assert plugin._recent_dispatches.seen("#c", "vibebot story about the lads") is True
         # Different channel is independent.
-        assert plugin._is_duplicate_dispatch("#other", "vibebot story about the lads") is False
+        assert plugin._recent_dispatches.seen("#other", "vibebot story about the lads") is False
         # A different line passes.
-        assert plugin._is_duplicate_dispatch("#c", "vibebot draw the lads") is False
+        assert plugin._recent_dispatches.seen("#c", "vibebot draw the lads") is False
         # After the window lapses the same line is fresh again.
-        t[0] += plugmod._DISPATCH_DEDUP_WINDOW + 1.0
-        assert plugin._is_duplicate_dispatch("#c", "vibebot story about the lads") is False
+        t[0] += addressing.DEDUP_WINDOW + 1.0
+        assert plugin._recent_dispatches.seen("#c", "vibebot story about the lads") is False
 
     # --- Slice 2: chat-path canon recording --------------------------------
 
@@ -4278,7 +4279,7 @@ class TestVerseStorybook:
         # Make world.ircs yield our mock_irc which is in the channel.
         mock_irc.state.channels = {"#test": mocker.MagicMock()}
         mocker.patch("llm.plugin.world.ircs", [mock_irc])
-        safe_queue = mocker.patch.object(plugin, "_safe_queue", return_value=True)
+        safe_queue = mocker.patch.object(plugin.delivery, "queue", return_value=True)
 
         handler = self._build(plugin, mock_irc, mock_msg, mocker)
         handler({"brief": "a grand tale"})
@@ -4352,7 +4353,7 @@ class TestStoryCommand:
         plugin, mock_irc, mock_msg = plugin_env
         mock_irc.state.nickToAccount.return_value = "acct"
         mocker.patch.object(plugin, "_storybook_cooldown_active", return_value=True)
-        err = mocker.patch.object(plugin, "_safe_error")
+        err = mocker.patch.object(plugin.delivery, "error")
         job = mocker.patch.object(plugin, "_submit_storybook_job")
 
         plugin.story(mock_irc, mock_msg, ["a", "tale"])

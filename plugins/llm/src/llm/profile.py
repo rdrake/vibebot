@@ -111,7 +111,7 @@ PROFILES: dict[str, Profile] = {
         # prose then poisons the next turn via self-imitation. Bumped to 3000
         # (~2250 words) on request for fuller multi-paragraph scenes; still
         # capped to bound the worst-case run-on blob, and overflow pastebins
-        # via _send_long_reply.
+        # via Delivery.long_reply.
         max_output_tokens=3000,
         force_search_on_explicit=False,
     ),

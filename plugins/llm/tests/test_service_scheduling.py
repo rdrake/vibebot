@@ -6,6 +6,7 @@ import time as _time
 from typing import TYPE_CHECKING
 
 import pytest
+from llm import delivery
 from llm.service import LLMService, ReminderParseResult
 
 if TYPE_CHECKING:
@@ -785,14 +786,11 @@ def test_reply_target_overrides_dispatch_target(llm_service, db, mocker: MockerF
 
 def _bind_real_delivery(plugin) -> None:
     """Run the real one-line formatter (collapse, pastebin, safeArgument)."""
-    from llm.plugin import LLM
-
-    plugin._collapse_for_irc.side_effect = LLM._collapse_for_irc
-    plugin._safe_privmsg.side_effect = LLM._safe_privmsg
-    plugin._fallback_long_reply_teaser.side_effect = LLM._fallback_long_reply_teaser
-    plugin._reply_mores_length.return_value = 400
-    plugin._finish_irc_line = LLM._finish_irc_line.__get__(plugin)
-    plugin._format_delivery_line = LLM._format_delivery_line.__get__(plugin)
+    real = delivery.Delivery(plugin)
+    mock_queue = plugin.delivery.queue
+    plugin.delivery = real
+    real.queue = mock_queue
+    real.line_budget = lambda *_a, **_k: 400
 
 
 def _fire_with_answer(
@@ -879,7 +877,7 @@ def test_fired_answer_neutralizes_irc_injection(llm_service, db, mocker: MockerF
     """A scheduled answer carrying CR/LF/NUL must not smuggle an IRC command.
 
     The fired-answer path (service.py) sends raw ``ircmsgs.privmsg`` via
-    ``_safe_queue``, bypassing the ``safeArgument`` that ``irc.reply`` applies.
+    ``Delivery.queue``, bypassing the ``safeArgument`` that ``irc.reply`` applies.
     Model output is attacker-influenceable, so the queued body must be free of
     the bytes that frame a second IRC line (\\r, \\n, \\x00).
     """

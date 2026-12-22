@@ -58,7 +58,7 @@ process reads.
 
 In `_announce_status` (`plugin.py:1411-1462`), `delivered` is a single
 flag spanning every overlay group and every channel. Any one successful
-`_safe_queue` marks the incident announced for all of them
+`Delivery.queue` marks the incident announced for all of them
 (`plugin.py:1459-1462`), and channels excluded from `deliverable` because
 the bot was not in them at that instant (`plugin.py:1419-1423`) are never
 retried.
