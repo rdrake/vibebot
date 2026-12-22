@@ -15,6 +15,7 @@ from typing import Any
 
 import pytest
 from llm import weather as wx
+from llm import weather_tools
 from llm.weather import FetchError, Point
 
 from .conftest import make_registry_side_effect
@@ -672,7 +673,7 @@ def test_handlers_validate_and_pass_arguments(plugin_env, mocker) -> None:
     plugin, _irc, _msg = plugin_env
     ground = mocker.patch.object(plugin._weather, "ground", return_value={"place": "X"})
     aviation = mocker.patch.object(plugin._weather, "aviation", return_value={"stations": []})
-    schemas, handlers = plugin._build_weather_tools()
+    schemas, handlers = weather_tools.build(plugin._weather, plugin.log)
 
     assert [s["function"]["name"] for s in schemas] == ["weather", "aviation_weather"]
     assert json.loads(handlers["weather"]({"place": " "}).content)["error"]
@@ -731,7 +732,7 @@ def test_a_handler_that_blows_up_returns_a_named_tool_error(plugin_env, mocker) 
     plugin, _irc, _msg = plugin_env
     mocker.patch.object(plugin._weather, "aviation", side_effect=ZeroDivisionError("x"))
     mocker.patch.object(plugin._weather, "ground", side_effect=RuntimeError("x"))
-    _schemas, handlers = plugin._build_weather_tools()
+    _schemas, handlers = weather_tools.build(plugin._weather, plugin.log)
 
     out = json.loads(handlers["aviation_weather"]({"stations": ["KBOS"]}).content)
     assert out == {"error": "aviation lookup failed: ZeroDivisionError"}

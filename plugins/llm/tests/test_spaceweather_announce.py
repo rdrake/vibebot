@@ -1,6 +1,6 @@
 """The storm announcer: G3+ watches and sustained-Bz storm conditions.
 
-Drives the real poll methods on the bare ``spaceweather_plugin`` stand-in.
+Drives a real ``StormAnnouncer`` on a stubbed host (``Storms``).
 Alerts, cloud cover and geocoding are stubbed; the solar wind is real
 ``Sample`` series fed through the real ``advance_episode``. No network.
 """
@@ -12,7 +12,7 @@ from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
 
 import pytest
-from llm import spaceweather
+from llm import aurora, spaceweather
 from llm.spaceweather import Episode, Place, Sample
 
 FIXTURES = Path(__file__).parent / "fixtures" / "spaceweather"
@@ -51,42 +51,81 @@ def _clouds_on(day: str) -> str:
     return f" Clouds night of {day}: Ottawa 40%."
 
 
+class Storms:
+    """A real ``StormAnnouncer`` with its host, geocoder and wind stubbed.
+
+    - ``places``: label -> Place, None (no match) or an exception to raise
+    - ``samples``: list of Samples, or an exception to raise
+    - ``alerts``: what NOAA's alerts feed returns, or an exception to raise
+    - ``queue_ok``: channel -> bool, what ``Delivery.queue`` returns
+    - ``sent``: (channel, line) for every queued line
+    """
+
+    def __init__(self, mocker) -> None:
+        self.channels = {"#a"}
+        self.registry = {"auroraAnnounce": True, "auroraAnnouncePlaces": ["Ottawa"]}
+        self.places = {"Ottawa": OTTAWA}
+        self.samples = _series(NOW, 2.0)
+        self.alerts = []
+        self.queue_ok: dict[str, bool] = {}
+        self.sent: list[tuple[str, str]] = []
+
+        self.host = mocker.MagicMock()
+        self.host.registryValue = lambda key, _channel=None: self.registry[key]
+        self.host._all_known_channels = lambda: set(self.channels)
+        self.host._llm_executor.closing = False
+        self.host.delivery.queue = self._queue
+        self.log = self.host.log
+
+        self.feeds = aurora.Feeds()
+        self.feeds.place = lambda label: self._get(self.places.get(label))
+        self.feeds.samples = lambda _now: self._get(self.samples)
+        self.announcer = aurora.StormAnnouncer(self.host, self.feeds)
+
+    @staticmethod
+    def _get(value):
+        if isinstance(value, BaseException):
+            raise value
+        return value
+
+    def _queue(self, _irc, msg) -> bool:
+        ok = self.queue_ok.get(msg.args[0], True)
+        if ok:
+            self.sent.append(tuple(msg.args))
+        return ok
+
+    @property
+    def state(self):
+        return self.announcer.state
+
+
 @pytest.fixture
-def sw(spaceweather_plugin, mocker):
+def sw(mocker):
     """The announcer with #a watching Ottawa, quiet wind, no watches."""
-    p = spaceweather_plugin
-    p._channels = {"#a"}
-    p._registry["auroraAnnounce"] = True
-    p._registry["auroraAnnouncePlaces"] = ["Ottawa"]
-    p._places = {"Ottawa": OTTAWA}
-    p._samples = _series(NOW, 2.0)
-    p._alerts = []
+    p = Storms(mocker)
 
     def fetch(url, **_kw):
         assert url.endswith(spaceweather.ALERTS_PATH)
-        if isinstance(p._alerts, BaseException):
-            raise p._alerts
-        return p._alerts
+        return p._get(p.alerts)
 
-    p._fetch = mocker.patch("llm.spaceweather.fetch_json", side_effect=fetch)
+    p.fetch = mocker.patch("llm.spaceweather.fetch_json", side_effect=fetch)
     june = datetime(2026, 6, 1, tzinfo=UTC)  # through December: the polar tests
-    p._series = mocker.patch(
+    p.series = mocker.patch(
         "llm.spaceweather.cloud_series",
         return_value=[(june + timedelta(hours=h), 40) for h in range(214 * 24)],
     )
-    p._clouds = mocker.spy(spaceweather, "hours_within")
+    p.clouds = mocker.spy(spaceweather, "hours_within")
     return p
 
 
 def _pass(p, now: datetime, *, alerts=None, wind=None) -> list:
     """Run one pass at ``now``; return the lines it sent."""
-    p._now = now
     if alerts is not None:
-        p._alerts = alerts
+        p.alerts = alerts
     if wind is not None:
-        p._samples = _series(now, wind)
+        p.samples = _series(now, wind)
     before = len(p.sent)
-    p._run_spaceweather_poll()
+    p.announcer.announce(now)
     return p.sent[before:]
 
 
@@ -95,14 +134,14 @@ def _pass(p, now: datetime, *, alerts=None, wind=None) -> list:
 
 def test_cold_start_seeds_watches_silently(sw) -> None:
     assert _pass(sw, NOW, alerts=[G3_OCT12]) == []
-    assert sw._sw_state.watches_seeded
-    assert sw._sw_state.announced_levels["#a"] == {date(2026, 10, 12): 3, date(2026, 10, 13): 3}
+    assert sw.state.watches_seeded
+    assert sw.state.announced_levels["#a"] == {date(2026, 10, 12): 3, date(2026, 10, 13): 3}
     assert _pass(sw, NOW + timedelta(minutes=5)) == []
 
 
 def test_cold_start_mid_episode_silent(sw) -> None:
     assert _pass(sw, NIGHT, wind=-14.0) == []
-    state = sw._sw_state
+    state = sw.state
     assert state.episode is not None
     assert state.episode_acked == {"#a": state.episode.start}
     assert _pass(sw, NIGHT + timedelta(minutes=5), wind=-14.0) == []
@@ -110,16 +149,16 @@ def test_cold_start_mid_episode_silent(sw) -> None:
 
 def test_feeds_seed_independently(sw) -> None:
     assert _pass(sw, NOW, alerts=spaceweather.FetchError("down")) == []
-    assert sw._sw_state.episode_seeded
-    assert not sw._sw_state.watches_seeded
+    assert sw.state.episode_seeded
+    assert not sw.state.watches_seeded
     assert _pass(sw, NOW + timedelta(minutes=5), alerts=[G3_OCT12]) == []
-    assert sw._sw_state.watches_seeded
+    assert sw.state.watches_seeded
     assert _pass(sw, NOW + timedelta(minutes=10)) == []
 
 
 def test_new_channel_seeded_silently_for_watches(sw) -> None:
     _pass(sw, NOW)
-    sw._channels = {"#a", "#b"}
+    sw.channels = {"#a", "#b"}
     sent = _pass(sw, NOW + timedelta(minutes=5), alerts=[G3_OCT12])
     assert [ch for ch, _ in sent] == ["#a"]  # #b arrived with the watch already out
 
@@ -151,95 +190,95 @@ def test_upgrade_g3_to_g4_reannounced(sw) -> None:
     assert _pass(sw, NOW + timedelta(minutes=15), alerts=[downgrade]) == []
 
 
-def test_g2_watch_below_min_level_ignored(sw) -> None:
+def test_g2_watch_below_min_level_ignored(sw, mocker) -> None:
     real = json.loads((FIXTURES / "alerts.json").read_text())  # serial 285: Oct 11 G2
     _pass(sw, NOW)
     assert _pass(sw, NOW + timedelta(minutes=5), alerts=real) == []
-    sw._SW_MIN_WATCH_LEVEL = 2  # the gate, not the parse
+    mocker.patch.object(aurora, "MIN_WATCH_LEVEL", 2)  # the gate, not the parse
     sent = _pass(sw, NOW + timedelta(minutes=10))
     assert sent == [("#a", "🌌 NOAA G2 storm watch for Oct 11." + _clouds_on("Oct 11"))]
 
 
 def test_partial_delivery_retries_only_failed_channel(sw) -> None:
-    sw._channels = {"#a", "#b"}
+    sw.channels = {"#a", "#b"}
     _pass(sw, NOW)
-    sw._queue_ok = {"#b": False}
+    sw.queue_ok = {"#b": False}
     sent = _pass(sw, NOW + timedelta(minutes=5), alerts=[G3_OCT12])
     assert [ch for ch, _ in sent] == ["#a"]
-    sw._queue_ok = {}
+    sw.queue_ok = {}
     sent = _pass(sw, NOW + timedelta(minutes=10))
     assert [ch for ch, _ in sent] == ["#b"]
 
 
 def test_watch_clouds_over_dark_window(sw) -> None:
-    sw._registry["auroraAnnouncePlaces"] = ["Ottawa", "Sault_Ste._Marie"]
-    sw._places = {"Ottawa": OTTAWA, "Sault Ste. Marie": spaceweather.FetchError("x")}
+    sw.registry["auroraAnnouncePlaces"] = ["Ottawa", "Sault_Ste._Marie"]
+    sw.places = {"Ottawa": OTTAWA, "Sault Ste. Marie": spaceweather.FetchError("x")}
     _pass(sw, NOW)
     sent = _pass(sw, NOW + timedelta(minutes=5), alerts=[G3_OCT12])
     assert sent == [("#a", "🌌 NOAA G3 storm watch for Oct 12–13." + _clouds_on("Oct 12"))]
-    assert sw._clouds.call_count == 1  # Sault Ste. Marie's lookup failed: left out
+    assert sw.clouds.call_count == 1  # Sault Ste. Marie's lookup failed: left out
 
 
 def test_watch_clouds_use_local_night_covering_the_utc_day(sw) -> None:
     """NOAA watch days are UTC days. In Toronto, UTC Oct 12 is mostly the
     local night of Oct 11 (23:43Z Oct 11 to 10:27Z Oct 12), not Oct 12's."""
-    sw._sw_night_clouds([("Toronto", TORONTO)], date(2026, 10, 12), now=NOW)
-    kw = sw._clouds.call_args.kwargs
+    sw.announcer._night_clouds([("Toronto", TORONTO)], date(2026, 10, 12), now=NOW)
+    kw = sw.clouds.call_args.kwargs
     assert datetime(2026, 10, 11, 23, 30, tzinfo=UTC) < kw["start"]
     assert kw["start"] < datetime(2026, 10, 11, 23, 59, tzinfo=UTC)
     assert datetime(2026, 10, 12, 10, 15, tzinfo=UTC) < kw["end"]
     assert kw["end"] < datetime(2026, 10, 12, 10, 40, tzinfo=UTC)
     later = datetime(2026, 10, 12, 2, 0, tzinfo=UTC)
-    sw._sw_night_clouds([("Toronto", TORONTO)], date(2026, 10, 12), now=later)
-    assert sw._clouds.call_args.kwargs["start"] == later  # clipped to now
-    assert sw._clouds.call_args.kwargs["end"] == kw["end"]
+    sw.announcer._night_clouds([("Toronto", TORONTO)], date(2026, 10, 12), now=later)
+    assert sw.clouds.call_args.kwargs["start"] == later  # clipped to now
+    assert sw.clouds.call_args.kwargs["end"] == kw["end"]
 
 
 def test_watch_clouds_start_now_when_dark_already_began(sw) -> None:
     now = datetime(2026, 10, 12, 23, 58, tzinfo=UTC)  # Ottawa dark since about 23:43
-    start, _end = sw._sw_dark_hours(OTTAWA, date(2026, 10, 12))
+    start, _end = aurora.dark_hours(OTTAWA, date(2026, 10, 12))
     assert start < now
-    sw._sw_night_clouds([("Ottawa", OTTAWA)], date(2026, 10, 12), now=now)
-    kw = sw._clouds.call_args.kwargs
+    sw.announcer._night_clouds([("Ottawa", OTTAWA)], date(2026, 10, 12), now=now)
+    kw = sw.clouds.call_args.kwargs
     assert kw["start"] == now
     assert kw["end"] > now
 
 
 def test_watch_clouds_use_next_night_when_window_is_over(sw) -> None:
     now = datetime(2026, 10, 11, 20, 0, tzinfo=UTC)  # 07:00 in Hobart: the night is over
-    _start, end = sw._sw_dark_hours(HOBART, date(2026, 10, 11))
+    _start, end = aurora.dark_hours(HOBART, date(2026, 10, 11))
     assert end <= now
-    sw._sw_night_clouds([("Hobart", HOBART)], date(2026, 10, 11), now=now)
-    kw = sw._clouds.call_args.kwargs
+    sw.announcer._night_clouds([("Hobart", HOBART)], date(2026, 10, 11), now=now)
+    kw = sw.clouds.call_args.kwargs
     assert kw["start"] > now
-    assert kw["start"] == sw._sw_dark_hours(HOBART, date(2026, 10, 12))[0]
+    assert kw["start"] == aurora.dark_hours(HOBART, date(2026, 10, 12))[0]
 
 
 def test_polar_places_cloud_windows(sw, mocker) -> None:
     tromso = Place("Tromsø, Troms", 69.65, 18.96, "Europe/Oslo")
-    june = sw._sw_night_clouds([("Tromsø", tromso)], date(2026, 6, 20), now=NOW)
+    june = sw.announcer._night_clouds([("Tromsø", tromso)], date(2026, 6, 20), now=NOW)
     assert june == {"Tromsø": None}  # midnight sun: no dark window, no figure
-    assert not sw._clouds.called
+    assert not sw.clouds.called
     dusk = datetime(2026, 12, 20, 12, 0, tzinfo=UTC)
     mocker.patch("llm.spaceweather.dark_window", return_value=(dusk, None))  # polar night
-    december = sw._sw_night_clouds([("Tromsø", tromso)], date(2026, 12, 20), now=NOW)
+    december = sw.announcer._night_clouds([("Tromsø", tromso)], date(2026, 12, 20), now=NOW)
     assert december == {"Tromsø": 40}
-    kw = sw._clouds.call_args.kwargs
+    kw = sw.clouds.call_args.kwargs
     assert kw["end"] - kw["start"] == timedelta(hours=12)  # polar night: bounded
 
 
 def test_departed_channels_and_past_dates_pruned(sw) -> None:
-    sw._channels = {"#a", "#b"}
+    sw.channels = {"#a", "#b"}
     _pass(sw, NOW, alerts=[G3_OCT12])
-    sw._channels = {"#a"}
+    sw.channels = {"#a"}
     _pass(sw, datetime(2026, 10, 13, 12, 0, tzinfo=UTC))
-    assert sw._sw_state.announced_levels == {"#a": {date(2026, 10, 13): 3}}
+    assert sw.state.announced_levels == {"#a": {date(2026, 10, 13): 3}}
 
 
 def test_unreadable_alerts_payload_skips_watches(sw) -> None:
     _pass(sw, NOW, alerts={"not": "a list"})
-    assert not sw._sw_state.watches_seeded
-    assert sw._sw_state.episode_seeded
+    assert not sw.state.watches_seeded
+    assert sw.state.episode_seeded
 
 
 # --- storm conditions -----------------------------------------------------------
@@ -257,7 +296,7 @@ def test_storm_held_in_daylight_then_released_at_dark(sw) -> None:
 
 
 def test_one_line_per_channel_per_episode(sw) -> None:
-    sw._channels = {"#a", "#b"}
+    sw.channels = {"#a", "#b"}
     _pass(sw, NIGHT)
     sent = []
     for i in range(1, 4):
@@ -270,8 +309,8 @@ def test_new_episode_after_end_announces_again(sw) -> None:
     _pass(sw, NIGHT)
     assert len(_pass(sw, NIGHT + timedelta(minutes=5), wind=-14.0)) == 1
     assert _pass(sw, NIGHT + timedelta(hours=2), wind=2.0) == []
-    assert sw._sw_state.episode is None
-    assert sw._sw_state.episode_acked  # kept: a storm resuming must stay told
+    assert sw.state.episode is None
+    assert sw.state.episode_acked  # kept: a storm resuming must stay told
     assert _pass(sw, NIGHT + timedelta(hours=5, minutes=10), wind=2.0) == []
     assert len(_pass(sw, NIGHT + timedelta(hours=9), wind=-14.0)) == 1  # >3 h later: new
 
@@ -279,8 +318,8 @@ def test_new_episode_after_end_announces_again(sw) -> None:
 def _storm_with_gap(sw, gap_minutes: int) -> tuple[list, list]:
     """180 min at -15, ``gap_minutes`` at +5, then -15 until the episode is
     running again; a pass every 5 min. Returns (lines sent, episode starts)."""
-    sw._channels = {"#a", "#b"}
-    sw._registry["auroraAnnouncePlaces"] = []  # always dark: the gap is the variable
+    sw.channels = {"#a", "#b"}
+    sw.registry["auroraAnnouncePlaces"] = []  # always dark: the gap is the variable
     t0 = NIGHT - timedelta(hours=1)
     resume = 180 + gap_minutes
 
@@ -296,16 +335,16 @@ def _storm_with_gap(sw, gap_minutes: int) -> tuple[list, list]:
     now = NIGHT
     while now <= NIGHT + timedelta(minutes=resume + 200):
         count = int((now - t0).total_seconds() // 60) + 1
-        sw._samples = [
+        sw.samples = [
             Sample(ts=(ts := t0 + timedelta(minutes=i)),
                    bz=bz_at((ts - NIGHT).total_seconds() / 60), bt=15.0, speed=620.0)
             for i in range(count)
         ]  # fmt: skip
         sent += _pass(sw, now)
-        if sw._sw_state.episode is not None:
-            starts.append(sw._sw_state.episode.start)
+        if sw.state.episode is not None:
+            starts.append(sw.state.episode.start)
         now += timedelta(minutes=5)
-    assert sw._sw_state.episode is not None  # the storm did come back
+    assert sw.state.episode is not None  # the storm did come back
     return sent, starts
 
 
@@ -327,14 +366,14 @@ def test_northward_turn_past_window_is_a_new_storm(sw) -> None:
 def test_channel_new_mid_episode_acked_silently(sw) -> None:
     _pass(sw, NIGHT)
     assert len(_pass(sw, NIGHT + timedelta(minutes=5), wind=-14.0)) == 1
-    sw._channels = {"#a", "#b"}
+    sw.channels = {"#a", "#b"}
     assert _pass(sw, NIGHT + timedelta(minutes=10), wind=-14.0) == []
-    assert sw._sw_state.episode_acked["#b"] == sw._sw_state.episode.start
+    assert sw.state.episode_acked["#b"] == sw.state.episode.start
 
 
 def test_southern_places_look_south(sw) -> None:
-    sw._registry["auroraAnnouncePlaces"] = ["Hobart"]
-    sw._places = {"Hobart": HOBART}
+    sw.registry["auroraAnnouncePlaces"] = ["Hobart"]
+    sw.places = {"Hobart": HOBART}
     _pass(sw, NOW)
     night = datetime(2026, 10, 11, 13, 0, tzinfo=UTC)  # 00:00 AEDT
     (sent,) = _pass(sw, night, wind=-14.0)
@@ -344,22 +383,22 @@ def test_southern_places_look_south(sw) -> None:
 def test_unmatched_places_treated_as_placeless(sw) -> None:
     """A typo ("Otawa") must not block storm lines forever: no place raised,
     none resolved, so the channel is placeless (always dark, no clouds)."""
-    sw._registry["auroraAnnouncePlaces"] = ["Otawa"]
-    sw._places = {"Otawa": None}
+    sw.registry["auroraAnnouncePlaces"] = ["Otawa"]
+    sw.places = {"Otawa": None}
     _pass(sw, NOW)
     (sent,) = _pass(sw, NOW + timedelta(minutes=5), wind=-14.0)  # daytime in Ottawa
     assert sent[1].endswith("Look north.")
-    assert not sw._clouds.called
-    sw._sw_channel_places("#a")
+    assert not sw.clouds.called
+    sw.announcer._places("#a")
     assert sw.log.warning.call_count == 1  # warned once, not per pass
 
 
 def test_geocode_outage_holds_storm_line(sw) -> None:
-    sw._registry["auroraAnnouncePlaces"] = ["Ottawa", "Otawa"]
-    sw._places = {"Ottawa": spaceweather.FetchError("down"), "Otawa": None}
+    sw.registry["auroraAnnouncePlaces"] = ["Ottawa", "Otawa"]
+    sw.places = {"Ottawa": spaceweather.FetchError("down"), "Otawa": None}
     _pass(sw, NIGHT)
     assert _pass(sw, NIGHT + timedelta(minutes=5), wind=-14.0) == []  # transient: held
-    sw._places = {"Ottawa": OTTAWA, "Otawa": None}
+    sw.places = {"Ottawa": OTTAWA, "Otawa": None}
     (sent,) = _pass(sw, NIGHT + timedelta(minutes=10), wind=-14.0)
     assert sent[1].endswith("Clouds now: Ottawa 40%.")
 
@@ -367,44 +406,44 @@ def test_geocode_outage_holds_storm_line(sw) -> None:
 def test_partial_cloud_window_is_none(sw) -> None:
     start = NIGHT
     end = NIGHT + timedelta(hours=8)
-    sw._series.return_value = [(start + timedelta(hours=h), 10) for h in range(3)]
-    assert sw._sw_mean_cloud(OTTAWA, start, end, now=NOW) is None  # ends 6 h short
+    sw.series.return_value = [(start + timedelta(hours=h), 10) for h in range(3)]
+    assert sw.announcer._mean_cloud(OTTAWA, start, end, now=NOW) is None  # ends 6 h short
 
 
 def test_cloud_window_ending_within_an_hour_of_series_end_counts(sw) -> None:
     start = NIGHT
-    sw._series.return_value = [(start + timedelta(hours=h), 10) for h in range(8)]
+    sw.series.return_value = [(start + timedelta(hours=h), 10) for h in range(8)]
     # Last row is start+7h; end at start+7h59m is within an hour of it.
     end = start + timedelta(hours=7, minutes=59)
-    assert sw._sw_mean_cloud(OTTAWA, start, end, now=NOW) == 10
-    sw._sw_cache.clear()
-    assert sw._sw_mean_cloud(OTTAWA, start, end + timedelta(minutes=2), now=NOW) is None
+    assert sw.announcer._mean_cloud(OTTAWA, start, end, now=NOW) == 10
+    sw.feeds._cache.clear()
+    assert sw.announcer._mean_cloud(OTTAWA, start, end + timedelta(minutes=2), now=NOW) is None
 
 
 def test_cloud_failure_renders_question_mark(sw, mocker) -> None:
-    sw._series.side_effect = spaceweather.FetchError("x")
+    sw.series.side_effect = spaceweather.FetchError("x")
     _pass(sw, NOW)
     (sent,) = _pass(sw, NIGHT, wind=-14.0)
     assert sent[1].endswith("Clouds now: Ottawa ?.")
 
 
 def test_wind_outage_skips_only_storms(sw) -> None:
-    sw._samples = spaceweather.InvalidPayload("bad")
+    sw.samples = spaceweather.InvalidPayload("bad")
     _pass(sw, NOW)
-    assert sw._sw_state.watches_seeded
-    assert not sw._sw_state.episode_seeded
+    assert sw.state.watches_seeded
+    assert not sw.state.episode_seeded
 
 
 def test_announce_off_fetches_nothing(sw) -> None:
-    sw._registry["auroraAnnounce"] = False
+    sw.registry["auroraAnnounce"] = False
     _pass(sw, NIGHT, alerts=[G3_OCT12], wind=-14.0)
-    assert not sw._fetch.called
-    assert not sw._sw_state.watches_seeded
-    assert not sw._sw_state.episode_seeded
+    assert not sw.fetch.called
+    assert not sw.state.watches_seeded
+    assert not sw.state.episode_seeded
 
 
 def test_no_places_announces_at_once_without_clouds(sw) -> None:
-    sw._registry["auroraAnnouncePlaces"] = []
+    sw.registry["auroraAnnouncePlaces"] = []
     _pass(sw, NOW)
     sent = _pass(sw, NOW + timedelta(minutes=5), alerts=[G3_OCT12], wind=-14.0)  # daytime
     assert sent == [
@@ -415,19 +454,21 @@ def test_no_places_announces_at_once_without_clouds(sw) -> None:
             "(~40 min to Earth). Look north.",
         ),
     ]
-    assert not sw._clouds.called
+    assert not sw.clouds.called
 
 
-def test_pass_budget_stops_sending(sw) -> None:
-    sw._channels = {"#a", "#b"}
+def test_pass_budget_stops_sending(sw, mocker) -> None:
+    sw.channels = {"#a", "#b"}
     _pass(sw, NIGHT)
-    real_deliver = sw._deliver_spaceweather_line
+    clock = [0.0]
+    mocker.patch("llm.aurora.time.monotonic", side_effect=lambda: clock[0])
+    real_deliver = sw.announcer._send
 
     def slow_deliver(channel, line):
-        sw._mono += sw._SPACEWEATHER_PASS_BUDGET + 1
+        clock[0] += aurora.PASS_BUDGET + 1
         return real_deliver(channel, line)
 
-    sw._deliver_spaceweather_line = slow_deliver
+    sw.announcer._send = slow_deliver
     sent = _pass(sw, NIGHT + timedelta(minutes=5), alerts=[G3_OCT12], wind=-14.0)
     assert [ch for ch, _ in sent] == ["#a"]  # out of budget before #b, and before storms
     sent = _pass(sw, NIGHT + timedelta(minutes=10), wind=-14.0)
@@ -435,14 +476,14 @@ def test_pass_budget_stops_sending(sw) -> None:
 
 
 def test_unexpected_error_is_logged_not_raised(sw) -> None:
-    sw._sw_announce_channels = lambda: (_ for _ in ()).throw(RuntimeError("boom"))
-    _pass(sw, NOW)
+    sw.announcer.announce = lambda _now: (_ for _ in ()).throw(RuntimeError("boom"))
+    sw.announcer.run()
     assert sw.log.error.called
 
 
 def test_deliver_without_irc_returns_false(sw) -> None:
-    sw._irc_for_channel = lambda _ch: None
-    assert sw._deliver_spaceweather_line("#a", "x") is False
+    sw.host._irc_for_channel = lambda _ch: None
+    assert sw.announcer._send("#a", "x") is False
     assert sw.sent == []
 
 
@@ -511,51 +552,9 @@ def test_mean_cloud() -> None:
 # --- scheduling -----------------------------------------------------------------
 
 
-def test_enqueue_dedupes_inflight(spaceweather_plugin, mocker) -> None:
-    mocker.patch("llm.plugin.schedule")
-    spaceweather_plugin._sw_poll_inflight.set()
-    spaceweather_plugin._enqueue_spaceweather_poll()
-    assert not spaceweather_plugin._llm_executor.submit.called
-
-
-def test_enqueue_submits_and_rearms_when_done(spaceweather_plugin, mocker) -> None:
-    sched = mocker.patch("llm.plugin.schedule")
-    p = spaceweather_plugin
-    p._enqueue_spaceweather_poll()
-    name, fn = p._llm_executor.submit.call_args.args
-    assert name == "spaceweather_poll"
-    assert fn == p._run_spaceweather_poll
-    assert p._sw_poll_inflight.is_set()
-    fut = p._llm_executor.submit.return_value
-    for call in fut.add_done_callback.call_args_list:
-        call.args[0](fut)
-    assert not p._sw_poll_inflight.is_set()
-    assert sched.addEvent.call_args.kwargs["name"] == "llm_spaceweather_poll"
-    assert sched.addEvent.call_args.args[1] == 1000.0 + 300
-
-
-def test_enqueue_rearms_after_submit_failure(spaceweather_plugin, mocker) -> None:
-    sched = mocker.patch("llm.plugin.schedule")
-    p = spaceweather_plugin
-    p._llm_executor.submit.side_effect = RuntimeError("pool gone")
-    with pytest.raises(RuntimeError):
-        p._enqueue_spaceweather_poll()
-    assert not p._sw_poll_inflight.is_set()
-    assert sched.addEvent.called
-
-
-def test_closing_executor_noop(spaceweather_plugin, mocker) -> None:
-    sched = mocker.patch("llm.plugin.schedule")
-    p = spaceweather_plugin
-    p._llm_executor.closing = True
-    p._enqueue_spaceweather_poll()
-    p._schedule_spaceweather_poll()
-    assert not p._llm_executor.submit.called
-    assert not sched.addEvent.called
-
-
-def test_teardown_removes_event(plugin_env, mocker) -> None:
+def test_the_plugin_arms_the_announcer_and_tears_it_down(plugin_env, mocker) -> None:
     plugin, _irc, _msg = plugin_env
-    remove = mocker.spy(__import__("llm.plugin", fromlist=["schedule"]).schedule, "removeEvent")
+    assert plugin._storms.poller.event_name == "llm_spaceweather_poll"
+    remove = mocker.spy(__import__("llm.polling", fromlist=["schedule"]).schedule, "removeEvent")
     plugin.die()
     assert any(c.args == ("llm_spaceweather_poll",) for c in remove.call_args_list)

@@ -62,6 +62,9 @@ For `plugins/llm/src/llm/`:
 - `apikeys.py`: provider-scoped key resolution (model → provider → environment variable) and the `SecretFilter` that scrubs key values out of every log handler
 - `agenda.py`: the agenda — when reminders and scheduled LLM tasks fire: the one-minute cadence floor, next-fire anchoring, per-kind chain caps, the row-is-the-cancel-truth check, restart recovery, and the next due time the plugin's single wakeup timer is armed for; free of Limnoria imports, tested against real SQLite and a fake clock
 - `statuspage.py`: Atlassian Statuspage v2 model — fetch, strict parse, incident classification, sanitisation, line rendering; deliberately free of Limnoria and `service` imports
+- `spaceweather.py` and `aurora.py`: the first parses NOAA feeds and does the astronomy, free of Limnoria; the second holds the cached feeds, the `aurora` tool and the storm announcer
+- `weather.py` and `weather_tools.py`: the forecast and aviation model, and the two tools built on it
+- `polling.py`: `Poller`, the self-re-arming background poll that the status page and the storm announcer run on
 - `redirects.py`: the one urllib opener that refuses redirects; every outbound fetch that carries a key or a checked URL uses it
 - `tracing.py`: per-request trace ids (`request_id` ContextVar, `generate_request_id`, and `TraceFilter`, which prefixes log lines with the id)
 - `verse/`: the verse subsystem (SQLite world store, avatars, aging, compaction, validation); the two-step `@versepurge` lives in `plugin.py`

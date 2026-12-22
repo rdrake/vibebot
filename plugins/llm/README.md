@@ -30,7 +30,10 @@ src/llm/
 ├── meme_topics.py      # Topic tags for meme templates
 ├── ircquery.py         # LIST / NAMES / WHOIS reply correlation
 ├── github.py           # Reads GitHub links through GitHub's public API
-├── spaceweather.py     # Aurora and space-weather model
+├── spaceweather.py     # Space-weather feeds, parsing and astronomy
+├── aurora.py           # The aurora tool and the storm announcer
+├── weather_tools.py    # The weather and aviation_weather tools
+├── polling.py          # Named timers and the background poller
 ├── typing_holds.py     # One shared +typing indicator per target
 ├── usertz.py           # Per-user time zones
 ├── tracing.py          # Request-id ContextVar and the log filter that prefixes it
