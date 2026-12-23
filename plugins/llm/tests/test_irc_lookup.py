@@ -400,3 +400,16 @@ def test_a_line_the_server_refused_to_a_channel_is_logged(plugin_env) -> None:
 
     warning = plugin.log.warning.call_args
     assert warning.args[1:] == ("#afternet", "Cannot send to channel")
+
+
+def test_a_multiline_reply_the_server_refused_is_logged(plugin_env) -> None:
+    """A refused batch counted as sent, so without this nothing shows the loss."""
+    plugin, irc, _msg = plugin_env
+
+    plugin.doFail(
+        irc,
+        ircmsgs.IrcMsg(command="FAIL", args=("BATCH", "MULTILINE_INVALID", "A line was invalid")),
+    )
+
+    warning = plugin.log.warning.call_args
+    assert warning.args[1:] == ("MULTILINE_INVALID: A line was invalid",)

@@ -326,6 +326,20 @@ class LLM(VerseCommands, PersonalCommands, ServerReplies, callbacks.Plugin):
 
         return msg
 
+    def outFilter(self, irc: callbacks.Irc, msg: IrcMsg) -> IrcMsg:  # noqa: N802
+        """Take Limnoria's label off the lines inside a batch.
+
+        Limnoria labels every line it sends once ``labeled-response`` is on.
+        Inside a multiline batch only ``batch`` and ``draft/multiline-concat``
+        are allowed, and Nefarious rejects the whole batch over a label, so
+        every reply of two or three lines vanished. The opening BATCH keeps
+        its label, which is the one the server answers.
+        """
+        if "batch" in msg.server_tags and "label" in msg.server_tags:
+            tags = {name: value for name, value in msg.server_tags.items() if name != "label"}
+            return ircmsgs.IrcMsg(msg=msg, server_tags=tags)
+        return msg
+
     def doPrivmsg(self, irc: callbacks.Irc, msg: IrcMsg) -> None:  # noqa: N802
         """Route addressed text to the assistant; observe channel chatter for context.
 

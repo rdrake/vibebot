@@ -43,6 +43,9 @@ class ServerReplies:
         Nefarious names the key in the context for some METADATA codes and not
         others (VALUE_INVALID, RATE_LIMITED), and only the avatar is ever asked
         for, so any METADATA failure answers it.
+
+        A refused BATCH is a reply of ours that nobody saw: it counted as sent
+        when it was queued, so say so where replies are traced.
         """
         if len(msg.args) <= 2:
             return
@@ -51,6 +54,8 @@ class ServerReplies:
             self.file_host.on_fail(irc, error)
         elif msg.args[0] == "METADATA":
             self._bot_avatar.on_fail(irc, error)
+        elif msg.args[0] == "BATCH":
+            self.log.warning("server refused a multiline reply, not delivered: %s", error)
 
     def do761(self, irc: callbacks.Irc, msg: IrcMsg) -> None:  # noqa: N802
         """RPL_KEYVALUE."""

@@ -662,6 +662,32 @@ class TestSendLongReplyMultiline:
         assert batch[0].server_tags == {"+reply": "abc123", "+draft/reply": "abc123"}
         assert all(set(m.server_tags) <= {"batch", "draft/multiline-concat"} for m in batch[1:])
 
+    def test_lines_in_a_batch_leave_without_limnorias_label(self, env, mocker: MockerFixture):
+        """Nefarious refuses a whole batch if a line inside carries any tag but
+        ``batch`` and ``draft/multiline-concat``. Limnoria labels every line on
+        its way out, so check what its own ``takeMsg`` hands the driver."""
+        import supybot.conf as conf
+        import supybot.irclib as irclib
+        import supybot.world as world
+
+        plugin, mock_irc, mock_msg = env
+        plugin.delivery.long_reply(mock_irc, mock_msg, "one\ntwo")
+        mocker.patch.object(world, "testing", False)  # Limnoria adds no labels in tests
+        mocker.patch.object(world, "ircs", [])
+        conf.registerNetwork("batchtest")
+        irc = irclib.Irc("batchtest")
+        irc.state.capabilities_ack = {"batch", "echo-message", "labeled-response"}
+        irc.queue.reset()
+        irc.fastqueue.reset()
+        irc.callbacks = [plugin]
+        irc.queueBatch(self._batch(mock_irc))
+
+        opener, *lines, _end = [irc.takeMsg() for _ in range(4)]
+
+        assert "label" in opener.server_tags
+        assert [m.args[1] for m in lines] == ["one", "two"]
+        assert [set(m.server_tags) for m in lines] == [{"batch"}, {"batch"}]
+
     def test_three_lines_still_batch(self, env):
         """Replies up to 3 IRC lines go inline: exactly three is a batch."""
         plugin, mock_irc, mock_msg = env
