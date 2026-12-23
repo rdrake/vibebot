@@ -12,8 +12,10 @@ instructions stored for anyone but the asker are left out.
 from __future__ import annotations
 
 import logging
+import re
 import time
 from contextlib import AbstractContextManager
+from dataclasses import replace
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, Protocol
 
@@ -67,8 +69,12 @@ _PERSONAL_TOOLS = frozenset(
         "list_pending_tasks",
         "cancel_pending_task",
         "get_usage",
+        # The bridge reaches Limnoria's own notes and messages for a person.
+        "run_limnoria_command",
     }
 )
+_PERSONA_RE = re.compile(r"^Persona: .*$", re.MULTILINE)
+_WITHHELD = "withheld in a channel. The owner can ask by PM."
 
 
 class Host(Protocol):
@@ -97,7 +103,8 @@ class Inspector:
         host = self._host
         place, question = caller.reply_target, text.strip()
         first, _sep, rest = question.partition(" ")
-        if ircutils.isChannel(first):
+        # Not isChannel alone, which also takes a lone "&" or "!why" for one.
+        if first.startswith("#") and ircutils.isChannel(first):
             if caller.channel and not ircutils.strEqual(first, caller.channel):
                 # Its answer would carry one channel's talk into another.
                 host.delivery.error(
@@ -118,8 +125,8 @@ class Inspector:
         self, irc: callbacks.Irc, msg: IrcMsg, caller: Caller, place: str, question: str
     ) -> None:
         host, service = self._host, self._host.llm_service
-        # The model that serves the place asked about: its record goes to the
-        # provider that already has it.
+        # The chat model of the place asked about, as the operator chose it.
+        # Story turns and refusal re-runs may have used another provider.
         model = host.registryValue("assistantModel", place)
         key_error = service._missing_key_error(model)
         if key_error:
@@ -148,6 +155,9 @@ class Inspector:
             except Exception as e:
                 failure, error = e, service._handle_llm_error(e, "inspection")
             answer = service.sanitize_output(service._sanitize(reply.text)).strip()
+            if reply.finish_reason == "refusal":
+                # Likely when the reply asked about was itself refused.
+                answer, error = "", _("The model refused to look at that record.")
             if not answer and not error:
                 error = _("The model returned an empty response. Please try again.")
             delivered = False
@@ -229,9 +239,14 @@ class Inspector:
         """The plugin's registry, as it applies in ``place``. No key is in it:
         those come from the environment (``apikeys.py``)."""
         channel = place if ircutils.isChannel(place) else None
-        # From each setting's full name: the keys of _children are lowercased.
-        names = sorted(child._name.rpartition(".")[2] for child in config.LLM._children.values())
-        lines = [f"{name} = {self._host.registryValue(name, channel)!r}" for name in names]
+        # Not registryValue: given a channel, it raises for a global setting.
+        # check=False reads those as they are. Named from _name because the
+        # keys of _children are lowercased.
+        lines = sorted(
+            f"{setting._name.rpartition('.')[2]} = "
+            f"{setting.getSpecific(channel=channel, check=False)()!r}"
+            for setting in config.LLM._children.values()
+        )
         return "== SETTINGS IN FORCE NOW ==\n" + "\n".join(lines)
 
 
@@ -254,7 +269,16 @@ def _render_turn(
 
     def block(message: TracedMessage) -> str:
         label = f"result of {message.tool}" if message.tool else message.role
-        return f"[{label}] {once(_withheld(message) if withhold else message.text)}"
+        message = _withheld(message) if withhold else message
+        calls = "".join(f"\n[calls {name} with {arguments}]" for name, arguments in message.calls)
+        return f"[{label}] {once(message.text)}{calls}"
+
+    def step(message: TracedMessage) -> str:
+        if withhold and message.role == "assistant" and message.text:
+            # A draft or an aside may repeat what the person's data says, and
+            # unlike the reply it was never public.
+            message = replace(message, text=f"[text that was not sent: {_WITHHELD}]")
+        return block(message)
 
     latest = " (the latest)" if number == 1 else ""
     parts = [
@@ -274,22 +298,33 @@ def _render_turn(
             *(block(message) for message in attempt.given),
             f"-- tools on offer --\n{once(tools) or 'none'}",
             "-- what happened next --",
-            *(block(message) for message in attempt.steps),
+            *(step(message) for message in attempt.steps),
             *(f"[bot code] {note}" for note in attempt.notes),
         ]
         attempt = attempt.rerun
-    parts.append(f"-- the outcome --\nReply: {turn.reply or '(no text)'}\nCost: ${turn.cost:.4f}")
+    parts.append(f"-- the outcome --\nThe model's final text: {turn.reply or '(none)'}")
+    if turn.sent is not None:
+        # In brackets: a note of what the turn did, such as a reaction.
+        parts.append(f"What went to IRC: {turn.sent or 'nothing; the bot code dropped it'}")
+    parts.append(f"Cost: ${turn.cost:.4f}")
     if turn.error:
         parts.append(f"Error: {turn.error}")
     return "\n".join(parts)
 
 
-def _withheld(message: TracedMessage) -> str:
-    """The message, or a note in its place when it holds someone's stored data."""
+def _withheld(message: TracedMessage) -> TracedMessage:
+    """The message with someone's stored data taken out of it."""
     what = next(
         (what for marker, what in _PERSONAL_BLOCKS.items() if marker in message.text),
         "this person's own data" if message.tool in _PERSONAL_TOOLS else "",
     )
-    if not what:
-        return message.text
-    return f"[{what}: used for this reply, but withheld in a channel. The owner can ask by PM.]"
+    if what:
+        return replace(message, text=f"[{what}: used for this reply, but {_WITHHELD}]")
+    text = message.text
+    if message.role == "system":
+        text = _PERSONA_RE.sub(f"Persona: [{_WITHHELD}]", text)
+    calls = tuple(
+        (name, f"[{_WITHHELD}]" if name in _PERSONAL_TOOLS else arguments)
+        for name, arguments in message.calls
+    )
+    return replace(message, text=text, calls=calls)

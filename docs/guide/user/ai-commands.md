@@ -195,9 +195,9 @@ Ask the bot why it said what it said. It steps out of character and answers from
 For each reply it has the prompt, the history, the memories, the tools on offer, every tool call with its result, and what the bot's own code changed, such as a draft it rejected. It also has its settings as they are now. It has no record of the model's private reasoning, so it should tell you when an answer is a guess.
 
 - By private message, `@inspect #tv why that answer?` asks about another channel. In a channel you can only ask about that channel.
-- In a channel, the bot withholds other people's stored facts and instructions. Ask by private message to see them.
+- In a channel, the bot withholds what is stored about other people: their facts, instruction and avatar persona, and any draft that was not sent. Ask by private message to see them.
 - Nobody else's private messages can be inspected.
-- The record lives in memory. A restart clears it, and so does `@forget` in that channel.
+- The record lives in memory. A restart clears it, and so does `@forget` in that channel. Deleting a memory does not: a reply that used it stays on record until one of those, or five newer replies.
 - Each `@inspect` is one call to the channel's `assistantModel`, with a long prompt. It appears in `@usage`.
 
 ## `channels`

@@ -62,6 +62,7 @@ from .reply_guards import (
     trim_history_window,
     unminted_image_urls,
 )
+from .tracing import request_id
 from .turn_trace import TurnTrace, as_text, describe_choice
 
 if TYPE_CHECKING:
@@ -556,10 +557,11 @@ class AssistantTurn:
             steps=as_text(self._messages[self._given :]),
             tools=tuple((tool["name"], tool.get("description", "")) for tool in tools),
             notes=tuple(self._notes),
-            reply=result.content or result.last_tool_message,
+            reply=result.content,
             error=result.error or "",
             cost=result.cost,
             rerun=self._rerun.trace(result) if self._rerun else None,
+            request_id=request_id.get(),
         )
 
     def _loop(self) -> AssistantResult:

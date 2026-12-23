@@ -11,7 +11,7 @@ from __future__ import annotations
 import collections
 import json
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 import supybot.ircutils as ircutils
@@ -28,11 +28,13 @@ _SYSTEM_CHARS = 40_000
 
 @dataclass(frozen=True)
 class TracedMessage:
-    """One message of a turn, as text. ``tool`` names the tool a result is from."""
+    """One message of a turn, as text. ``tool`` names the tool a result is from,
+    and ``calls`` holds the (name, arguments) of the tools the model called."""
 
     role: str
     text: str
     tool: str = ""
+    calls: tuple[tuple[str, str], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -60,6 +62,11 @@ class TurnTrace:
     cost: float
     # The second attempt, when the first model refused and another took over.
     rerun: TurnTrace | None = None
+    # The request's trace id, which `sent` finds the turn by.
+    request_id: str = ""
+    # What went to IRC, when that is known: the reply path may drop or replace
+    # the model's text. "" is nothing at all.
+    sent: str | None = None
 
 
 def clip(text: str, limit: int) -> str:
@@ -84,13 +91,14 @@ def as_text(messages: list[dict[str, Any]]) -> tuple[TracedMessage, ...]:
     for message in messages:
         role = str(message.get("role", ""))
         text = _text_of(message.get("content"))
+        calls = []
         for call in message.get("tool_calls") or []:
             function = call["function"]
             tool_names[call["id"]] = function["name"]
-            text += f"\n[calls {function['name']} with {function['arguments']}]"
+            calls.append((function["name"], clip(function["arguments"], _MESSAGE_CHARS)))
         limit = _SYSTEM_CHARS if role == "system" else _MESSAGE_CHARS
         tool = tool_names.get(message.get("tool_call_id", ""), "")
-        traced.append(TracedMessage(role, clip(text.strip(), limit), tool))
+        traced.append(TracedMessage(role, clip(text.strip(), limit), tool, tuple(calls)))
     return tuple(traced)
 
 
@@ -122,6 +130,14 @@ class TurnTraces:
             self._places.move_to_end(where)
             while len(self._places) > PLACES_CAP:
                 self._places.popitem(last=False)
+
+    def sent(self, network: str, place: str, request_id: str, text: str) -> None:
+        """Add what a finished turn put on IRC; ``""`` for nothing."""
+        with self._lock:
+            turns = self._places.get(self._place(network, place), collections.deque())
+            for index, turn in enumerate(turns):
+                if request_id and turn.request_id == request_id:
+                    turns[index] = replace(turn, sent=text)
 
     def recent(self, network: str, place: str) -> list[TurnTrace]:
         """The turns kept for ``place``, newest first."""

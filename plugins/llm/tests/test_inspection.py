@@ -13,15 +13,24 @@ Everything runs for real but the provider and the IRC connection.
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import replace
 from typing import Any
 
 import pytest
-from llm import provider
+from llm import config, provider
 from llm.identity import Caller, Identity
 from llm.persistence import LLMDatabase
 from llm.service import LLMService
+from llm.tracing import request_id
 from llm.turn import REFUSAL_FALLBACK_MODEL
-from llm.turn_trace import PLACES_CAP, TURNS_PER_PLACE, TurnTrace, TurnTraces, as_text
+from llm.turn_trace import (
+    PLACES_CAP,
+    TURNS_PER_PLACE,
+    TracedMessage,
+    TurnTrace,
+    TurnTraces,
+    as_text,
+)
 
 from .conftest import (
     make_caller,
@@ -115,10 +124,11 @@ class TestTheRecord:
         assert "Be grumpy about football." in record
         assert "answer like a pirate" in record
         assert "Asked: is the match on" in record
-        assert "Reply: Arr, it be rained off." in record
+        assert "final text: Arr, it be rained off." in record
         assert f"Model: {HAIKU}" in record
         assert "search_web: " in record
-        assert "contextTimeoutMinutes = 30" in record
+        assert "\ncontextTimeoutMinutes = " in record
+        assert "\naskRateLimitCount = 15\n" in record
         assert record.endswith("The owner asks: why the pirate voice?")
         assert bot.lines[-1] == EXPLANATION
 
@@ -144,7 +154,7 @@ class TestTheRecord:
         assert "[bot code] A draft was rejected" in record
         assert "model echoed the prompt verbatim" in record
         assert "[assistant] Finish the story." in record
-        assert "Reply: The end." in record
+        assert "final text: The end." in record
 
     def test_it_says_when_the_wording_forced_a_search(self, bot: Bot) -> None:
         bot.speak_as("rich", account="rich", channel="#test")
@@ -161,7 +171,7 @@ class TestTheRecord:
         assert f"Model: {HAIKU}" in record
         assert f"Model: {REFUSAL_FALLBACK_MODEL}" in record
         assert "The reply is from that second attempt." in record
-        assert "Reply: Knock." in record
+        assert "final text: Knock." in record
 
     def test_newest_comes_first_and_a_shared_prompt_is_printed_once(self, bot: Bot) -> None:
         bot.speak_as("rich", account="rich", channel="#test")
@@ -170,7 +180,9 @@ class TestTheRecord:
 
         record = bot.inspect()
 
-        assert record.index("Reply: Second answer.") < record.index("Reply: First answer.")
+        assert record.index("final text: Second answer.") < record.index(
+            "final text: First answer."
+        )
         assert record.count("OUTPUT FORMAT") == 1
         assert "[system] [word for word as printed under reply 1]" in record
 
@@ -203,8 +215,33 @@ class TestTheRecord:
             entry_route="scheduled_llm_task",
         )
         record = bot.inspect()
-        assert "Reply: Hi." in record
+        assert "final text: Hi." in record
         assert "watch it" not in record
+
+    def test_a_channels_own_setting_is_the_one_shown(self, bot: Bot) -> None:
+        """Read from Limnoria's real registry, where most settings differ by
+        channel and a global one refuses to be asked for by channel."""
+        setting = config.LLM.contextTimeoutMinutes
+        setting.get("#test").setValue(77)
+        try:
+            bot.speak_as("rich", account="rich", channel="#test")
+            assert "contextTimeoutMinutes = 77" in bot.inspect()
+            bot.speak_as("rich", account="rich", channel="#other")
+            assert "contextTimeoutMinutes = 5" in bot.inspect()
+        finally:
+            setting.unregister("#test")
+
+    def test_text_the_bot_dropped_is_not_called_the_reply(self, bot: Bot) -> None:
+        bot.speak_as("rich", account="rich", channel="#test")
+        bot.ask("react to that", "[reacted 👍 to bob's message]")
+        record = bot.inspect()
+        assert "final text: [reacted 👍" in record
+        assert "What went to IRC: nothing" in record
+
+    def test_text_that_was_sent_is(self, bot: Bot) -> None:
+        bot.speak_as("rich", account="rich", channel="#test")
+        bot.ask("hello", "Hi.")
+        assert "What went to IRC: Hi." in bot.inspect()
 
 
 class TestPrivacy:
@@ -214,20 +251,67 @@ class TestPrivacy:
         bot.speak_as("bob", account="bob", channel="#test")
         bot.plugin.db.save_memory("bob", "allergic to walnuts", "#test")
         bot.plugin.db.save_instruction("bob", "call me captain")
-        bot.ask(
-            "what do you know",
-            make_completion_response("", tool_calls=[make_tool_call("list_memories")]),
-            "Plenty.",
-        )
+        bot.ask("what do you know", "Plenty.")
         bot.speak_as("rich", account="rich", channel="#test")
         return bot
 
     def test_someone_elses_facts_are_withheld_in_a_channel(self, bob_asked: Bot) -> None:
         record = bob_asked.inspect("why did you tell bob that?")
-        assert "Reply: Plenty." in record
+        assert "final text: Plenty." in record
         assert "walnuts" not in record
         assert "captain" not in record
         assert record.count("withheld in a channel") >= 2
+
+    @pytest.fixture
+    def bob_scheduled(self, bot: Bot) -> Bot:
+        """Bob's scheduled task tidied Bob's facts, thinking aloud."""
+        bot.plugin.db.save_memory("bob", "allergic to walnuts", "#test")
+        bot.replies = [
+            make_completion_response("", tool_calls=[make_tool_call("list_memories")]),
+            make_completion_response(
+                "Those walnuts again.",
+                tool_calls=[make_tool_call("save_memory", {"fact": "hates walnuts"})],
+            ),
+            "Tidied.",
+        ]
+        bot.speak_as("bob", account="bob", channel="#test")
+        token = request_id.set("fire")
+        bot.plugin.unattended.run(
+            irc=bot.irc,
+            msg=bot.msg,
+            prompt="tidy up",
+            caller=Caller(Identity("bob", "bob"), "#test"),
+            bot_nick="testbot",
+            entry_route="scheduled_llm_task",
+        )
+        request_id.reset(token)
+        return bot
+
+    def test_nor_do_tool_calls_results_or_drafts_give_them_away(self, bob_scheduled: Bot) -> None:
+        bob_scheduled.speak_as("rich", account="rich", channel="#test")
+        record = bob_scheduled.inspect()
+        assert "[result of list_memories] [this person's own data" in record
+        assert "[calls save_memory with [withheld" in record
+        assert "final text: Tidied." in record
+        assert "walnuts" not in record
+
+    def test_the_person_themselves_sees_all_of_it(self, bob_scheduled: Bot) -> None:
+        record = bob_scheduled.inspect()
+        assert '"allergic to walnuts"' in record
+        assert "Those walnuts again." in record
+        assert "hates walnuts" in record
+
+    def test_an_avatars_persona_is_withheld(self, bot: Bot, turn) -> None:
+        prompt = "You are Archie.\nPersona: secretly a spy\nThe scene is a pub."
+        bot.plugin.llm_service.traces.keep(
+            "afternet",
+            "#test",
+            replace(turn(key="bob"), given=(TracedMessage("system", prompt),)),
+        )
+        bot.speak_as("rich", account="rich", channel="#test")
+        record = bot.inspect()
+        assert "spy" not in record
+        assert "The scene is a pub." in record
 
     def test_by_pm_the_owner_sees_them(self, bob_asked: Bot) -> None:
         bob_asked.speak_as("rich", account="rich", channel=None)
@@ -271,8 +355,8 @@ class TestPrivacy:
         bob_asked.speak_as("rich", account="rich", channel=None)
         bob_asked.plugin.forget(bob_asked.irc, bob_asked.msg, ["#test"])
         record = bob_asked.inspect("#test")
-        assert "Reply: Hi." not in record
-        assert "Reply: Plenty." in record
+        assert "final text: Hi." not in record
+        assert "final text: Plenty." in record
 
 
 class TestTheAnswer:
@@ -290,7 +374,11 @@ class TestTheAnswer:
 
     @pytest.mark.parametrize(
         ("reply", "status"),
-        [(provider.RequestTimeoutError("slow"), "timeout"), ("", "error")],
+        [
+            (provider.RequestTimeoutError("slow"), "timeout"),
+            ("", "error"),
+            (make_completion_response("", finish_reason="refusal"), "error"),
+        ],
     )
     def test_a_failure_is_reported_and_booked(self, bot: Bot, reply: Any, status: str) -> None:
         bot.speak_as("rich", account="rich", channel="#test")
