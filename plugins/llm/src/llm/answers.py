@@ -28,6 +28,7 @@ from .profile import PROFILE_CHAT, PROFILE_DRAW, PROFILE_VERSE, PROFILES
 from .prompts import SUBJECT_DOSSIER_BLOCK_FOOTER, SUBJECT_DOSSIER_BLOCK_HEADER
 from .reply_guards import REMINDER_MUTATION_CONTEXT_NOTES
 from .subject_research import research_subjects
+from .tracing import request_id
 from .turn import SILENT_TOOLS, AssistantRequestContext, AssistantResult
 from .verse.avatar import is_ooc, make_verse_denial_handlers, strip_ooc
 
@@ -504,6 +505,12 @@ class Answers:
         try:
             response, delivered = self._send(irc, msg, result, caller, response)
         finally:
+            self._host.llm_service.traces.sent(
+                network_of(irc),
+                caller.reply_target,
+                request_id.get(),
+                response if delivered else "",
+            )
             # A send that raises was still billed.
             self._host.turn_log.record(
                 caller,

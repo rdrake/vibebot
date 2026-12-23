@@ -118,8 +118,10 @@ fires, recurring tasks at 5. See [reminders](../user/reminders.md).
 |---------|-----------|-------------|
 | `@usage` | `[<nick> \| #channel]` | Show API usage statistics. A nick queried in a channel is scoped to that channel, account-wide by PM. The global overview by PM is admin-only. |
 | `@model` | `[<channel>]` | Which model answered the bot's last reply in the channel, and how long ago, next to the chat model the channel is set to use. Forgotten on restart. |
+| `@inspect` | `[<#channel>] [<question>]` | The bot steps out of character and explains one of its last five replies from a record of the prompt, settings, history and tool calls behind it. With no question it explains the latest. Name another channel only by PM. Owner only. |
 
 ```
+@inspect why did you search for that?
 @usage
 @usage someone
 @usage #channel

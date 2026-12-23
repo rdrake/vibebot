@@ -49,6 +49,7 @@ export XAI_API_KEY=...
 | `@meme <template or idea>` | Make a template meme (authenticated account required) |
 | `@tz [zone \| clear]` | Set or clear your time zone |
 | `@model [channel]` | Show which model answered the bot's last reply |
+| `@inspect [question]` | Ask the bot why it answered as it did (owner only) |
 | `@channels [--min n] [glob]` | List the network's busiest public channels |
 | `@names [channel]` | List who is in a channel |
 

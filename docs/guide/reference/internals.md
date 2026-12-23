@@ -15,6 +15,7 @@ tools.
 | Memory | `@forget`, `@memories`, `@instruct` | Volatile context, durable facts, persistent instructions. |
 | Reminders | `@remind`, `@tz` | Natural-language reminders with recurring support, read in your time zone. |
 | Accounting | `@usage` | Per-account and per-channel API usage. |
+| Inspection | `@inspect` | Why the bot answered as it did, from a record of the reply. Owner only. |
 | IRC lookups | `@channels`, `@names`, `@model` | Live channel list and member list, plus which model answered the last reply. |
 | Verse (user) | `@verseopt`, `@rp`, `@verse`, `@look`, `@who`, `@avatar` | Opt in, roleplay, inspect the scene, set a persona. |
 | Verse (editor) | `@canon`, `@versedit` | Curate durable canon. Requires `llm.verse.edit`. |
@@ -45,7 +46,7 @@ Limnoria capabilities gate the AI and verse commands: `llm.ask` (`@ask`,
 `@remind` also needs `llm.ask`, since it manages persisted reminders and
 scheduled tasks. `@memories`, `@instruct`, `@tz`, `@usage`, `@avatar`,
 `@channels`, `@names`, and `@model` carry no capability of their own. The paths that reach past your own data check
-inline instead: `owner` for `@memories <nick>`, `@memories cleanup <nick>` and `@remind admin`,
+inline instead: `owner` for `@inspect`, `@memories <nick>`, `@memories cleanup <nick>` and `@remind admin`,
 `admin` for a bare `@usage` by PM. Owner and admin accounts bypass rate limits.
 
 ## How a question becomes an answer

@@ -9,6 +9,7 @@ import supybot.ircutils as ircutils
 from supybot.commands import optional, wrap
 from supybot.i18n import PluginInternationalization
 
+from .irc_lookup import network_of
 from .usertz import SOURCE_SET, UserTz, parse_zone
 
 if TYPE_CHECKING:
@@ -73,6 +74,8 @@ class PersonalCommands:
         if channel is None:
             channel = origin
         self.context.clear(caller.identity.key, channel)
+        traces, network = self.llm_service.traces, network_of(irc)
+        traces.forget(network, channel, key=caller.identity.key)
         # The channel-wide clear wipes the shared recent-history for EVERYONE in
         # the channel, so only allow it from within that same channel. Otherwise
         # any user could wipe an arbitrary channel's context from PM on demand
@@ -82,6 +85,7 @@ class PersonalCommands:
             # Stale bot text in the shared context poisons everyone's
             # follow-ups, and the shared window repopulates as people talk.
             self.context.clear_channel(channel)
+            traces.forget(network, channel)
         irc.reply(_("Context cleared."), prefixNick=False)
 
     forget = wrap(forget, [("checkCapability", "llm.ask"), optional("channel")])

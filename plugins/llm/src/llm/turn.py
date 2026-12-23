@@ -16,6 +16,7 @@ import functools
 import json
 import logging
 import re
+import time
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple
 from urllib.parse import urlparse
@@ -61,6 +62,8 @@ from .reply_guards import (
     trim_history_window,
     unminted_image_urls,
 )
+from .tracing import request_id
+from .turn_trace import TurnTrace, as_text, describe_choice
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -502,6 +505,13 @@ class AssistantTurn:
         self._image_retries = 0
         self._force_image = False
 
+        # For the record @inspect reads: how many of the messages came before
+        # the model's first word, what this code did to the turn, and the
+        # second attempt if there was one.
+        self._given = 0
+        self._notes: list[str] = []
+        self._rerun: AssistantTurn | None = None
+
     def run(self) -> AssistantResult:
         request, service = self._request, self._service
         self._log.info(
@@ -531,14 +541,43 @@ class AssistantTurn:
         finally:
             stop_typing()
 
+    def trace(self, result: AssistantResult) -> TurnTrace:
+        """The finished turn as ``@inspect`` reads it back."""
+        request = self._request
+        tools = [tool["function"] for tool in self._tools]
+        return TurnTrace(
+            at=time.time(),
+            asker=getattr(request.msg, "nick", None) or request.nick,
+            key=request.nick,
+            route=request.entry_route,
+            profile=self._profile.id,
+            model=self._model,
+            prompt=request.prompt,
+            given=as_text(self._messages[: self._given]),
+            steps=as_text(self._messages[self._given :]),
+            tools=tuple((tool["name"], tool.get("description", "")) for tool in tools),
+            notes=tuple(self._notes),
+            reply=result.content,
+            error=result.error or "",
+            cost=result.cost,
+            rerun=self._rerun.trace(result) if self._rerun else None,
+            request_id=request_id.get(),
+        )
+
     def _loop(self) -> AssistantResult:
         key_error = self._choose_models()
         if key_error:
             content = _("Error: %s") % key_error
             return AssistantResult(content=content, spend=Spend.ZERO, error=content)
         self._messages = self._opening_messages()
+        self._given = len(self._messages)
         self._executor = self._offer_tools()
         first_choice = self._first_tool_choice()
+        if first_choice is not None:
+            self._notes.append(
+                f"The wording of the request made the first step call "
+                f"{describe_choice(first_choice)}; the model had no choice."
+            )
 
         for step in range(META_MAX_STEPS):
             reply = self._ask_model(step, first_choice if step == 0 else None)
@@ -616,6 +655,10 @@ class AssistantTurn:
         total = sum(past.dropped.values())
         if not total:
             return
+        self._notes.append(
+            f"{total} of the bot's own past lines were taken out of the history before the "
+            f"model saw it, so it would not copy them ({', '.join(sorted(past.dropped))})."
+        )
         detail = " ".join(f"{key}={past.dropped[key]}" for key in sorted(past.dropped))
         # An f-string on purpose: supybot's logger drops ``%d`` and shifts the
         # remaining arguments left.
@@ -737,6 +780,7 @@ class AssistantTurn:
         if reply.advisor_called:
             self._log.info("assistant consulted advisor %s", self._advisor_model)
             self._advisor_model = ""
+            self._notes.append("The model consulted a stronger advisor model.")
             self._advisor_used = True
         return reply
 
@@ -778,6 +822,7 @@ class AssistantTurn:
                 self._model,
                 self._request.channel,
             )
+            self._notes.append("The reply still only echoed the request, so it was not sent.")
             # Empty, so the caller says "try again" rather than relaying the
             # user's own words back.
             return self._result(
@@ -790,10 +835,12 @@ class AssistantTurn:
                 self._model,
                 self._request.channel,
             )
+            self._notes.append("A leading speaker label with the bot's name was cut off the reply.")
         return self._result(unlabelled)
 
     def _guards_fired(self, guards: tuple[ReplyGuard, ...], content: str) -> bool:
-        return run_reply_guards(
+        before = dict(self._guard_retries)
+        fired = run_reply_guards(
             self._log,
             guards,
             ReplyGuardContext(
@@ -807,6 +854,12 @@ class AssistantTurn:
             model=self._model,
             channel=self._request.channel,
         )
+        self._notes += [
+            f"A draft was rejected and the model told to write it again: {guard.summary}."
+            for key, guard in REPLY_GUARDS.items()
+            if self._guard_retries[key] > before[key]
+        ]
+        return fired
 
     def _check_image_links(self, content: str) -> str | None:
         """Keep out image links this turn did not make. None means ask again.
@@ -841,6 +894,10 @@ class AssistantTurn:
                 self._request.channel,
             )
             self._force_image = True
+            self._notes.append(
+                "A draft linked an image nobody had made, so it was rejected and the next "
+                "step had to call generate_image."
+            )
             self._messages.append({"role": "assistant", "content": content})
             self._messages.append({"role": "user", "content": IMAGE_FABRICATION_RETRY_NUDGE})
             return None
@@ -856,6 +913,7 @@ class AssistantTurn:
                 self._model,
                 self._request.channel,
             )
+            self._notes.append("Links to images nobody had made were cut out of the reply.")
             content = drop_urls(content, unminted)
         elif unminted:
             self._log.warning(
@@ -866,6 +924,10 @@ class AssistantTurn:
                 self._image_tool_called,
                 self._model,
                 self._request.channel,
+            )
+            self._notes.append(
+                "The model's reply linked an image nobody had made, so the bot replaced "
+                "the whole reply with a stock line."
             )
             content = self._image_error or IMAGE_FABRICATION_FALLBACK
 
@@ -881,6 +943,7 @@ class AssistantTurn:
                 self._model,
                 self._request.channel,
             )
+            self._notes.append("Talk of a failed picture was cut; only the finished one was sent.")
         return delivered_only
 
     # -- the model called tools ---------------------------------------------
@@ -969,6 +1032,7 @@ class AssistantTurn:
         called = {call.name for call in reply.tool_calls}
         if outcome.silent and called <= SILENT_TOOLS:
             # The emoji, or the deleted line, is the reply.
+            self._notes.append("The tool was the whole answer, so the turn ended with no text.")
             self._log.info(
                 "assistant_completion: short-circuit after %s, skipping step_%i",
                 self._last_tool,
@@ -979,6 +1043,7 @@ class AssistantTurn:
             # Some succeeding is enough: the user asked for a picture and has
             # one, and a retry the bot made on its own behalf is not news.
             # When every call failed the model gets to say so.
+            self._notes.append("The picture was the whole answer, so the turn ended there.")
             self._log.info(
                 "assistant_completion: short-circuit after generate_image "
                 "(%i/%i calls delivered), skipping step_%i",
@@ -1021,6 +1086,7 @@ class AssistantTurn:
         return result._replace(**overrides)
 
     def _out_of_steps(self) -> AssistantResult:
+        self._notes.append(f"The turn ran out of steps after {META_MAX_STEPS} rounds of tools.")
         content = self._last_text.strip()
         if (
             not content
@@ -1054,7 +1120,12 @@ class AssistantTurn:
         rerun = dataclasses.replace(
             self._request, model_override=self._fallback_model, manage_typing=False
         )
-        result = AssistantTurn(self._service, rerun).run()
+        self._notes.append(
+            f"{self._model} refused, so the request was run again on {self._fallback_model}. "
+            "The reply is from that second attempt."
+        )
+        self._rerun = AssistantTurn(self._service, rerun)
+        result = self._rerun.run()
         self._log.warning(
             "refusal_fallback_served primary=%s fallback=%s trigger=%s",
             self._model,
