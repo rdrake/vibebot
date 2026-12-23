@@ -48,6 +48,7 @@ from .executor import LLMExecutor
 from .file_host import FileHost
 from .file_server import FileServer
 from .identity import Caller, Identity, account_from_server_tags
+from .inspection import Inspector
 from .irc_lookup import network_of
 from .line_ids import LineIds
 from .memories import Memories
@@ -161,6 +162,7 @@ class LLM(VerseCommands, PersonalCommands, ServerReplies, callbacks.Plugin):
         self.turn_log = TurnLog(self)
         self.answers = Answers(self)
         self._usage_report = UsageReport(self)
+        self._inspector = Inspector(self)
         # Reminders and scheduled LLM tasks: the rows are the schedule, and
         # one wakeup timer fires whatever is due (see agenda.py).
         self.clock = client_clock.ClientClock(self)
@@ -976,6 +978,25 @@ class LLM(VerseCommands, PersonalCommands, ServerReplies, callbacks.Plugin):
         )
 
     model = wrap(model, ["channel"])
+
+    def inspect(self, irc: callbacks.Irc, msg: IrcMsg, args: list, text: str | None) -> None:
+        """[<#channel>] [<question>]
+
+        The bot steps out of character and explains itself, from a record of
+        the prompt, settings, history, memories and tool calls behind its last
+        few replies here. With no question it explains the latest reply. Name
+        another channel only in a private message. Owner only.
+
+        Examples:
+          @inspect
+          @inspect why did you search the web for that?
+          @inspect which part of your prompt makes you so terse?
+        """
+        if self._is_old_message(msg):
+            return
+        self._inspector.answer(irc, msg, self._resolve_caller(irc, msg), text or "")
+
+    inspect = wrap(inspect, [("checkCapability", "owner"), optional("text")])
 
     def botavatar(
         self,

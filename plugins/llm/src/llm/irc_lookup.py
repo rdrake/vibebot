@@ -76,7 +76,7 @@ _HISTORY_DESCRIPTION = (
 )
 
 
-def network_of(irc: callbacks.Irc) -> str:
+def network_of(irc: callbacks.Irc | None) -> str:
     return str(getattr(irc, "network", "") or "")
 
 

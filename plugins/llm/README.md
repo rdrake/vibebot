@@ -24,6 +24,7 @@ Boundaries to respect:
 | `@forget`, `@remind` | `llm.ask` | Owner-only subcommands enforced in-body |
 | `@memories`, `@instruct`, `@usage`, `@avatar` | none | Owner-only subcommands enforced in-body |
 | `@tz`, `@model`, `@channels`, `@names` | none | |
+| `@inspect` | `owner` | Reads the records in `turn_trace.py` |
 | `@verseopt`, `@rp`, `@verse`, `@look`, `@who` | `llm.verse` | Verse participation |
 | `@canon`, `@versedit` | `llm.verse.edit` | Canon editing |
 | `@versedump`, `@versepurge`, `@versecompact` | `llm.verse.gm` | GM operations; see `verse/operator.py` |

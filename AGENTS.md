@@ -63,6 +63,8 @@ For `plugins/llm/src/llm/`:
 - `artist.py`: `Artist` — every picture: `@draw` with its rewording loop, meme edits and slots
 - `webroot.py`: `WebRoot` — stores the pages and images the bot links to, locally or on the network's file host; `pages.py` renders the HTML and `pictures.py` handles image bytes
 - `turn.py`: `AssistantTurn` — one assistant turn: the prompt, the tool loop, the reply checks and the ways a turn ends
+- `turn_trace.py`: `TurnTraces` — in memory, what the last few replies in each place were made from
+- `inspection.py`: `Inspector` — `@inspect`, which answers "why did you say that?" from those records
 - `provider.py`: the only code that talks to model providers: stdlib HTTP to Anthropic (`anthropic/`) and xAI (`xai/`), wire formats, prices, error mapping
 - `assistant.py`: tool-using chat profile, tool schemas, and tool wrappers
 - `profile.py`: route profiles (`chat`, `verse`, `draw`, `remind_action`) that decide which tools an entry point advertises

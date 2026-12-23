@@ -24,9 +24,11 @@ from .artist import Artist
 from .context import Role
 from .delivery import irc_has_caps, truncate_to_word_boundary
 from .identity import Caller
+from .irc_lookup import network_of
 from .safe_fetch import validate_external_url
 from .tracing import TraceFilter
 from .turn import AssistantResult, AssistantTurn, TurnRequest
+from .turn_trace import TurnTraces
 from .typing_holds import TypingHolds
 from .webroot import WebRoot
 
@@ -99,6 +101,8 @@ class LLMService:
         self.typing = TypingHolds(self.send_typing_indicator, self.log)
         self.web = WebRoot(plugin_instance, self.log)
         self.artist = Artist(self)
+        # What the latest replies were made from, for @inspect.
+        self.traces = TurnTraces()
         # (model, cache lane) -> monotonic timestamp of the last completion,
         # for the gap_s field on completion_timing. See _cache_gap_seconds.
         self._cache_gap_last: dict[tuple[str, str], float] = {}
@@ -346,6 +350,7 @@ class LLMService:
     # the long-prefix main-reply cache on the same server. See ``_xai_cache_key``.
     _XAI_LANE_BY_OP: dict[str, str] = {
         "ask_helper": "helper",
+        "inspect": "helper",
         "extract_memories": "memory",
         "cleanup_memories": "memory",
         "prompt_rewrite": "rewrite",
@@ -812,4 +817,16 @@ class LLMService:
 
     def assistant_completion(self, prompt: str, **request: Any) -> AssistantResult:
         """Run one tool-calling turn. ``request`` is the rest of :class:`TurnRequest`."""
-        return AssistantTurn(self, TurnRequest(prompt=prompt, **request)).run()
+        turn = AssistantTurn(self, TurnRequest(prompt=prompt, **request))
+        result = turn.run()
+        # A scheduled watch with nothing to report said nothing on IRC, and one
+        # a minute would push out the replies people ask about.
+        if result.content.strip() != "[silent]":
+            try:
+                self.traces.keep(
+                    network_of(request.get("irc")), request["channel"], turn.trace(result)
+                )
+            except Exception:
+                # The record is for later; the reply is for now.
+                self.log.exception("turn trace failed (non-fatal)")
+        return result

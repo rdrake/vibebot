@@ -886,6 +886,7 @@ class TestPluginHelp:
                 "channels",
                 "draw",
                 "forget",
+                "inspect",
                 "instruct",
                 "look",
                 "meme",
