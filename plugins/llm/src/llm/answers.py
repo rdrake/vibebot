@@ -94,6 +94,33 @@ _QUESTION_RE = re.compile(
     re.IGNORECASE,
 )
 
+# Small talk that is shaped like a question: "what's new?", "how's it going
+# today mate?". The whole line has to be small talk, so "what's new in Python"
+# and "how are you supposed to boil an egg" stay real questions.
+_SMALL_TALK_RE = re.compile(
+    r"(?:(?:hi|hey|hello|yo|hiya|oi|so|well|ok|okay|and)[\s,]+)*"
+    r"(?:"
+    r"what(?:'?s| is) (?:new|up|happening|going on|cooking|good|the craic|crackin[g']?)"
+    r"|what(?:'?s| has| have you|'?ve you) been (?:happening|going on|up to)"
+    r"|what (?:are|have) you (?:been )?(?:up to|doing)"
+    r"|(?:any|what)(?:thing)? (?:new|exciting)"
+    r"|how(?:'?s| is) (?:it going|it hanging|things|life|tricks|everything|"
+    r"(?:your|the) (?:day|night|morning|evening|week|weekend)(?: going| been)?)"
+    r"|how(?: are|'?re) (?:you|ya|things|we)(?: (?:doing|going|feeling|keeping))?"
+    r"|how (?:do you|you) (?:do|doing|feeling|feel)"
+    r"|how (?:was|has|have) (?:you|(?:your|the) (?:day|night|week|weekend))(?: been)?"
+    r"|(?:are )?you (?:ok|okay|alright|good|well|there|awake|around|up)"
+    r"|(?:did you )?(?:sleep|slept) well"
+    r"|(?:did you |do you |have you )?miss(?:ed)? me"
+    r")"
+    r"(?:[\s,]+(?:with|for|by) (?:you|ya))?"
+    r"(?:[\s,]+(?:today|tonight|now|lately|recently|these days|this (?:morning|evening|week)|"
+    r"then|here|in here|mate|man|dude|bud|buddy|pal|lad|lads|folks|friend|everyone|all|"
+    r"my friend|old (?:man|friend|chap)|bot))*"
+    r"[\s?!.,]*",
+    re.IGNORECASE,
+)
+
 # Stands in for a story channel's "tell the tallest tales" personality when
 # someone asks about the real world, so "who got rid of school milk" gets
 # Margaret Thatcher and not a legend.
@@ -154,6 +181,11 @@ class Host(Protocol):
 
 def looks_like_question(text: str) -> bool:
     return bool(_QUESTION_RE.search(text or ""))
+
+
+def is_small_talk(text: str) -> bool:
+    """Whether the whole line is small talk. Phones type a curly apostrophe."""
+    return bool(_SMALL_TALK_RE.fullmatch((text or "").strip().replace("\u2019", "'")))
 
 
 def icons_for(result: AssistantResult) -> str:
@@ -273,7 +305,9 @@ class Answers:
         if record := verse.chat_record_handler(caller):
             handlers["verse_record"] = record
         facts = verse.context_for(caller, text, for_chat=True)
-        about_the_real_world = facts is None and looks_like_question(text)
+        about_the_real_world = (
+            facts is None and looks_like_question(text) and not is_small_talk(text)
+        )
         return Plan(
             overlay=FACTUAL_OVERLAY if about_the_real_world else None,
             background=facts or "",
