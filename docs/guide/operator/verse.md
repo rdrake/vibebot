@@ -73,7 +73,7 @@ The table covers *ambient* messages: the bot addressed by nick, or a bare `vibeb
 | Ambient + canon signal, asking to *draw* (`draw`, `sketch`, `paint`, `picture of`) | Canon-grounded chat turn that draws a single image |
 | Ambient + canon signal + avatar, anything else, questions included | Multi-paragraph prose tale in the avatar's voice. No image; like any reply longer than three IRC lines, it arrives as a teaser plus a link |
 | Ambient + canon signal, no avatar | Ordinary chat reply, grounded in the canon facts |
-| Question-shaped message with no canon signal | Straight factual answer. The channel's tall-tale overlay is swapped out so real-world questions get real answers |
+| Question-shaped message with no canon signal | Straight factual answer. The channel's tall-tale overlay is swapped out so real-world questions get real answers. Small talk such as "what's new?" keeps the overlay |
 | No canon signal | Ordinary chat |
 
 ### Sticky roleplay

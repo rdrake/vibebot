@@ -242,7 +242,7 @@ class TestTheRecord:
         bot.plugin.registryValue.side_effect = make_registry_side_effect(settings)
         bot.speak_as("rich", account="rich", channel="#test")
 
-        bot.ask("what's new?", "Nothing new on my end.")
+        bot.ask("what is the capital of France?", "Paris.")
         assert "assistantSystemPrompt was NOT sent for this reply" in bot.inspect()
 
         bot.ask("tell me a joke", "No.")

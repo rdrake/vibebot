@@ -19,7 +19,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 from llm import addressing
-from llm.answers import Plan, looks_like_question
+from llm.answers import FACTUAL_OVERLAY, Plan, is_small_talk, looks_like_question
 from llm.assistant import PENDING_TASK_TOOLS
 from llm.context import Role
 from llm.identity import Caller, Identity
@@ -3654,11 +3654,76 @@ class TestVerseRouting:
         assert f("go mental") is False
         assert f("") is False
 
+    @pytest.mark.parametrize(
+        "line",
+        [
+            "what's new?",
+            "what\u2019s new?",
+            "Whats up",
+            "hey, what's going on tonight?",
+            "how are you?",
+            "how's it going mate?",
+            "how was your day?",
+            "what are you up to?",
+            "what have you been up to lately?",
+            "what's new with you?",
+            "are you ok?",
+            "did you miss me?",
+        ],
+    )
+    def test_a_line_that_is_all_small_talk(self, line):
+        assert is_small_talk(line)
+
+    @pytest.mark.parametrize(
+        "line",
+        [
+            "",
+            "what's new in Python 3.15?",
+            "what's up with the server?",
+            "what's happening in Gaza?",
+            "how are you supposed to boil an egg?",
+            "how's it going to affect house prices?",
+            "how is the weather in Oshawa?",
+            "what are you doing about global warming?",
+            "are you up to date on the election?",
+            "how was the week named?",
+            "what is good cholesterol?",
+            "who got rid of school milk entirely",
+        ],
+    )
+    def test_a_real_question_is_not_small_talk(self, line):
+        assert not is_small_talk(line)
+
+    def test_small_talk_keeps_the_channels_personality(self, plugin_env, mocker):
+        """In a story channel, "what's new?" once got "Nothing new on my end.":
+        the personality had been swapped out as if it asked for a fact."""
+        plugin, mock_irc, mock_msg = plugin_env
+        mocker.patch.object(plugin._verse, "route_for", return_value=None)
+        mocker.patch.object(plugin._verse, "roleplay_active", return_value=False)
+        mocker.patch.object(plugin._verse, "wants_inline_story", return_value=False)
+        mocker.patch.object(plugin._verse, "context_for", return_value=None)
+        mocker.patch.object(plugin._verse, "chat_record_handler", return_value=None)
+        plugin.registryValue = mocker.MagicMock(
+            side_effect=make_registry_side_effect(
+                {"verseEnabled": True, "assistantSystemPrompt": "Tell tall tales."}
+            )
+        )
+        complete = plugin.llm_service.assistant_completion
+        plugin.llm_service.detect_images.return_value = []
+        complete.return_value = assistant_result("The lads stole a bus.")
+        caller = Caller(Identity("alice", "acct"), "#test")
+
+        plugin.answers.ask(mock_irc, mock_msg, "what's new?", caller, entry_route="addressed")
+        assert complete.call_args.kwargs["system_prompt"] == "Tell tall tales."
+
+        plugin.answers.ask(
+            mock_irc, mock_msg, "what's new in Python?", caller, entry_route="addressed"
+        )
+        assert complete.call_args.kwargs["system_prompt"] == FACTUAL_OVERLAY
+
     def test_factual_question_gets_straight_overlay(self, plugin_env, mocker):
         """A real-world question with no canon reference → chat path with the
         factual overlay swapped in for the tall-tale channel overlay."""
-        from llm.answers import FACTUAL_OVERLAY
-
         plugin, mock_irc, mock_msg = plugin_env
         mocker.patch.object(plugin._verse, "route_for", return_value=None)
         mocker.patch.object(plugin._verse, "roleplay_active", return_value=False)
