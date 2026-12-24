@@ -23,6 +23,7 @@ import supybot.ircutils as ircutils
 from supybot.i18n import PluginInternationalization
 
 from . import config, provider
+from .answers import FACTUAL_OVERLAY
 from .irc_lookup import network_of
 from .prompts import INSPECT_SYSTEM_PROMPT, PROMPTS
 from .turn_trace import TracedMessage, TurnTrace, clip
@@ -224,11 +225,13 @@ class Inspector:
                 "The framework prompt of an ordinary chat reply, which assistantSystemPrompt "
                 f"above is appended to:\n{PROMPTS['chat'].format(bot_nick=irc.nick)}"
             )
+        personality = self._host.registryValue("assistantSystemPrompt", place)
+        personality = personality.replace("{bot_nick}", irc.nick)
         shown: dict[str, int] = {}
         length = 0
         for number, turn in enumerate(turns, start=1):
             withhold = caller.channel is not None and turn.key != caller.identity.key
-            text = _render_turn(number, turn, now, shown, withhold=withhold)
+            text = _render_turn(number, turn, now, shown, personality, withhold=withhold)
             length += len(text)
             if number > 1 and length > _RECORD_CHARS:
                 break
@@ -254,8 +257,34 @@ def _clock(at: float) -> str:
     return datetime.fromtimestamp(at, UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
 
 
+def _personality_note(turn: TurnTrace, personality: str) -> str:
+    """Which personality the turn was sent. Checked here, not left to the model:
+    seeing assistantSystemPrompt under SETTINGS, it blamed that for a reply to
+    which it was never sent."""
+    system = "\n".join(message.text for message in turn.given if message.role == "system")
+    if FACTUAL_OVERLAY in system:
+        return (
+            "assistantSystemPrompt was NOT sent for this reply and cannot be its cause. "
+            "The request read as a question about the real world in a story channel, so "
+            "the bot sent a built-in 'real question' personality in its place. No setting "
+            "controls that."
+        )
+    if personality and personality in system:
+        return "assistantSystemPrompt, as set now, was sent for this reply."
+    return (
+        "assistantSystemPrompt, as set now, was NOT sent for this reply: it has changed "
+        "since, is empty, or this kind of turn does not use it."
+    )
+
+
 def _render_turn(
-    number: int, turn: TurnTrace, now: float, shown: dict[str, int], *, withhold: bool
+    number: int,
+    turn: TurnTrace,
+    now: float,
+    shown: dict[str, int],
+    personality: str,
+    *,
+    withhold: bool,
 ) -> str:
     """One turn as text. ``shown`` holds the long texts already printed, by turn."""
 
@@ -294,6 +323,7 @@ def _render_turn(
         parts += [
             f"Arrived by: {attempt.route}. Kind of turn: {attempt.profile}. "
             f"Model: {attempt.model}.",
+            f"[bot code] {_personality_note(attempt, personality)}",
             "-- what the model was sent, in order --",
             *(block(message) for message in attempt.given),
             f"-- tools on offer --\n{once(tools) or 'none'}",

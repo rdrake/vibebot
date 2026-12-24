@@ -231,6 +231,32 @@ class TestTheRecord:
         finally:
             setting.unregister("#test")
 
+    def test_a_personality_the_reply_never_got_is_ruled_out(self, bot: Bot) -> None:
+        """A real question in a story channel swaps the channel's personality
+        out. @inspect once blamed that personality for such a reply."""
+        settings = {
+            "assistantModel": HAIKU,
+            "assistantSystemPrompt": "Say as little as possible.",
+            "verseEnabled": True,
+        }
+        bot.plugin.registryValue.side_effect = make_registry_side_effect(settings)
+        bot.speak_as("rich", account="rich", channel="#test")
+
+        bot.ask("what's new?", "Nothing new on my end.")
+        assert "assistantSystemPrompt was NOT sent for this reply" in bot.inspect()
+
+        bot.ask("tell me a joke", "No.")
+        latest = bot.inspect().partition("== REPLY 2")[0]
+        assert "assistantSystemPrompt, as set now, was sent for this reply" in latest
+
+    def test_a_personality_changed_since_is_ruled_out(self, bot: Bot) -> None:
+        bot.speak_as("rich", account="rich", channel="#test")
+        bot.ask("hello", "Hi.")
+        bot.plugin.registryValue.side_effect = make_registry_side_effect(
+            {"assistantModel": HAIKU, "assistantSystemPrompt": "Be a pirate."}
+        )
+        assert "as set now, was NOT sent for this reply" in bot.inspect()
+
     def test_text_the_bot_dropped_is_not_called_the_reply(self, bot: Bot) -> None:
         bot.speak_as("rich", account="rich", channel="#test")
         bot.ask("react to that", "[reacted 👍 to bob's message]")
