@@ -70,7 +70,7 @@ def running(directory: Path) -> Generator[int]:
     name = f"vibebot-test-{port}"
     ircd = ["/home/nefarious/bin/ircd", "-n", "-d", "/test", "-f", "ircd.conf"]
     # Root has to give way to the image's own user: the server won't run as root.
-    user = [f"--user={os.getuid()}"] if os.getuid() else []
+    user = [f"--user={os.getuid()}:{os.getgid()}"] if os.getuid() else []
     options = ["--rm", "--init", "--name", name, "--network=host", f"--volume={directory}:/test"]
     with log.open("w") as out:
         process = subprocess.Popen(
