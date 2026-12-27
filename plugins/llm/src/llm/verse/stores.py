@@ -51,9 +51,13 @@ class VerseStores:
 
 
 def find_avatar(store: VerseStore, who: Identity) -> int | None:
-    """The caller's avatar: by account if one is linked, else by nick."""
+    """The caller's avatar: by account if one is linked, else by nick.
+
+    By nick only when the avatar has no account, as ``opt_in_avatar`` does:
+    whoever holds a nick now need not be who made the avatar with it.
+    """
     by_account = store.find_avatar_by_account(who.account) if who.account else None
-    return by_account or store.find_avatar_by_nick(who.raw_nick)
+    return by_account or store.find_avatar_by_nick(who.raw_nick, unowned_only=True)
 
 
 def avatar_place(store: VerseStore, avatar_id: int) -> Entity | None:

@@ -6,6 +6,7 @@ import threading
 import time
 from typing import TYPE_CHECKING
 
+import pytest
 from llm.context import ContextConfig, Conversation, ConversationContext
 from llm.persistence import LLMDatabase
 
@@ -446,6 +447,59 @@ class TestChannelContextPrune:
 
         assert stats["active_channels"] == 0
         assert stats["channel_messages"] == 0
+
+
+class TestPerChannelTimeout:
+    """contextTimeoutMinutes is a channel setting (operator/configuration.md)."""
+
+    TIMEOUTS = {"#slow": 60, "#fast": 1}
+
+    @pytest.fixture
+    def clock(self, mocker: MockerFixture):
+        return mocker.patch("llm.context.time.time", return_value=1_000_000.0)
+
+    def _context(self, db: LLMDatabase | None = None) -> ConversationContext:
+        return ConversationContext(
+            ContextConfig(timeout_minutes=5), db=db, timeout_for=self.TIMEOUTS.__getitem__
+        )
+
+    def _config(self, channel: str) -> ContextConfig:
+        return ContextConfig(timeout_minutes=self.TIMEOUTS[channel])
+
+    def test_a_longer_timeout_outlives_the_sweep(self, clock) -> None:
+        ctx, config = self._context(), self._config("#slow")
+        ctx.add_message("alice", "#slow", "user", "hi", config=config)
+        ctx.add_channel_message("#slow", "alice", "user", "hi", config=config)
+
+        clock.return_value += 30 * 60
+
+        assert len(ctx.get_messages("alice", "#slow", config=config)) == 1
+        assert len(ctx.get_channel_messages("#slow", config=config)) == 1
+
+    def test_a_longer_timeout_outlives_a_restart(self, test_db: LLMDatabase, clock) -> None:
+        config = self._config("#slow")
+        self._context(test_db).add_message("alice", "#slow", "user", "hi", config=config)
+
+        clock.return_value += 30 * 60
+
+        assert len(self._context(test_db).get_messages("alice", "#slow", config=config)) == 1
+
+    def test_speaking_again_does_not_revive_an_expired_conversation(self, clock) -> None:
+        """The sweep runs at most twice a minute, so it can miss one."""
+        ctx, config = self._context(), self._config("#fast")
+        ctx.add_message("alice", "#fast", "user", "old", config=config)
+        ctx.add_channel_message("#fast", "alice", "user", "old", config=config)
+        clock.return_value += 50
+        ctx.get_stats()  # sweeps, and so holds off the next sweep
+        clock.return_value += 20
+
+        ctx.add_message("alice", "#fast", "user", "new", config=config)
+        ctx.add_channel_message("#fast", "alice", "user", "new", config=config)
+
+        own = ctx.get_messages("alice", "#fast", config=config)
+        shared = ctx.get_channel_messages("#fast", config=config)
+        assert [m["content"] for m in own] == ["new"]
+        assert [m["content"] for m in shared] == ["new"]
 
 
 class TestContextDbResilience:

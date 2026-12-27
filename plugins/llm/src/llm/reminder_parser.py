@@ -125,7 +125,7 @@ def parse_reminder(
             service.log.warning("reminder_parse: no JSON object in the reply")
             return _ask(_("Sorry, I couldn't understand that. Try: 'in 30m check the build'"))
         if data.get("action") != "schedule":
-            return _ask(data.get("confirmation", _("When should I remind you, and about what?")))
+            return _ask(data.get("confirmation") or _("When should I remind you, and about what?"))
         return _schedule(data, text, user_tz, service.log)
     except Exception as e:
         service.log.exception("Reminder parse failed: %s", service._sanitize(str(e)))
@@ -201,8 +201,8 @@ def _schedule(
     return ReminderParseResult(
         action="schedule",
         seconds=seconds,
-        message=data.get("message", text),
-        confirmation=data.get("confirmation", f"Reminder set for {seconds}s from now."),
+        message=data.get("message") or text,
+        confirmation=data.get("confirmation") or f"Reminder set for {seconds}s from now.",
         note=data.get("note"),
         action_prompt=action_prompt,
         recurrence_seconds=every,

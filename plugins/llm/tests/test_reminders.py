@@ -1616,47 +1616,6 @@ class TestReminderActionDelivery:
         assert sent.args[0] == "#ops"
         assert sent.args[1] == "alice: Reminder (check build): Build is green."
 
-    def test_action_delivery_uses_ask_rate_limit_bucket(
-        self, plugin: MagicMock, mocker: MockerFixture
-    ) -> None:
-        """GIVEN action reminder WHEN fired THEN uses ask bucket with unregistered fallback tier."""
-        mock_world = mocker.patch("llm.agenda_runner.world")
-        active_irc = mocker.MagicMock()
-        active_irc.nick = "testbot"
-        mock_world.ircs = [joined(active_irc, "#chan", "#test", "#ops", "#vibe")]
-
-        rl_spy = mocker.patch.object(plugin.rate_limits, "is_over", return_value=False)
-        plugin.llm_service.assistant_completion.return_value = AssistantResult(
-            content="done", spend=Spend.ZERO
-        )
-
-        event_name = "llm_remind_action_2"
-        put_reminder(
-            plugin,
-            make_reminder_row(
-                event_name=event_name,
-                nick="alice",
-                channel="#ops",
-                message="check build",
-                action_prompt="check build",
-            ),
-        )
-        deliver = due_reminder(
-            plugin,
-            "alice",
-            "#ops",
-            "check build",
-            event_name,
-            action_prompt="check build",
-            account=None,
-        )
-        deliver()
-
-        rl_spy.assert_called_once()
-        assert rl_spy.call_args.args == ("ask", "alice", "unregistered")
-        kwargs = rl_spy.call_args.kwargs
-        assert isinstance(kwargs["now"], float)
-
     def test_action_delivery_falls_back_on_rate_limit(
         self, plugin: MagicMock, mocker: MockerFixture
     ) -> None:

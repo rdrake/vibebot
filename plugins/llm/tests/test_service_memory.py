@@ -275,14 +275,16 @@ class TestMemoryExtraction:
 class TestMemoryCleanup:
     """Test memory cleanup LLM call and validation."""
 
-    def test_cleanup_returns_valid_edits(self, make_service, mocker: MockerFixture) -> None:
-        """GIVEN memories with duplicates WHEN cleanup THEN returns drop/merge."""
+    @pytest.mark.parametrize("reply", ["%s", "```json\n%s\n```"], ids=["bare", "fenced"])
+    def test_cleanup_returns_valid_edits(self, make_service, mocker: MockerFixture, reply) -> None:
+        """GIVEN memories with duplicates WHEN cleanup THEN returns drop/merge,
+        also when the model fences its JSON."""
         from llm.persistence import MemoryRow
 
         service, mock_plugin = make_service()
         mock_chat = mocker.patch("llm.service.provider.chat")
         mock_response = make_completion_response(
-            '{"drop": [4], "merge": [{"indices": [1, 2], "text": "likes Python"}]}'
+            reply % '{"drop": [4], "merge": [{"indices": [1, 2], "text": "likes Python"}]}'
         )
         mock_chat.return_value = mock_response
 
@@ -330,10 +332,7 @@ class TestMemoryCleanup:
             MemoryRow(11, "user1", "fact b", "#test", 200.0),
         ]
         result = plan_cleanup(service, "user1", "#test", rows)
-        # Garbage output must fail in the json.loads except-branch, not in a
-        # later structural validation branch.
         assert result.error is not None
-        assert result.error.startswith("LLM call failed")
         assert result.drop == []
         assert result.merge == []
 

@@ -59,7 +59,7 @@ class UnattendedTurns:
         spends that allowance itself.
         """
         tier = "registered" if account else "unregistered"
-        return self._host.rate_limits.is_over("ask", account or nick, tier, now=now)
+        return self._host.rate_limits.is_over("ask", Identity(nick, account).key, tier, now=now)
 
     def run(
         self,

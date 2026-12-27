@@ -9,7 +9,7 @@ from llm.identity import Caller, Identity
 from llm.turn import AssistantResult, Spend
 from llm.verse.upkeep import COMPACTION_MODEL
 
-from .conftest import make_completion_response
+from .conftest import make_caller, make_completion_response
 from .verse.conftest import link_avatar
 
 if TYPE_CHECKING:
@@ -220,6 +220,18 @@ class TestVerseoptCommand:
         self._call(plugin, irc, msg, "out")
 
         assert store.find_avatar_by_nick("alice") is None
+
+    @pytest.mark.parametrize("account", [None, "someone_else"])
+    def test_whoever_takes_a_nick_does_not_get_its_avatar(self, verse_env, account) -> None:
+        """An avatar made from an account stays that account's, as opting in
+        already ensures: the next holder of the nick can't retire it."""
+        plugin, irc, msg, store = verse_env
+        avatar = store.opt_in_avatar("alice", "alice@network", "a smith").entity_id
+        make_caller(irc, msg, "alice", account=account, channel="#afnet")
+
+        self._call(plugin, irc, msg, "out")
+
+        assert store.find_avatar_by_account("alice@network") == avatar
 
     def test_verseopt_out_with_no_avatar_replies_not_found(self, verse_env) -> None:
         """GIVEN no avatar WHEN @verseopt out THEN 'no avatar' reply."""

@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING
 
 import pytest
 from llm import addressing, agenda, delivery, limnoria_bridge
+from llm.artist import ImageResult
 from llm.delivery import Delivery
 from llm.identity import Caller, Identity
 from llm.rate_limits import RateLimits
@@ -1003,6 +1004,19 @@ class TestUsageBooking:
             log_context="t",
         )
         assert plugin.db.log_usage.call_args.kwargs["status"] == status
+
+    def test_a_picture_is_booked_to_the_account(self, plugin_env, mocker) -> None:
+        """@usage looks spend up by account, so a picture drawn under a
+        different nick must land there too."""
+        plugin, irc, msg = plugin_env
+        make_caller(irc, msg, "alice_away", account="alice", channel="#test")
+        plugin.llm_service.artist.draw.return_value = ImageResult(
+            content="https://x/img.png", cost=0.02, model="m"
+        )
+
+        plugin.answers.draw_picture(irc, msg, "a cat")
+
+        assert plugin.db.log_usage.call_args.args[:2] == ("alice", "#test")
 
     def test_reply_that_raises_is_still_booked(self, plugin_env, mocker) -> None:
         """GIVEN sending the reply raises THEN the turn books as undelivered

@@ -641,8 +641,10 @@ class VerseStore:
     # Avatar link CRUD
     # ------------------------------------------------------------------
 
-    def find_avatar_by_nick(self, nick: str) -> int | None:
+    def find_avatar_by_nick(self, nick: str, *, unowned_only: bool = False) -> int | None:
         """Case-insensitive nick lookup. Returns entity_id or None.
+
+        ``unowned_only`` skips an avatar that belongs to an account.
 
         ``COLLATE NOCASE`` (not ``LOWER() =``) so the lookup can seek
         ``idx_avatar_link_nick_nocase`` instead of scanning — same idiom as
@@ -650,8 +652,9 @@ class VerseStore:
         """
         with self.read_connection() as conn:
             row = conn.execute(
-                "SELECT entity_id FROM avatar_link WHERE nick = ? COLLATE NOCASE",
-                (nick,),
+                "SELECT entity_id FROM avatar_link WHERE nick = ? COLLATE NOCASE"
+                " AND (account IS NULL OR NOT ?)",
+                (nick, unowned_only),
             ).fetchone()
         return int(row[0]) if row else None
 

@@ -456,7 +456,11 @@ class LLM(VerseCommands, PersonalCommands, ServerReplies, callbacks.Plugin):
         Per-channel overrides are read at query time, by ``TurnLog``.
         """
         config = ContextConfig(timeout_minutes=self.registryValue("contextTimeoutMinutes"))
-        self.context = ConversationContext(config, db=self.db)
+        self.context = ConversationContext(
+            config,
+            db=self.db,
+            timeout_for=lambda channel: self.registryValue("contextTimeoutMinutes", channel),
+        )
 
     @contextlib.contextmanager
     def _allow_concurrent(self):

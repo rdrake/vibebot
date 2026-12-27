@@ -12,7 +12,7 @@ from llm.assistant import ToolCallbackResult
 from llm.delivery import Delivery
 from llm.reminders import Reminders
 
-from .conftest import make_registry_side_effect, make_reminder_row
+from .conftest import joined, make_registry_side_effect, make_reminder_row
 
 if TYPE_CHECKING:
     from pytest_mock import MockerFixture
@@ -371,6 +371,7 @@ class TestAgendaWakeup:
         """A one-shot whose delivery blows up on the scheduler thread is
         removed rather than retried every second forever."""
         plugin.db.save_reminder("llm_remind_a", "u", "#t", "a", time.time() - 5)
+        mocker.patch("llm.agenda_runner.world").ircs = [joined(mocker.MagicMock(), "#t")]
         mocker.patch.object(plugin.agenda_runner, "fire_reminder", side_effect=RuntimeError("boom"))
 
         plugin.agenda_runner.tick()

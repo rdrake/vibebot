@@ -886,7 +886,7 @@ class LLMDatabase:
         Returns:
             UsageSummary with totals for the given channel.
         """
-        conds: list[str] = ["channel = ?"]
+        conds: list[str] = ["channel = ? COLLATE NOCASE"]
         params: list[object] = [channel]
         if since is not None:
             conds.append("timestamp >= ?")
@@ -906,10 +906,10 @@ class LLMDatabase:
         Returns:
             UsageSummary with totals for the given nick (optionally in a channel).
         """
-        conds: list[str] = ["nick = ?"]
+        conds: list[str] = ["nick = ? COLLATE NOCASE"]
         params: list[object] = [nick]
         if channel is not None:
-            conds.append("channel = ?")
+            conds.append("channel = ? COLLATE NOCASE")
             params.append(channel)
         if since is not None:
             conds.append("timestamp >= ?")
@@ -969,7 +969,7 @@ class LLMDatabase:
         conn = self._connect()
         # Build WHERE clause fragments
         time_filter = "timestamp >= ?" if since is not None else None
-        channel_filter = "channel = ?" if scope_channel is not None else None
+        channel_filter = "channel = ? COLLATE NOCASE" if scope_channel is not None else None
 
         base_conditions = [c for c in (time_filter, channel_filter) if c]
         base_where = (" WHERE " + " AND ".join(base_conditions)) if base_conditions else ""
@@ -987,7 +987,7 @@ class LLMDatabase:
         total = total_row[0] if total_row else 0
 
         # Get the value's total cost
-        value_conditions = [f"{dimension} = ?"] + list(base_conditions)
+        value_conditions = [f"{dimension} = ? COLLATE NOCASE"] + list(base_conditions)
         value_where = " AND ".join(value_conditions)
         value_params: list[object] = [value, *base_params]
 

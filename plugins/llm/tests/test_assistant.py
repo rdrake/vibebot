@@ -32,6 +32,7 @@ from llm.reply_guards import (
 from llm.service import LLMService
 
 from .conftest import (
+    joined,
     make_completion_response,
     make_registry_side_effect,
     make_reminder_row,
@@ -3759,7 +3760,7 @@ class TestOverlayReadsViaProfiles:
         mock_world = mocker.patch("llm.agenda_runner.world")
         active_irc = mocker.MagicMock()
         active_irc.nick = "testbot"
-        mock_world.ircs = [active_irc]
+        mock_world.ircs = [joined(active_irc, "#test", "#chan", "#ops")]
 
         mocker.patch.object(plugin.rate_limits, "is_over", return_value=False)
         mocker.patch.object(plugin.turn_log, "history", return_value=([], []))
@@ -3811,7 +3812,7 @@ class TestReminderActionFireDepth:
         mock_world = mocker.patch("llm.agenda_runner.world")
         active_irc = mocker.MagicMock()
         active_irc.nick = "testbot"
-        mock_world.ircs = [active_irc]
+        mock_world.ircs = [joined(active_irc, "#test", "#chan", "#ops")]
 
         mocker.patch.object(plugin.rate_limits, "is_over", return_value=False)
         mocker.patch.object(plugin.turn_log, "history", return_value=([], []))

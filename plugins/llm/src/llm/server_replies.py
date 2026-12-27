@@ -109,11 +109,19 @@ class ServerReplies:
         self._lookup.replies.on_list_end(network_of(irc))
 
     def do353(self, irc: callbacks.Irc, msg: IrcMsg) -> None:  # noqa: N802
-        """RPL_NAMREPLY: ``<me> <symbol> <channel> :<nicks>``."""
+        """RPL_NAMREPLY: ``<me> <symbol> <channel> :<nicks>``.
+
+        Limnoria asks for ``userhost-in-names``, so an entry can be a whole
+        ``@nick!user@host``.
+        """
         args = msg.args
         if len(args) < 4:
             return
-        self._lookup.replies.on_names_row(network_of(irc), args[2], args[3].split())
+        self._lookup.replies.on_names_row(
+            network_of(irc),
+            args[2],
+            [entry.partition("!")[0] or entry for entry in args[3].split()],
+        )
 
     def do366(self, irc: callbacks.Irc, msg: IrcMsg) -> None:  # noqa: N802
         """RPL_ENDOFNAMES: ``<me> <channel> :End of /NAMES list``."""
