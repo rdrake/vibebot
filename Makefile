@@ -1,4 +1,4 @@
-.PHONY: install run test test-all lint format format-check typecheck check check-fast preflight ci clean clean-logs clean-runtime deep-clean setup-http help \
+.PHONY: install run test test-all test-nefarious lint format format-check typecheck check check-fast preflight ci clean clean-logs clean-runtime deep-clean setup-http help \
        docker-build docker-run install-hooks pre-commit \
        worktree-create worktree-remove wait-ci push-and-wait deploy rebase-pr docs docs-serve changelog
 
@@ -17,6 +17,10 @@ run:
 
 test:
 	uv run pytest plugins/llm/tests/ plugins/rejoin/tests/ -v -m "not slow" --cov --cov-report=term-missing --cov-fail-under=93
+
+# The integration tests again, on the server AfterNET runs. Needs Docker.
+test-nefarious:
+	VIBEBOT_TEST_IRCD=nefarious uv run pytest plugins/llm/tests/integration/ -v --no-cov
 
 test-all:
 	uv run pytest plugins/llm/tests/ plugins/rejoin/tests/ -v --cov --cov-report=term-missing --cov-fail-under=93
@@ -170,6 +174,7 @@ help:
 	@echo "  pre-commit      - Run pre-commit on all files"
 	@echo "  run             - Start the bot"
 	@echo "  test            - Run all tests"
+	@echo "  test-nefarious  - Run the integration tests on Nefarious (needs Docker)"
 	@echo "  lint            - Run ruff linter"
 	@echo "  format          - Format code with ruff"
 	@echo "  format-check    - Check formatting without changes"

@@ -207,7 +207,7 @@ class TestReplies:
     def test_a_reply_from_another_bot_is_ignored(self, bot: LiveBot) -> None:
         """Ender answers every link with a reply; the two bots then talked for ever."""
         paris = self.msgid_of_an_answer(bot)
-        with setting("plugins.LLM.botLoopHostSuffixes", ["localhost"]):
+        with setting("plugins.LLM.botLoopHostSuffixes", [bot.host_of("Ender")]):
             assert bot.hears("Ender", "Title: Example", tags={"+draft/reply": paris}) == []
 
     def test_only_the_latest_lines_are_remembered(

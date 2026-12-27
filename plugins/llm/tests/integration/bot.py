@@ -32,6 +32,7 @@ import supybot.drivers as drivers
 import supybot.httpserver as httpserver
 import supybot.irclib as irclib
 import supybot.ircmsgs as ircmsgs
+import supybot.ircutils as ircutils
 import supybot.plugin as supybot_plugin
 import supybot.schedule as schedule
 import supybot.world as world
@@ -39,8 +40,8 @@ from llm import plugin as llm_plugin
 from llm import provider
 
 from .. import clock
-from . import ergo
-from .ergo import Line, Person
+from . import ergo, nefarious
+from .person import Line, Person
 
 NICK = "vibebot"
 CHANNEL = "#chan"
@@ -182,6 +183,11 @@ class LiveBot:
         self.enters(nick, CHANNEL)
         return self._people[nick]
 
+    def host_of(self, nick: str) -> str:
+        """The host the bot sees ``nick`` on."""
+        self.person(nick)
+        return ircutils.hostFromHostmask(self.irc.state.nickToHostmask(nick))
+
     def enters(self, nick: str, channel: str) -> None:
         person = self._people.get(nick) or self.person(nick)
         person.send(f"JOIN {channel}")
@@ -320,7 +326,8 @@ def running_bot(data: Path) -> Generator[LiveBot]:
     errors = Errors()
     logging.getLogger("supybot").addHandler(errors)
     conf.registerNetwork(NETWORK)
-    (server_files := data / "ergo").mkdir()
+    (server_files := data / "ircd").mkdir()
+    server = nefarious if nefarious.chosen() else ergo
     parse = drivers.parseMsg
 
     def parse_on_our_clock(line: str) -> ircmsgs.IrcMsg | None:
@@ -331,7 +338,7 @@ def running_bot(data: Path) -> Generator[LiveBot]:
         return msg
 
     with (
-        ergo.running(server_files) as port,
+        server.running(server_files) as port,
         setting("directories.data", str(data)),
         # Set too: once read, it is an absolute path into the previous test's.
         setting("directories.data.web", str(data / "web")),

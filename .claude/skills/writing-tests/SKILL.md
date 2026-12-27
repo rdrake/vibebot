@@ -58,7 +58,7 @@ def test_a_reminder_is_said_at_its_time(bot):
 - Let the server produce the message. `bot.receive()` hands the bot a raw line, so what it tests is your idea of a server; keep it for lines no client can make Ergo send, such as a bouncer's replay.
 - The test fails by itself when the model is asked something unscripted, or when anything is logged as an error.
 - Such a test takes about 60 ms and names nothing inside the plugin, so a refactor leaves it alone. The bugs were where the plugin meets Limnoria and the server: moving these tests from a hand-written server to Ergo turned up four that the hand-written one had hidden.
-- AfterNET runs Nefarious, not Ergo. Where they differ, Nefarious is the contract.
+- AfterNET runs Nefarious, not Ergo. `make test-nefarious` runs the same tests on it in Docker, and so does CI. Where the two differ, Nefarious is the contract. To test a newer one, change `IMAGE` in `tests/integration/nefarious.py`.
 
 Test a module directly, without the plugin, when it is a calculation or a parser with many cases. `plugin_env` and the other `MagicMock` fixtures are the old way: don't add tests to them, and move a test over when a change breaks it for a reason users would not notice.
 

@@ -171,8 +171,29 @@ def test_history_is_read_but_not_answered_again(bot: LiveBot) -> None:
     with setting("plugins.LLM.privacyOptInOnly", False, CHANNEL):
         assert bot.hears("alice", f"{NICK}: what did I miss?") == ["Bob asked for help."]
     replay = str(bot.model.requests[-1]["messages"])
+    assert "? <bob>" not in replay  # every line has its time
     assert "<bob> @help tz" in replay
     assert f"<alice> {NICK}: what did I miss?" in replay  # said after a batch within the batch
+
+
+@pytest.mark.parametrize("answer", ["Paris.", "Paris.\nLyon.\nNice."])
+def test_the_last_answer_can_be_taken_back(bot: LiveBot, answer: str) -> None:
+    bot.model.will_say(answer)
+    bot.person("alice").say(CHANNEL, f"{NICK}: a city?")
+    [said] = bot.lines()
+    bot.model.will_call("delete_last_reply")
+    assert bot.hears("alice", f"{NICK}: take that back") == []
+    assert bot.person("bob").deleted == [said.msgid]
+
+
+@pytest.mark.parametrize("line", ["I like Rome", "I like Rome\nand Milan"])
+def test_it_can_react_to_what_someone_said(bot: LiveBot, line: str) -> None:
+    bot.person("bob").say(CHANNEL, line)
+    [liked] = bot.heard_by("alice")
+    bot.model.will_call("react", emoji="👍", nick="bob")
+    assert bot.hears("alice", f"{NICK}: give bob a thumbs up") == ["👍"]
+    [reaction] = [m for m in bot.sent() if "+draft/react" in m.server_tags]
+    assert reaction.server_tags["+draft/reply"] == liked.msgid
 
 
 def test_a_sign_on_watch_outlives_the_connection(bot: LiveBot) -> None:
@@ -191,7 +212,7 @@ def test_names_lists_bare_nicks(bot: LiveBot) -> None:
     bot.enters("dave", "#other")
     [said] = bot.hears("alice", "@names #other")
     assert "carol" in said and "dave" in said
-    assert "localhost" not in said
+    assert bot.host_of("carol") not in said
 
 
 def test_a_picture_is_billed_to_whoever_asked_for_it(
