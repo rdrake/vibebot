@@ -26,6 +26,8 @@ from llm.turn import AssistantResult, Spend
 from llm.typing_holds import TypingHolds
 from supybot import ircutils
 
+from .live_bot import CHANNEL, LiveBot, running_bot
+
 if TYPE_CHECKING:
     from unittest.mock import Mock
 
@@ -312,6 +314,15 @@ def test_db(tmp_path: Path) -> Generator[LLMDatabase]:
     db = LLMDatabase(str(tmp_path / "test.db"))
     yield db
     db.close()
+
+
+@pytest.fixture
+def bot(tmp_path: Path) -> Generator[LiveBot]:
+    """The whole bot, connected and in #chan. See ``live_bot``."""
+    with running_bot(tmp_path) as live:
+        live.connect(CHANNEL)
+        live.sent()  # the connection's own chatter
+        yield live
 
 
 # =============================================================================

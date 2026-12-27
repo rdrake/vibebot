@@ -300,6 +300,8 @@ class LLM(VerseCommands, PersonalCommands, ServerReplies, callbacks.Plugin):
             self._lookup.capture_ctcp_reply(irc, msg)
         if msg.command != "PRIVMSG" or len(msg.args) < 2:
             return msg
+        if ircmsgs.isCtcp(msg) and not ircmsgs.isAction(msg):
+            return msg  # scrubbed of its control codes, a client's VERSION reads as a question
 
         text = msg.args[1]
         # A CTCP ACTION is scrubbed inside its frame: the \x01 delimiters sit

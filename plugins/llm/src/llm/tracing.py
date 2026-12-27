@@ -15,10 +15,16 @@ def generate_request_id() -> str:
 
 
 class TraceFilter(logging.Filter):
-    """Logging filter that prepends the current request ID to log messages."""
+    """Logging filter that prepends the current request ID to log messages.
+
+    The plugin and the service each install one, on the same logger unless
+    ``individualLogfiles`` is on, and every ``@reload`` adds two more. So the
+    record remembers that it has its ID.
+    """
 
     def filter(self, record: logging.LogRecord) -> bool:
         rid = request_id.get()
-        if rid:
+        if rid and not hasattr(record, "request_id"):
+            record.request_id = rid
             record.msg = f"[{rid}] {record.msg}"
         return True

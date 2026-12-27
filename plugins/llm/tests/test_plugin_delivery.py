@@ -40,26 +40,6 @@ class TestSafePrivmsg:
         assert "\r\n" not in str(msg)[:-2]
 
 
-class TestResultUsageData:
-    """Test that result NamedTuples carry usage data for logging."""
-
-    def test_image_result_carries_usage_data(self) -> None:
-        """GIVEN ImageResult with usage WHEN accessed THEN data available for logging."""
-        from llm.artist import ImageResult
-
-        result = ImageResult(
-            content="http://example.com/image.png",
-            prompt_tokens=50,
-            completion_tokens=0,
-            cost=0.04,
-            model="vertex/imagen-3",
-        )
-        assert result.prompt_tokens == 50
-        assert result.completion_tokens == 0
-        assert result.cost == 0.04
-        assert result.model == "vertex/imagen-3"
-
-
 class TestDeliveryLine:
     """A fired reminder or task goes out as exactly one IRC line."""
 

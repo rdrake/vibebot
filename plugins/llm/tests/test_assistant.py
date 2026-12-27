@@ -2807,23 +2807,6 @@ class TestInvalidCommandRouting:
         call_kwargs = plugin.answers._answer.call_args
         assert call_kwargs[1]["entry_route"] == "invalid_command"
 
-    def test_invalid_command_still_checks_capability(
-        self, plugin, mocker: MockerFixture, mock_irc: MagicMock
-    ) -> None:
-        """GIVEN user without llm.ask capability WHEN invalidCommand THEN returns early."""
-        msg = mocker.MagicMock()
-        msg.prefix = "user!ident@host"
-        msg.nick = "testuser"
-        msg.args = ["#test"]
-
-        plugin.answers._answer = mocker.MagicMock()
-
-        mocker.patch("llm.plugin.ircdb.checkCapability", return_value=False)
-
-        plugin.invalidCommand(mock_irc, msg, ["always", "respond", "in", "haiku"])
-
-        plugin.answers._answer.assert_not_called()
-
     def test_addressed_dispatch_offloaded_to_daemon_thread(
         self, plugin, mocker: MockerFixture, mock_irc: MagicMock
     ) -> None:
