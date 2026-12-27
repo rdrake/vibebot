@@ -659,10 +659,10 @@ class VerseStore:
         return int(row[0]) if row else None
 
     def find_avatar_by_account(self, account: str) -> int | None:
-        """Case-sensitive account lookup. Returns entity_id or None."""
+        """Case-insensitive account lookup. Returns entity_id or None."""
         with self.read_connection() as conn:
             row = conn.execute(
-                "SELECT entity_id FROM avatar_link WHERE account = ?",
+                "SELECT entity_id FROM avatar_link WHERE account = ? COLLATE NOCASE",
                 (account,),
             ).fetchone()
         return int(row[0]) if row else None
@@ -943,7 +943,7 @@ class VerseStore:
                     "SELECT al.entity_id, e.status"
                     " FROM avatar_link al"
                     " JOIN entities e ON e.id = al.entity_id"
-                    " WHERE al.account = ?",
+                    " WHERE al.account = ? COLLATE NOCASE",
                     (account,),
                 ).fetchone()
                 if row:

@@ -280,20 +280,18 @@ class TestClaim:
 
         claim = agenda.claim_due(lambda row: row.event_name == "online")
         assert [d.row.event_name for d in claim.due] == ["online"]
-        assert claim.waiting == 1
         assert not agenda.firing(Kind.REMINDER, "offline")
         # The waiting entry is overdue; naming it here would spin the wakeup.
         assert agenda.next_due_at() == T0 + 60
+        assert agenda.next_due_at(retry_at=T0 + 15) == T0 + 15
 
         claim = agenda.claim_due()
         assert [d.row.event_name for d in claim.due] == ["offline"]
-        assert claim.waiting == 0
 
     def test_a_stale_one_shot_is_dropped_even_while_undeliverable(self, agenda, test_db) -> None:
         _reminder(test_db, "old", T0 - EXPIRY_THRESHOLD_SECONDS - 1)
         claim = agenda.claim_due(lambda _row: False)
         assert [d.row.event_name for d in claim.expired] == ["old"]
-        assert claim.waiting == 0
 
 
 class TestFinish:

@@ -282,7 +282,6 @@ class Claim:
 
     due: list[Due]
     expired: list[Due]  # one-shots too far overdue to fire; already deleted
-    waiting: int = 0  # due entries left alone because they are not deliverable yet
 
 
 class Agenda:
@@ -338,8 +337,7 @@ class Agenda:
         :meth:`next_due_at` until :meth:`finish` releases them, so a slow
         fire is never started twice. One-shots more than a day overdue (the
         bot was down) are deleted rather than delivered that late. An entry
-        ``deliverable`` refuses is counted in ``waiting`` and left untouched
-        for a later claim.
+        ``deliverable`` refuses is left untouched for a later claim.
         """
         now = self._clock()
         stale_before = now - EXPIRY_THRESHOLD_SECONDS
@@ -361,9 +359,8 @@ class Agenda:
                         continue
                     self._firing.add(key)
                     due.append(Due(kind, row))
-            waiting = len(self._waiting)
         due.sort(key=lambda d: d.row.fire_at)
-        return Claim(due=due, expired=expired, waiting=waiting)
+        return Claim(due=due, expired=expired)
 
     def finish(self, kind: Kind, event_name: str, *, fired_at: float) -> Finished:
         """Settle an entry after its fire: reschedule it in place or remove it.
@@ -411,12 +408,14 @@ class Agenda:
         table.advance(event_name, at, position)
         return Finished(Outcome.RESCHEDULED, next_fire_at=at, chain_position=position, cap=cap)
 
-    def next_due_at(self) -> float | None:
-        """The earliest fire time among entries not firing and not waiting
-        for a connection (the caller retries those on its own schedule)."""
+    def next_due_at(self, *, retry_at: float | None = None) -> float | None:
+        """The earliest fire time among entries not firing.
+
+        Entries the last claim could not deliver count as due at ``retry_at``.
+        """
         with self._lock:
             skip = self._firing | self._waiting
-        earliest: float | None = None
+            earliest = retry_at if self._waiting else None
         for kind, table in self._tables.items():
             for name, at in table.fire_times():
                 if (kind, name) in skip:

@@ -65,7 +65,6 @@ class AgendaRunner:
         self._host = host
         self._wakeup_at: float | None = None
         self._wakeup_lock = threading.Lock()
-        self._waiting = False
 
     def arm(self) -> None:
         """Point the one agenda wakeup at the next reminder or task due.
@@ -87,10 +86,7 @@ class AgendaRunner:
 
     def _arm_locked(self) -> None:
         now = time.time()
-        times = [self._host.agenda.next_due_at()]
-        if self._waiting:
-            times.append(now + WAITING_RETRY_SECONDS)
-        at = min((t for t in times if t is not None), default=None)
+        at = self._host.agenda.next_due_at(retry_at=now + WAITING_RETRY_SECONDS)
         if at is None:
             return
         # Limnoria drops events in the past; an overdue entry fires next tick.
@@ -117,7 +113,6 @@ class AgendaRunner:
         except Exception:
             self._host.log.exception("agenda_claim_failed")
             claim = agenda.Claim(due=[], expired=[])
-        self._waiting = claim.waiting > 0
         for gone in claim.expired:
             self._host.log.info(
                 "agenda_expired kind=%s event=%s fire_at=%.3f",
