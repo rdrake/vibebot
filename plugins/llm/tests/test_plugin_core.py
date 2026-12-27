@@ -14,7 +14,13 @@ from llm.rate_limits import RateLimits
 from llm.turn import AssistantResult, Spend
 from llm.turn_log import is_refusal, status_of
 
-from .conftest import make_caller, make_registry_side_effect, make_reminder_row, stub_model_calls
+from .conftest import (
+    joined,
+    make_caller,
+    make_registry_side_effect,
+    make_reminder_row,
+    stub_model_calls,
+)
 
 if TYPE_CHECKING:
     from unittest.mock import MagicMock
@@ -862,7 +868,7 @@ class TestWatchModeReminderMigration:
         plugin, irc, _msg = plugin_env
         plugin._llm_executor = mocker.MagicMock()
         plugin._llm_executor.closing = False
-        mocker.patch("llm.plugin.world.ircs", [irc])
+        mocker.patch("llm.plugin.world.ircs", [joined(irc, "#chan")])
         plugin.rate_limits.is_over = mocker.MagicMock(return_value=False)
         finish = mocker.patch.object(plugin.agenda_runner, "finish")
 
@@ -877,7 +883,7 @@ class TestWatchModeReminderMigration:
         plugin, irc, _msg = plugin_env
         plugin._llm_executor = mocker.MagicMock()
         plugin._llm_executor.closing = False
-        mocker.patch("llm.plugin.world.ircs", [irc])
+        mocker.patch("llm.plugin.world.ircs", [joined(irc, "#chan")])
         plugin.llm_service.sanitize_output.side_effect = lambda x: x
         finish = mocker.patch.object(plugin.agenda_runner, "finish")
 
@@ -890,7 +896,7 @@ class TestWatchModeReminderMigration:
         plugin, irc, _msg = plugin_env
         plugin._llm_executor = mocker.MagicMock()
         plugin._llm_executor.closing = False
-        mocker.patch("llm.plugin.world.ircs", [irc])
+        mocker.patch("llm.plugin.world.ircs", [joined(irc, "#chan")])
         plugin.rate_limits.is_over = mocker.MagicMock(return_value=True)
         plugin.llm_service.sanitize_output.side_effect = lambda x: x
 
@@ -1307,7 +1313,9 @@ class TestAgendaRestart:
             mocker.patch.object(LLM, "registryValue", side_effect=make_registry_side_effect())
             mocks = plugin_init_patches(mocker, mock_database=False)
             mocks["LLMService"].return_value.sanitize_output.side_effect = lambda x: x
+            joined(mock_irc, "#test", "#ops")
             mocker.patch("llm.agenda_runner.world").ircs = [mock_irc]
+            mocker.patch("llm.scheduled_tasks.world.ircs", [mock_irc])
             plugin = LLM(mock_irc)
             return plugin, mocks["addEvent"]
 
@@ -1375,6 +1383,77 @@ class TestAgendaRestart:
         # Re-armed for the chain's next fire.
         [wakeup] = self._wakeups(add_event)
         assert wakeup.args[1] == row.fire_at
+
+    @pytest.mark.parametrize("channel", ["#test", "testuser"])
+    def test_a_reminder_due_before_the_bot_is_back_waits_for_it(
+        self, boot, mock_irc, channel
+    ) -> None:
+        """reminders.md: due while the bot was offline means delivered shortly
+        after it comes back. A line queued before then is thrown away when
+        the connection resets, so nothing may be sent or settled."""
+        seed, start = boot
+        seed.save_reminder("llm_remind_abc", "testuser", channel, "check build", time.time() - 60)
+        plugin, add_event = start()
+        mock_irc.afterConnect = False
+        mock_irc.state.channels = {}
+        add_event.reset_mock()
+
+        plugin.agenda_runner.tick()
+
+        mock_irc.queueMsg.assert_not_called()
+        assert plugin.db.get_reminder("llm_remind_abc") is not None
+        [retry] = self._wakeups(add_event)
+        assert time.time() + 5 <= retry.args[1] <= time.time() + 60
+
+        joined(mock_irc, "#test")
+        retry.args[0]()
+
+        assert mock_irc.queueMsg.call_args[0][0].args[0] == channel
+        assert plugin.db.get_reminder("llm_remind_abc") is None
+
+    def test_a_reminder_waiting_for_a_channel_does_not_delay_the_next_one(
+        self, boot, mock_irc
+    ) -> None:
+        """One channel the bot can't join must not hold up a reminder due sooner
+        than the retry."""
+        seed, start = boot
+        soon = time.time() + 5
+        seed.save_reminder("llm_remind_lost", "testuser", "#banned", "m", time.time() - 60)
+        seed.save_reminder("llm_remind_soon", "testuser", "#test", "m", soon)
+        plugin, add_event = start()
+        add_event.reset_mock()
+
+        plugin.agenda_runner.tick()
+
+        [wakeup] = self._wakeups(add_event)
+        assert wakeup.args[1] == soon
+
+    def test_a_task_due_before_the_bot_is_back_waits_for_it(
+        self, boot, mock_irc, mocker: MockerFixture
+    ) -> None:
+        """scheduled-tasks.md: a restart loses nothing."""
+        seed, start = boot
+        seed.save_scheduled_llm_task(
+            "llm_task_abc",
+            "testuser",
+            "acct",
+            "#test",
+            "afternet",
+            ":testuser!u@h PRIVMSG #test :@ask hi",
+            "do x",
+            time.time() - 60,
+            reply_target="#ops",
+        )
+        plugin, _add_event = start()
+        fire = mocker.patch.object(plugin.scheduled_tasks, "fire")
+
+        joined(mock_irc, "#test")
+        plugin.agenda_runner.tick()
+        fire.assert_not_called()
+
+        joined(mock_irc, "#test", "#ops")
+        plugin.agenda_runner.tick()
+        fire.assert_called_once()
 
     def test_overdue_scheduled_task_is_fired(self, boot, mocker: MockerFixture) -> None:
         seed, start = boot

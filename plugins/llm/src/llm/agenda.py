@@ -22,7 +22,9 @@ echoes or runs a reminder; the service dispatches a task). Everything about
   recurring entry is never dropped for being overdue, so an outage cannot
   end a chain;
 - what is due now, and when the next entry comes due, so the plugin can run
-  one wakeup timer instead of one scheduler event per row.
+  one wakeup timer instead of one scheduler event per row;
+- waiting out a disconnect: a due entry the caller cannot deliver yet stays
+  in its table, unclaimed, and is offered again at the next claim.
 
 Recurring entries keep their row (and so their id) across fires: each fire
 moves ``fire_at`` and ``chain_position`` in place.
@@ -97,8 +99,9 @@ def cadence_too_short(recurrence_seconds: int | None, recurrence_rrule: str | No
     if recurrence_rrule is not None:
         from dateutil.rrule import rrulestr
 
+        rule = _bounded_rule(recurrence_rrule, UTC)
         try:
-            first_two = rrulestr(recurrence_rrule)[:2]
+            first_two = rrulestr(rule.cadence)[:2]
         except TypeError as exc:  # rrulestr raises both for malformed input
             raise ValueError(str(exc)) from exc
         if len(first_two) == 2:
@@ -127,22 +130,66 @@ def reminder_horizon(now: float, tz: tzinfo = UTC) -> float:
     return datetime.combine(last_day + timedelta(days=1), dt_time(0), tzinfo=tz).timestamp()
 
 
-def next_rrule_fire(rule_str: str, now: float, tz: tzinfo = UTC) -> float | None:
+@dataclass(frozen=True)
+class _BoundedRule:
+    """An RRULE with its end conditions taken out, for us to apply."""
+
+    cadence: str  # the rule without COUNT and UNTIL
+    count: int | None
+    until: datetime | None  # inclusive
+
+
+def _bounded_rule(rule_str: str, tz: tzinfo) -> _BoundedRule:
+    """Split COUNT and UNTIL off ``rule_str``.
+
+    dateutil can apply neither here. Every fire re-reads the rule from its own
+    time, which would start COUNT over; and it refuses an UNTIL whose zone
+    does not match the start's, though the parser may write either. A local
+    UNTIL is wall-clock time in ``tz``; a bare date includes that whole day.
+
+    Raises:
+        ValueError: COUNT or UNTIL cannot be read.
+    """
+    cadence: list[str] = []
+    count: int | None = None
+    until: datetime | None = None
+    for part in rule_str.strip().rstrip(";").split(";"):
+        key, _, value = part.partition("=")
+        name = key.strip().upper().removeprefix("RRULE:")
+        if name == "COUNT":
+            count = int(value)
+        elif name == "UNTIL":
+            until = datetime.fromisoformat(value.strip())
+            if len(value.strip()) == len("YYYYMMDD"):
+                until = datetime.combine(until, dt_time.max)
+            if until.tzinfo is None:
+                until = until.replace(tzinfo=tz)
+        else:
+            cadence.append(part)
+    return _BoundedRule(";".join(cadence), count, until)
+
+
+def next_rrule_fire(rule_str: str, now: float, tz: tzinfo = UTC, *, fires: int = 1) -> float | None:
     """The next fire after ``now`` for an RRULE string.
 
     BYHOUR/BYMINUTE are wall-clock times in ``tz`` (the owner's zone, as the
     parser was told), so "daily at 8am" stays at 8am across a DST change.
+    ``fires`` is how often the chain has fired, for a rule with a COUNT.
     Returns None when the rule is malformed or has no future occurrence.
     """
     from dateutil.rrule import rrulestr
 
     try:
+        bounded = _bounded_rule(rule_str, tz)
         now_local = datetime.fromtimestamp(now, tz=tz)
-        rule = rrulestr(rule_str, dtstart=now_local)
-        next_dt = rule.after(now_local)
+        next_dt = rrulestr(bounded.cadence, dtstart=now_local).after(now_local)
     except ValueError, TypeError:
         return None
     if next_dt is None:
+        return None
+    if bounded.count is not None and fires >= bounded.count:
+        return None
+    if bounded.until is not None and next_dt > bounded.until:
         return None
     # Parse-time checks see only the first gap; this holds for every fire.
     return max(next_dt.timestamp(), now + MIN_RECURRENCE_SECONDS)
@@ -160,7 +207,7 @@ def next_fire(row: AgendaRow, *, fired_at: float, now: float, tz: tzinfo = UTC) 
     if row.recurrence_seconds is not None:
         nxt: float | None = fired_at + max(row.recurrence_seconds, MIN_RECURRENCE_SECONDS)
     elif row.recurrence_rrule is not None:
-        nxt = next_rrule_fire(row.recurrence_rrule, fired_at, tz)
+        nxt = next_rrule_fire(row.recurrence_rrule, fired_at, tz, fires=row.chain_position)
     else:
         nxt = None
     if nxt is None:
@@ -235,6 +282,7 @@ class Claim:
 
     due: list[Due]
     expired: list[Due]  # one-shots too far overdue to fire; already deleted
+    waiting: int = 0  # due entries left alone because they are not deliverable yet
 
 
 class Agenda:
@@ -276,22 +324,29 @@ class Agenda:
         }
         self._lock = threading.Lock()
         self._firing: set[tuple[Kind, str]] = set()
+        # Due entries the last claim could not deliver yet. next_due_at skips
+        # them, or an outage would have the wakeup spin once a second.
+        self._waiting: set[tuple[Kind, str]] = set()
         # Claimed entries whose finish is under way, so two finishes of one
         # fire cannot both settle it.
         self._settling: set[tuple[Kind, str]] = set()
 
-    def claim_due(self) -> Claim:
+    def claim_due(self, deliverable: Callable[[AgendaRow], bool] = lambda _row: True) -> Claim:
         """Claim every entry whose fire time has come and that is not firing.
 
         Claimed entries stay hidden from :meth:`claim_due` and
         :meth:`next_due_at` until :meth:`finish` releases them, so a slow
         fire is never started twice. One-shots more than a day overdue (the
-        bot was down) are deleted rather than delivered that late.
+        bot was down) are deleted rather than delivered that late. An entry
+        ``deliverable`` refuses is counted in ``waiting`` and left untouched
+        for a later claim.
         """
         now = self._clock()
         stale_before = now - EXPIRY_THRESHOLD_SECONDS
-        claim = Claim(due=[], expired=[])
+        due: list[Due] = []
+        expired: list[Due] = []
         with self._lock:
+            self._waiting.clear()
             for kind, table in self._tables.items():
                 for row in table.due(now):
                     key = (kind, row.event_name)
@@ -299,12 +354,16 @@ class Agenda:
                         continue
                     if not is_recurring(row) and row.fire_at <= stale_before:
                         table.delete(row.event_name)
-                        claim.expired.append(Due(kind, row))
+                        expired.append(Due(kind, row))
+                        continue
+                    if not deliverable(row):
+                        self._waiting.add(key)
                         continue
                     self._firing.add(key)
-                    claim.due.append(Due(kind, row))
-        claim.due.sort(key=lambda d: d.row.fire_at)
-        return claim
+                    due.append(Due(kind, row))
+            waiting = len(self._waiting)
+        due.sort(key=lambda d: d.row.fire_at)
+        return Claim(due=due, expired=expired, waiting=waiting)
 
     def finish(self, kind: Kind, event_name: str, *, fired_at: float) -> Finished:
         """Settle an entry after its fire: reschedule it in place or remove it.
@@ -353,13 +412,14 @@ class Agenda:
         return Finished(Outcome.RESCHEDULED, next_fire_at=at, chain_position=position, cap=cap)
 
     def next_due_at(self) -> float | None:
-        """The earliest fire time among entries not already firing."""
+        """The earliest fire time among entries not firing and not waiting
+        for a connection (the caller retries those on its own schedule)."""
         with self._lock:
-            firing = set(self._firing)
+            skip = self._firing | self._waiting
         earliest: float | None = None
         for kind, table in self._tables.items():
             for name, at in table.fire_times():
-                if (kind, name) in firing:
+                if (kind, name) in skip:
                     continue
                 if earliest is None or at < earliest:
                     earliest = at

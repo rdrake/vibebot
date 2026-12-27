@@ -413,6 +413,13 @@ def put_reminder(plugin: Any, row: ReminderRow) -> None:
             )
 
 
+def joined(irc: Any, *channels: str) -> Any:
+    """Put a fake connection in ``channels``, so the agenda can deliver there."""
+    irc.afterConnect = True
+    irc.state.channels = ircutils.IrcDict({channel: MagicMock() for channel in channels})
+    return irc
+
+
 def due_reminder(
     plugin: Any, nick: str, channel: str, message: str, event_name: str, **fields: Any
 ) -> Callable[[], None]:

@@ -54,6 +54,17 @@ def irc_for_channel(channel: str) -> callbacks.Irc | None:
     return None
 
 
+def can_reach(irc: callbacks.Irc, target: str) -> bool:
+    """Whether ``irc`` can deliver a line to ``target`` now.
+
+    A channel must be joined; a person only needs the connection to have
+    finished registering.
+    """
+    if ircutils.isChannel(target):
+        return target in irc.state.channels
+    return bool(irc.afterConnect)
+
+
 def truncate_to_word_boundary(text: str, max_chars: int) -> str:
     """Truncate ``text`` to ``max_chars``, breaking at the last word boundary."""
     if max_chars <= 0 or len(text) <= max_chars:

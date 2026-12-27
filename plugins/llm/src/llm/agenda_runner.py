@@ -17,7 +17,7 @@ import supybot.ircmsgs as ircmsgs
 import supybot.schedule as schedule
 from supybot import world
 
-from . import agenda, delivery
+from . import agenda, delivery, scheduled_tasks
 from .delivery import irc_has_caps
 from .identity import Caller
 from .persistence import ReminderRow
@@ -33,6 +33,19 @@ if TYPE_CHECKING:
     from .unattended import UnattendedTurns
 
 WAKEUP_EVENT = "llm_agenda_wakeup"
+
+# How soon to look again for entries that are due while the bot is off the
+# network, or has not joined their channel yet.
+WAITING_RETRY_SECONDS = 15.0
+
+
+def _target_of(row: ReminderRow) -> str:
+    """Where a reminder is delivered.
+
+    A PM reminder stores a nick as its channel (the bot's own, in rows set
+    before the reply target was stored); deliver to the user.
+    """
+    return Caller.from_row(row.nick, row.account, row.channel).reply_target
 
 
 class RunnerHost(Protocol):
@@ -52,6 +65,7 @@ class AgendaRunner:
         self._host = host
         self._wakeup_at: float | None = None
         self._wakeup_lock = threading.Lock()
+        self._waiting = False
 
     def arm(self) -> None:
         """Point the one agenda wakeup at the next reminder or task due.
@@ -72,10 +86,13 @@ class AgendaRunner:
             self._host.log.exception("agenda_arm_failed")
 
     def _arm_locked(self) -> None:
-        at = self._host.agenda.next_due_at()
+        now = time.time()
+        times = [self._host.agenda.next_due_at()]
+        if self._waiting:
+            times.append(now + WAITING_RETRY_SECONDS)
+        at = min((t for t in times if t is not None), default=None)
         if at is None:
             return
-        now = time.time()
         # Limnoria drops events in the past; an overdue entry fires next tick.
         effective = max(at, now + 1)
         current = self._wakeup_at
@@ -96,10 +113,11 @@ class AgendaRunner:
         if self._host._llm_executor.closing:
             return
         try:
-            claim = self._host.agenda.claim_due()
+            claim = self._host.agenda.claim_due(self._deliverable)
         except Exception:
             self._host.log.exception("agenda_claim_failed")
             claim = agenda.Claim(due=[], expired=[])
+        self._waiting = claim.waiting > 0
         for gone in claim.expired:
             self._host.log.info(
                 "agenda_expired kind=%s event=%s fire_at=%.3f",
@@ -120,6 +138,24 @@ class AgendaRunner:
                 )
                 self.finish(due.kind, due.row.event_name, fired_at)
         self.arm()
+
+    def _deliverable(self, row: agenda.AgendaRow) -> bool:
+        """Whether a connection can deliver ``row`` now.
+
+        Limnoria drops its send queue on every reconnect, and at startup the
+        first wakeup comes before the bot has joined anything, so an entry
+        fired then would be settled and never seen.
+        """
+        if isinstance(row, ReminderRow):
+            return self._reminder_irc(row) is not None
+        irc = self._host.scheduled_tasks.connection(row)
+        return irc is not None and delivery.can_reach(irc, scheduled_tasks.target_of(row))
+
+    @staticmethod
+    def _reminder_irc(row: ReminderRow) -> callbacks.Irc | None:
+        """The connection that can deliver a reminder, if any is up."""
+        target = _target_of(row)
+        return next((irc for irc in list(world.ircs) if delivery.can_reach(irc, target)), None)
 
     def finish(self, kind: agenda.Kind, event_name: str, fired_at: float) -> None:
         """Settle a fired entry (reschedule it in place, or remove it) and re-arm.
@@ -169,12 +205,10 @@ class AgendaRunner:
         message = row.message
         event_name = row.event_name
         reply_msgid = row.reply_msgid
-        # A PM reminder stores a nick as its channel (the bot's own, in rows
-        # set before the reply target was stored); deliver to the user.
-        target = Caller.from_row(nick, account, row.channel).reply_target
+        target = _target_of(row)
         submitted = False
         try:
-            active_irc = next(iter(world.ircs), None)
+            active_irc = self._reminder_irc(row)
             if active_irc is None:
                 return
 
