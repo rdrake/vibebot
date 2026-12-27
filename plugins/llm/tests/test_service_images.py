@@ -15,6 +15,7 @@ from llm.safe_fetch import resolves_to_public
 from .conftest import make_completion_response
 
 if TYPE_CHECKING:
+    from pathlib import Path
     from unittest.mock import Mock
 
     from pytest_mock import MockerFixture
@@ -61,6 +62,13 @@ class TestImageSaving:
         assert result is not None
         assert result.startswith("https://example.com/llm/img_")
         assert result.endswith(".png")
+
+    def test_a_url_base_may_end_in_a_slash(self, make_service, tmp_path: Path) -> None:
+        service, _ = make_service(httpRoot=str(tmp_path), httpUrlBase="https://example.com/llm/")
+
+        url = service.web.save_image(b"\x89PNG\r\n\x1a\n" + b"fake image data")
+
+        assert url.startswith("https://example.com/llm/img_")
 
     def testsave_image_magic_bytes_override_extension(self, tmp_path: object) -> None:
         """GIVEN JPEG magic bytes but extension='png' WHEN saving THEN uses jpg."""

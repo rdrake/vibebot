@@ -50,14 +50,23 @@ def _normalize_for_echo(text: str) -> str:
     return cleaned.casefold().rstrip(".!?,;: ")
 
 
+# "hi" answered with "Hi!" is a conversation, not a parrot.
+_GREETING_RE = re.compile(
+    r"(?:hi|hiya|hey|hello|yo|howdy|sup|gm|gn|bye|goodbye|cya|cheers|lol"
+    r"|(?:good )?(?:morning|afternoon|evening|night)|see (?:you|ya)(?: later)?"
+    r"|(?:happy|merry) (?:new year|christmas|xmas|holidays|easter|halloween))"
+)
+
+
 def is_echo_reply(prompt: str, content: str) -> bool:
     """Return True iff ``content`` is just ``prompt`` parroted back.
 
     Returns False when the prompt is empty so an empty/degenerate prompt
-    never matches a (separately handled) empty reply.
+    never matches a (separately handled) empty reply, and for a greeting,
+    where the same words back are the answer.
     """
     norm_prompt = _normalize_for_echo(prompt)
-    if not norm_prompt:
+    if not norm_prompt or _GREETING_RE.fullmatch(norm_prompt):
         return False
     return _normalize_for_echo(content) == norm_prompt
 

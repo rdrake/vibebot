@@ -165,6 +165,48 @@ class TestNextRruleFire:
         assert next_rrule_fire("FREQ=NONSENSE;BLAH", T0) is None
 
 
+class TestRruleEnds:
+    """RFC 5545 section 3.3.10: COUNT is how often a rule fires in all, the
+    first time included, and UNTIL is the last moment it may, inclusive."""
+
+    @pytest.mark.parametrize(
+        "until",
+        ["20270117T080000Z", "20270117T080000", "20270117"],
+        ids=["utc", "local", "whole day"],
+    )
+    def test_a_daily_rule_runs_through_its_until(self, agenda, test_db, clock, until) -> None:
+        """T0 is 08:00 on 15 January, so the 15th, 16th and 17th."""
+        rule = f"FREQ=DAILY;UNTIL={until}"
+        assert not cadence_too_short(None, rule)
+        _reminder(test_db, "r", T0, recurrence_rrule=rule)
+        outcomes = []
+        for _ in range(3):
+            outcomes.append(_fire(agenda, clock, Kind.REMINDER, "r").outcome)
+            clock.now += 86400
+        assert outcomes == [Outcome.RESCHEDULED, Outcome.RESCHEDULED, Outcome.EXHAUSTED]
+
+    def test_a_local_until_is_in_the_owners_zone(self) -> None:
+        """Midnight in Toronto is 05:00 UTC."""
+        rule = "FREQ=HOURLY;UNTIL=20270115T000000"
+        toronto = ZoneInfo("America/Toronto")
+        now = datetime(2027, 1, 15, 3, 30, tzinfo=UTC).timestamp()
+        assert next_rrule_fire(rule, now, toronto) == now + 3600
+        assert next_rrule_fire(rule, now + 3600, toronto) is None
+
+    def test_count_is_the_total_number_of_fires(self, agenda, test_db, clock) -> None:
+        _reminder(test_db, "r", T0, recurrence_rrule="FREQ=DAILY;COUNT=3")
+        outcomes = []
+        for _ in range(3):
+            outcomes.append(_fire(agenda, clock, Kind.REMINDER, "r").outcome)
+            clock.now += 86400
+        assert outcomes == [Outcome.RESCHEDULED, Outcome.RESCHEDULED, Outcome.EXHAUSTED]
+
+    @pytest.mark.parametrize("end", ["UNTIL=soon", "COUNT=few"])
+    def test_an_unreadable_end_is_refused_when_parsed(self, end) -> None:
+        with pytest.raises(ValueError):
+            cadence_too_short(None, f"FREQ=DAILY;{end}")
+
+
 class TestNextFire:
     def test_anchors_to_fire_start_not_turn_end(self, test_db) -> None:
         """A 100s LLM turn does not push an every-5-minutes chain 100s later."""
@@ -229,6 +271,27 @@ class TestClaim:
     def test_slightly_overdue_one_shot_still_fires(self, agenda, test_db, clock) -> None:
         _reminder(test_db, "r", T0 - 3600)
         assert [d.row.event_name for d in agenda.claim_due().due] == ["r"]
+
+    def test_an_undeliverable_entry_waits_unclaimed(self, agenda, test_db, clock) -> None:
+        """An entry due while the bot is offline is kept, and offered again."""
+        _reminder(test_db, "offline", T0 - 1)
+        _reminder(test_db, "online", T0 - 2)
+        _reminder(test_db, "later", T0 + 60)
+
+        claim = agenda.claim_due(lambda row: row.event_name == "online")
+        assert [d.row.event_name for d in claim.due] == ["online"]
+        assert not agenda.firing(Kind.REMINDER, "offline")
+        # The waiting entry is overdue; naming it here would spin the wakeup.
+        assert agenda.next_due_at() == T0 + 60
+        assert agenda.next_due_at(retry_at=T0 + 15) == T0 + 15
+
+        claim = agenda.claim_due()
+        assert [d.row.event_name for d in claim.due] == ["offline"]
+
+    def test_a_stale_one_shot_is_dropped_even_while_undeliverable(self, agenda, test_db) -> None:
+        _reminder(test_db, "old", T0 - EXPIRY_THRESHOLD_SECONDS - 1)
+        claim = agenda.claim_due(lambda _row: False)
+        assert [d.row.event_name for d in claim.expired] == ["old"]
 
 
 class TestFinish:

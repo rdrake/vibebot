@@ -13,8 +13,6 @@ from .context import ContextConfig, ConversationContext, Role
 from .identity import Caller
 
 if TYPE_CHECKING:
-    from supybot.ircmsgs import IrcMsg
-
     from .artist import ImageResult
     from .memories import Memories
     from .persistence import LLMDatabase
@@ -172,7 +170,7 @@ class TurnLog:
                 caller.channel, bot_nick, Role.ASSISTANT, response, config=config
             )
 
-    def record_image(self, msg: IrcMsg, prompt: str, result: ImageResult) -> None:
+    def record_image(self, caller: Caller, prompt: str, result: ImageResult) -> None:
         """One usage row per provider call, under the image model.
 
         A usage row names exactly one model, so a picture cannot share the row
@@ -191,12 +189,11 @@ class TurnLog:
         status = "success"
         if result.error is not None:
             status = "content_blocked" if is_refusal(result.error) else "error"
-        where = Caller.from_msg(msg)
-        nick, channel = where.identity.raw_nick, where.reply_target
+        key, channel = caller.identity.key, caller.reply_target
         try:
             for attempt in blocked:
                 self._host.db.log_usage(
-                    nick,
+                    key,
                     channel,
                     IMAGE_COMMAND,
                     result.model,
@@ -208,7 +205,7 @@ class TurnLog:
                     error_detail=attempt.reason[:200],
                 )
             self._host.db.log_usage(
-                nick,
+                key,
                 channel,
                 IMAGE_COMMAND,
                 result.model,

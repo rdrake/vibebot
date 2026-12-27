@@ -495,12 +495,13 @@ class TestMemeUsageRow:
     """Free, but attributable: one $0 row per render, like draw's per image."""
 
     def test_success_writes_a_zero_cost_row_under_meme_render(self, meme_plugin) -> None:
+        """Booked to the account, where @usage looks for it, not to the nick."""
         plugin, mock_irc, mock_msg = meme_plugin
 
         plugin.meme(mock_irc, mock_msg, ["drake | a | b"])
 
         args, kwargs = plugin.db.log_usage.call_args
-        assert args == ("testnick", "#test", "meme", "meme-render", 0, 0, 0.0)
+        assert args == ("test_account", "#test", "meme", "meme-render", 0, 0, 0.0)
         assert kwargs["prompt"] == "drake | a | b"
         assert kwargs["status"] == "success"
 

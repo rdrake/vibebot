@@ -33,6 +33,7 @@ from . import (
     limnoria_patches,
     meme,
     meme_maker,
+    multiline,
     reminders,
     scheduled_tasks,
     startup,
@@ -298,8 +299,14 @@ class LLM(VerseCommands, PersonalCommands, ServerReplies, callbacks.Plugin):
         if msg.command == "NOTICE":
             self.clock.capture_reply(irc, msg)
             self._lookup.capture_ctcp_reply(irc, msg)
+        if msg.command == "BATCH" and multiline.is_end(msg):
+            question = multiline.whole(msg)
+            if question is None or not self._is_command(question.args[1]):
+                multiline.hide_from_dispatcher(msg)
         if msg.command != "PRIVMSG" or len(msg.args) < 2:
             return msg
+        if ircmsgs.isCtcp(msg) and not ircmsgs.isAction(msg):
+            return msg  # scrubbed of its control codes, a client's VERSION reads as a question
 
         text = msg.args[1]
         # A CTCP ACTION is scrubbed inside its frame: the \x01 delimiters sit
@@ -321,10 +328,9 @@ class LLM(VerseCommands, PersonalCommands, ServerReplies, callbacks.Plugin):
         # with built-in plugins and surface ambiguity errors. We tag
         # msg.addressed=''; callbacks.addressed() reads the cached tag,
         # returns '', and Owner.doPrivmsg skips dispatch.
-        if msg.prefix and not ircutils.strEqual(irc.nick, msg.nick):
-            prefix_chars = conf.supybot.reply.whenAddressedBy.chars()
-            if not text or text[0] not in prefix_chars:
-                msg.tag("addressed", "")
+        from_us = ircutils.strEqual(irc.nick, msg.nick)
+        if msg.prefix and not from_us and not self._is_command(text):
+            msg.tag("addressed", "")
 
         return msg
 
@@ -342,7 +348,23 @@ class LLM(VerseCommands, PersonalCommands, ServerReplies, callbacks.Plugin):
             return ircmsgs.IrcMsg(msg=msg, server_tags=tags)
         return msg
 
+    @staticmethod
+    def _is_command(text: str) -> bool:
+        return text[:1] in tuple(conf.supybot.reply.whenAddressedBy.chars())
+
     def doPrivmsg(self, irc: callbacks.Irc, msg: IrcMsg) -> None:  # noqa: N802
+        """Something was said, in one line."""
+        if not multiline.is_part(irc, msg):
+            self._heard(irc, msg)
+
+    def doBatch(self, irc: callbacks.Irc, msg: IrcMsg) -> None:  # noqa: N802
+        """Something was said, in several lines."""
+        said = multiline.whole(msg)
+        if said is not None and not ircutils.strEqual(irc.nick, said.nick):
+            self.line_ids.note(irc, said)
+            self._heard(irc, said)
+
+    def _heard(self, irc: callbacks.Irc, msg: IrcMsg) -> None:
         """Route addressed text to the assistant; observe channel chatter for context.
 
         Two paths:
@@ -386,8 +408,7 @@ class LLM(VerseCommands, PersonalCommands, ServerReplies, callbacks.Plugin):
             if not text:
                 return
         else:
-            prefix_chars = conf.supybot.reply.whenAddressedBy.chars()
-            if text[0] in prefix_chars:
+            if self._is_command(text):
                 # Explicit command — Limnoria's dispatcher handles it.
                 return
 
@@ -432,6 +453,7 @@ class LLM(VerseCommands, PersonalCommands, ServerReplies, callbacks.Plugin):
             return
 
         line = text if action_body is None else f"* {msg.nick} {action_body}"
+        line = line.replace("\n", " ")  # or a line of it could pass for someone else's
         self.turn_log.add_chatter(self._resolve_caller(irc, msg), channel, line)
 
     def doJoin(self, irc: callbacks.Irc, msg: IrcMsg) -> None:  # noqa: N802
@@ -445,10 +467,12 @@ class LLM(VerseCommands, PersonalCommands, ServerReplies, callbacks.Plugin):
         self._startup_notice.on_joined(irc, channel)
 
     def do376(self, irc: callbacks.Irc, msg: IrcMsg) -> None:  # noqa: N802
-        """End of the MOTD: connected."""
+        """End of the MOTD, or word that there is none: connected."""
         self._startup_notice.on_connected(irc)
         self._sign_on_watches.resend(irc)
         startup.ensure_rejoin_loaded(irc, self.log)
+
+    do422 = do376
 
     def _init_context(self) -> None:
         """Initialize context manager with global defaults (called once at startup).
@@ -456,7 +480,11 @@ class LLM(VerseCommands, PersonalCommands, ServerReplies, callbacks.Plugin):
         Per-channel overrides are read at query time, by ``TurnLog``.
         """
         config = ContextConfig(timeout_minutes=self.registryValue("contextTimeoutMinutes"))
-        self.context = ConversationContext(config, db=self.db)
+        self.context = ConversationContext(
+            config,
+            db=self.db,
+            timeout_for=lambda channel: self.registryValue("contextTimeoutMinutes", channel),
+        )
 
     @contextlib.contextmanager
     def _allow_concurrent(self):

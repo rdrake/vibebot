@@ -89,6 +89,8 @@ class TestAsking:
         host = mocker.MagicMock()
         host.registryValue.side_effect = lambda name: 1 if "Unreg" in name else 60
         host.rate_limits = RateLimits(host)
+        # A logged-out nick's uses count under "!nick" (Identity.key).
+        host.rate_limits.use("ask", "!alice", "unregistered", now=NOW)
         host.rate_limits.use("ask", "alice", "registered", now=NOW)
 
         turns = UnattendedTurns(host)

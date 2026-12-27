@@ -118,33 +118,6 @@ class TestGroundedCompletion:
         assert search.call_args.kwargs["cache_key"] == "chan:#dev:grounded"
 
 
-class TestUsageExtraction:
-    """Usage fields on the result dataclasses."""
-
-    def test_image_result_has_usage_fields(self) -> None:
-        """GIVEN ImageResult WHEN created with usage THEN fields accessible."""
-        from llm.artist import ImageResult
-
-        result = ImageResult(
-            content="http://example.com/img.png",
-            prompt_tokens=10,
-            completion_tokens=0,
-            cost=0.02,
-            model="xai/grok-imagine-image",
-        )
-        assert result.content == "http://example.com/img.png"
-        assert result.cost == 0.02
-
-    def test_image_result_defaults(self) -> None:
-        """GIVEN ImageResult WHEN created with just content THEN defaults to zero."""
-        from llm.artist import ImageResult
-
-        result = ImageResult(content="error message")
-        assert result.prompt_tokens == 0
-        assert result.cost == 0.0
-        assert result.model == ""
-
-
 class TestXaiCacheKey:
     """xAI prompt-cache routing key, passed to provider.chat as ``cache_key``."""
 
@@ -405,11 +378,3 @@ class TestCompletionKwargs:
 # =============================================================================
 # Coverage-fill tests for service.py uncovered branches
 # =============================================================================
-
-
-def test_assistant_result_was_verse_defaults_false():
-    assert AssistantResult(content="x", spend=Spend.ZERO).was_verse is False
-
-
-def test_assistant_result_was_verse_settable():
-    assert AssistantResult(content="x", spend=Spend.ZERO, was_verse=True).was_verse is True

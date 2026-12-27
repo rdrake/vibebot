@@ -43,6 +43,13 @@ class ScheduleLlmTaskResult(NamedTuple):
     note: str | None = None
 
 
+def target_of(row: ScheduledLlmTaskRow) -> str:
+    """Where a task's reply goes: its own target, or the place it was set."""
+    return (
+        row.reply_target or Caller.from_row(row.creator_nick, row.account, row.channel).reply_target
+    )
+
+
 class TasksHost(Protocol):
     """What this module uses from the plugin."""
 
@@ -216,6 +223,11 @@ class ScheduledTasks:
             return None
         return f"reply_target {reply_target}: PM delivery is only allowed to your own nick."
 
+    @staticmethod
+    def connection(row: ScheduledLlmTaskRow) -> Irc | None:
+        """The task's own network, or the first one when that is gone."""
+        return world.getIrc(row.network) or (world.ircs[0] if world.ircs else None)
+
     def fire(self, row: ScheduledLlmTaskRow, fired_at: float) -> None:
         """Fire a due task: runs on the scheduler thread, from the agenda wakeup.
 
@@ -235,7 +247,7 @@ class ScheduledTasks:
         # connection may go stale if IRC reconnects between fire()
         # and worker dispatch — `Delivery.queue` will silently drop
         # writes through the dead connection rather than crash.
-        irc = world.getIrc(row.network) or (world.ircs[0] if world.ircs else None)
+        irc = self.connection(row)
         if irc is None:
             self._host.log.warning(
                 "scheduled_llm_task fire: %s no irc; skipping this fire", event_name
@@ -271,10 +283,7 @@ class ScheduledTasks:
         """
         host = self._host
         now = time.time()
-        if row.reply_target:
-            target = row.reply_target
-        else:
-            target = Caller.from_row(row.creator_nick, row.account, row.channel).reply_target
+        target = target_of(row)
 
         # Auto-cancel on capability revoke. The fired
         # @ask path bypasses Limnoria's wrap-time checkCapability, so we mirror

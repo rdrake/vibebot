@@ -122,6 +122,15 @@ class TestNamesCommand:
         assert sent.command == "NAMES" and sent.args == ("#elsewhere",)
         assert irc.reply.call_args.args[0] == "#elsewhere (3): @alice +bob carol"
 
+    def test_shows_nicks_when_the_server_sends_hostmasks(self, lookup_env) -> None:
+        """Limnoria requests userhost-in-names, so entries are @nick!user@host."""
+        plugin, irc, msg = lookup_env
+        serve_names(plugin, irc, "#elsewhere", ["@alice!a@home.example +bob!b@work.example"])
+
+        plugin.names(irc, msg, ["#elsewhere"])
+
+        assert irc.reply.call_args.args[0] == "#elsewhere (2): @alice +bob"
+
     def test_defaults_to_the_current_channel(self, lookup_env) -> None:
         plugin, irc, msg = lookup_env
         serve_names(plugin, irc, "#test", ["testnick"])

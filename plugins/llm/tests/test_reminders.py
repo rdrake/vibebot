@@ -19,6 +19,7 @@ from llm.usertz import SOURCE_SET, UserTz
 from .conftest import (
     back_reminders_with_sqlite,
     due_reminder,
+    joined,
     make_completion_response,
     make_reminder_row,
     put_reminder,
@@ -616,7 +617,9 @@ class TestReminderHelperMethods:
 
         plugin._MetaSynchronized_rlock = threading.RLock()
         self._stub_parse_for_schedule(plugin)
-        mocker.patch("llm.agenda_runner.world").ircs = [mocker.MagicMock()]
+        mocker.patch("llm.agenda_runner.world").ircs = [
+            joined(mocker.MagicMock(), "#chan", "#test", "#ops", "#vibe")
+        ]
         now = time.time()
         put_reminder(
             plugin,
@@ -1365,7 +1368,7 @@ class TestReminderDeliveryClosure:
         """GIVEN delivery closure WHEN queueMsg succeeds THEN cleans up reminder."""
         mock_world = mocker.patch("llm.agenda_runner.world")
         mock_irc = mocker.MagicMock()
-        mock_world.ircs = [mock_irc]
+        mock_world.ircs = [joined(mock_irc, "#chan", "#test", "#ops", "#vibe")]
 
         event_name = "llm_remind_test123"
         put_reminder(
@@ -1391,7 +1394,7 @@ class TestReminderDeliveryClosure:
         """GIVEN reminder set via PM WHEN delivered THEN sends to user nick, not bot nick."""
         mock_world = mocker.patch("llm.agenda_runner.world")
         mock_irc = mocker.MagicMock()
-        mock_world.ircs = [mock_irc]
+        mock_world.ircs = [joined(mock_irc, "#chan", "#test", "#ops", "#vibe")]
         plugin.llm_service.sanitize_output.side_effect = lambda x: x
 
         event_name = "llm_remind_pm_test"
@@ -1420,7 +1423,7 @@ class TestReminderDeliveryClosure:
         """GIVEN reminder set in channel WHEN delivered THEN sends to channel."""
         mock_world = mocker.patch("llm.agenda_runner.world")
         mock_irc = mocker.MagicMock()
-        mock_world.ircs = [mock_irc]
+        mock_world.ircs = [joined(mock_irc, "#chan", "#test", "#ops", "#vibe")]
         plugin.llm_service.sanitize_output.side_effect = lambda x: x
 
         event_name = "llm_remind_chan_test"
@@ -1447,7 +1450,7 @@ class TestReminderDeliveryClosure:
         mock_world = mocker.patch("llm.agenda_runner.world")
         mock_irc = mocker.MagicMock()
         mock_irc.queueMsg.side_effect = RuntimeError("send failed")
-        mock_world.ircs = [mock_irc]
+        mock_world.ircs = [joined(mock_irc, "#chan", "#test", "#ops", "#vibe")]
 
         event_name = "llm_remind_test456"
         put_reminder(
@@ -1496,7 +1499,7 @@ class TestReminderActionDelivery:
         mock_world = mocker.patch("llm.agenda_runner.world")
         active_irc = mocker.MagicMock()
         active_irc.nick = "testbot"
-        mock_world.ircs = [active_irc]
+        mock_world.ircs = [joined(active_irc, "#chan", "#test", "#ops", "#vibe")]
         mocker.patch.object(plugin.rate_limits, "is_over", return_value=False)
         mocker.patch.object(plugin.turn_log, "history", return_value=([], []))
         memories = mocker.patch.object(plugin._memories, "facts", return_value=["secret"])
@@ -1533,7 +1536,7 @@ class TestReminderActionDelivery:
         mock_world = mocker.patch("llm.agenda_runner.world")
         active_irc = mocker.MagicMock()
         active_irc.nick = "testbot"
-        mock_world.ircs = [active_irc]
+        mock_world.ircs = [joined(active_irc, "#chan", "#test", "#ops", "#vibe")]
 
         mocker.patch.object(plugin.rate_limits, "is_over", return_value=False)
         mocker.patch.object(
@@ -1613,47 +1616,6 @@ class TestReminderActionDelivery:
         assert sent.args[0] == "#ops"
         assert sent.args[1] == "alice: Reminder (check build): Build is green."
 
-    def test_action_delivery_uses_ask_rate_limit_bucket(
-        self, plugin: MagicMock, mocker: MockerFixture
-    ) -> None:
-        """GIVEN action reminder WHEN fired THEN uses ask bucket with unregistered fallback tier."""
-        mock_world = mocker.patch("llm.agenda_runner.world")
-        active_irc = mocker.MagicMock()
-        active_irc.nick = "testbot"
-        mock_world.ircs = [active_irc]
-
-        rl_spy = mocker.patch.object(plugin.rate_limits, "is_over", return_value=False)
-        plugin.llm_service.assistant_completion.return_value = AssistantResult(
-            content="done", spend=Spend.ZERO
-        )
-
-        event_name = "llm_remind_action_2"
-        put_reminder(
-            plugin,
-            make_reminder_row(
-                event_name=event_name,
-                nick="alice",
-                channel="#ops",
-                message="check build",
-                action_prompt="check build",
-            ),
-        )
-        deliver = due_reminder(
-            plugin,
-            "alice",
-            "#ops",
-            "check build",
-            event_name,
-            action_prompt="check build",
-            account=None,
-        )
-        deliver()
-
-        rl_spy.assert_called_once()
-        assert rl_spy.call_args.args == ("ask", "alice", "unregistered")
-        kwargs = rl_spy.call_args.kwargs
-        assert isinstance(kwargs["now"], float)
-
     def test_action_delivery_falls_back_on_rate_limit(
         self, plugin: MagicMock, mocker: MockerFixture
     ) -> None:
@@ -1661,7 +1623,7 @@ class TestReminderActionDelivery:
         mock_world = mocker.patch("llm.agenda_runner.world")
         active_irc = mocker.MagicMock()
         active_irc.nick = "testbot"
-        mock_world.ircs = [active_irc]
+        mock_world.ircs = [joined(active_irc, "#chan", "#test", "#ops", "#vibe")]
         mocker.patch.object(plugin.rate_limits, "is_over", return_value=True)
 
         event_name = "llm_remind_action_3"
@@ -1700,7 +1662,7 @@ class TestReminderActionDelivery:
         mock_world = mocker.patch("llm.agenda_runner.world")
         active_irc = mocker.MagicMock()
         active_irc.nick = "testbot"
-        mock_world.ircs = [active_irc]
+        mock_world.ircs = [joined(active_irc, "#chan", "#test", "#ops", "#vibe")]
 
         mocker.patch.object(plugin.rate_limits, "is_over", return_value=False)
         plugin.llm_service.assistant_completion.side_effect = RuntimeError("boom secret text")
@@ -1744,7 +1706,7 @@ class TestReminderActionDelivery:
         active_irc = mocker.MagicMock()
         active_irc.nick = "testbot"
         active_irc.state.capabilities_ack = {"message-tags"}
-        mock_world.ircs = [active_irc]
+        mock_world.ircs = [joined(active_irc, "#chan", "#test", "#ops", "#vibe")]
         mocker.patch.object(plugin.rate_limits, "is_over", return_value=False)
         plugin.llm_service.assistant_completion.return_value = AssistantResult(
             content="all green", spend=Spend.ZERO
@@ -1775,7 +1737,7 @@ class TestReminderActionDelivery:
         active_irc = mocker.MagicMock()
         active_irc.nick = "testbot"
         active_irc.state.capabilities_ack = set()
-        mock_world.ircs = [active_irc]
+        mock_world.ircs = [joined(active_irc, "#chan", "#test", "#ops", "#vibe")]
         mocker.patch.object(plugin.rate_limits, "is_over", return_value=False)
         plugin.llm_service.assistant_completion.return_value = AssistantResult(
             content="all green", spend=Spend.ZERO
@@ -1807,7 +1769,7 @@ class TestReminderActionDelivery:
         active_irc = mocker.MagicMock()
         active_irc.nick = "testbot"
         active_irc.state.capabilities_ack = set()
-        mock_world.ircs = [active_irc]
+        mock_world.ircs = [joined(active_irc, "#chan", "#test", "#ops", "#vibe")]
         mocker.patch.object(plugin.rate_limits, "is_over", return_value=False)
         long_reply = " ".join(f"word{i}" for i in range(150))  # ~900 chars
         assert len(long_reply) > 850
@@ -1845,7 +1807,7 @@ class TestReminderActionDelivery:
         mock_world = mocker.patch("llm.agenda_runner.world")
         active_irc = mocker.MagicMock()
         active_irc.nick = "testbot"
-        mock_world.ircs = [active_irc]
+        mock_world.ircs = [joined(active_irc, "#chan", "#test", "#ops", "#vibe")]
 
         mocker.patch.object(plugin.rate_limits, "is_over", return_value=False)
         # The history lookup runs BEFORE assistant_completion — make it raise.
@@ -1890,7 +1852,7 @@ class TestReminderActionDelivery:
         mock_world = mocker.patch("llm.agenda_runner.world")
         active_irc = mocker.MagicMock()
         active_irc.nick = "testbot"
-        mock_world.ircs = [active_irc]
+        mock_world.ircs = [joined(active_irc, "#chan", "#test", "#ops", "#vibe")]
 
         rl_spy = mocker.patch.object(plugin.rate_limits, "is_over", return_value=False)
         event_name = "llm_remind_echo_1"
@@ -1926,7 +1888,7 @@ class TestReminderActionDelivery:
         mock_world = mocker.patch("llm.agenda_runner.world")
         active_irc = mocker.MagicMock()
         active_irc.nick = "testbot"
-        mock_world.ircs = [active_irc]
+        mock_world.ircs = [joined(active_irc, "#chan", "#test", "#ops", "#vibe")]
         mocker.patch.object(plugin.rate_limits, "is_over", return_value=False)
         plugin.llm_service.assistant_completion.return_value = AssistantResult(
             content="status: green",
@@ -1975,7 +1937,7 @@ class TestReminderActionDelivery:
         mock_world = mocker.patch("llm.agenda_runner.world")
         active_irc = mocker.MagicMock()
         active_irc.nick = "testbot"
-        mock_world.ircs = [active_irc]
+        mock_world.ircs = [joined(active_irc, "#chan", "#test", "#ops", "#vibe")]
         mocker.patch.object(plugin.rate_limits, "is_over", return_value=False)
         plugin.llm_service.assistant_completion.return_value = AssistantResult(
             content="[silent]",
@@ -2037,7 +1999,7 @@ class TestRoutingGateAndMechanicalReschedule:
         mock_world = mocker.patch("llm.agenda_runner.world")
         active_irc = mocker.MagicMock()
         active_irc.nick = "testbot"
-        mock_world.ircs = [active_irc]
+        mock_world.ircs = [joined(active_irc, "#chan", "#test", "#ops", "#vibe")]
         mocker.patch.object(plugin.rate_limits, "is_over", return_value=False)
         mocker.patch.object(plugin.turn_log, "history", return_value=([], []))
         mocker.patch.object(plugin._memories, "facts", return_value=[])

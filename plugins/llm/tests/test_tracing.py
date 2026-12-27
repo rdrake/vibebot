@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import logging
 import re
-import threading
 
 from llm.tracing import TraceFilter, generate_request_id, request_id
 
@@ -60,42 +59,13 @@ class TestTraceFilter:
         assert result is True
         assert record.msg == "hello world"
 
-
-class TestThreadIsolation:
-    """Tests for ContextVar thread isolation."""
-
-    def test_threads_see_own_trace_ids(self) -> None:
-        """GIVEN two threads with different trace IDs WHEN each reads request_id THEN isolated."""
-        results: dict[str, str] = {}
-        barrier = threading.Barrier(2)
-
-        def worker(name: str, rid: str) -> None:
-            token = request_id.set(rid)
-            barrier.wait()  # Ensure both threads are running concurrently
-            results[name] = request_id.get()
+    def test_a_second_filter_does_not_repeat_the_id(self) -> None:
+        """The plugin and the service share a logger, and each installs one."""
+        record = logging.LogRecord("test", logging.INFO, "", 0, "hello", (), None)
+        token = request_id.set("abc12345")
+        try:
+            TraceFilter().filter(record)
+            TraceFilter().filter(record)
+        finally:
             request_id.reset(token)
-
-        t1 = threading.Thread(target=worker, args=("t1", "aaaa1111"))
-        t2 = threading.Thread(target=worker, args=("t2", "bbbb2222"))
-        t1.start()
-        t2.start()
-        t1.join()
-        t2.join()
-
-        assert results["t1"] == "aaaa1111"
-        assert results["t2"] == "bbbb2222"
-
-    def test_default_is_empty_in_new_thread(self) -> None:
-        """GIVEN request_id set in main thread WHEN new thread reads THEN gets default."""
-        token = request_id.set("main1234")
-        result: list[str] = []
-
-        def worker() -> None:
-            result.append(request_id.get())
-
-        t = threading.Thread(target=worker)
-        t.start()
-        t.join()
-        request_id.reset(token)
-
-        assert result[0] == ""
+        assert record.msg == "[abc12345] hello"

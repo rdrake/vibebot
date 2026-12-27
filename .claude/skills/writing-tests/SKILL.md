@@ -23,7 +23,7 @@ When the code disagrees with the contract, you have found a code bug. Keep the t
 
 A test earns its place when it pins one effect that someone downstream depends on. These are the effects the old suite most often left unasserted:
 
-- **Wire output.** The exact line sent to IRC, and where it went. A reply addressed to the bot's own nick in a PM is a real incident class.
+- **Wire output.** What was sent to IRC, and where it went. Match the exact text only where something parses it (protocol, stored data, a provider payload) or where the text is the feature. For a message people read, assert the fact it has to carry: the reminder's text, the link, the amount. A reply addressed to the bot's own nick in a PM is a real incident class.
 - **The tool-result envelope.** `ok`, or `error` with its message, exactly as the model receives it. The model narrated verse acts that never happened because a failure path returned `ok=True`.
 - **Spend.** The tokens and cost that get booked, including on failure, refusal and rewrite paths. A booked `$0` is usually a bug.
 - **Stored rows.** What is in SQLite after the call, especially before anything gets deleted. Compaction must write the summary before it drops the event.
@@ -44,10 +44,28 @@ The thinning removed about 690 tests that pinned nothing. Their kinds, so you re
 
 ## 3. Use real collaborators; fake only the edges
 
+**Start with the `bot` fixture** (`tests/integration/`). It is the whole plugin in Limnoria with its real registry, scheduler and SQLite, connected over a socket to Ergo, a small IRCv3 server. Alice, Bob and whoever else you name are clients on that server. The test says things as them and reads what they see; only the model and the clock are fake:
+
+```python
+def test_a_reminder_is_said_at_its_time(bot):
+    bot.model.will_say(json.dumps({"action": "schedule", "seconds": 3600, "message": "tea"}))
+    bot.hears("alice", "@remind in an hour tea", account="alice")
+    [said] = bot.later(3601)
+    assert "tea" in said
+```
+
+- `bot.cut_off()`, `bot.reconnect()`, `bot.join()`, `bot.stop()` and `bot.start()` cover outages and restarts. `bot.person("alice").send(...)` sends any IRC line as her. `setting("plugins.LLM.x", value, CHANNEL)` changes one setting.
+- Let the server produce the message. `bot.receive()` hands the bot a raw line, so what it tests is your idea of a server; keep it for lines no client can make Ergo send, such as a bouncer's replay.
+- The test fails by itself when the model is asked something unscripted, or when anything is logged as an error.
+- Such a test takes about 60 ms and names nothing inside the plugin, so a refactor leaves it alone. The bugs were where the plugin meets Limnoria and the server: moving these tests from a hand-written server to Ergo turned up four that the hand-written one had hidden.
+- AfterNET runs Nefarious, not Ergo. `make test-nefarious` runs the same tests on it in Docker, and so does CI. Where the two differ, Nefarious is the contract. To test a newer one, change `IMAGE` in `tests/integration/nefarious.py`.
+
+Test a module directly, without the plugin, when it is a calculation or a parser with many cases. `plugin_env` and the other `MagicMock` fixtures are the old way: don't add tests to them, and move a test over when a change breaks it for a reason users would not notice.
+
 - **Storage:** real SQLite on `tmp_path`. For the plugin fixture's mocked DB, `conftest.back_reminders_with_sqlite` routes the reminder calls to a real store.
 - **Time:** a fake clock passed in. Never sleep and hope. `test_agenda.py` shows the pattern.
 - **HTTP:** a local `ThreadingHTTPServer` with one path per behaviour. `test_pinned_fetch.py` shows the pattern. Inject `resolve`/`allow` rather than patching sockets.
-- **Boundaries you can't run:** mock only the provider API and the IRC connection. The behaviour under test runs for real, including any helpers it relies on. A mocked-out subject once hid a real bug under six passing tests.
+- **Boundaries you can't run:** mock only the provider API and the IRC server. The behaviour under test runs for real, including any helpers it relies on. A mocked-out subject once hid a real bug under six passing tests.
 
 Fixture traps that have cost hours:
 

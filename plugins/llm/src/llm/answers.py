@@ -511,7 +511,7 @@ class Answers:
         """The ``generate_image`` tool. It records its own spend; see
         ``TurnLog.record_image``."""
         result = self._host.llm_service.artist.draw(prompt, irc=irc, msg=msg, aspect=aspect)
-        self._host.turn_log.record_image(msg, prompt, result)
+        self._host.turn_log.record_image(self._host._resolve_caller(irc, msg), prompt, result)
         return ToolCallbackResult(
             not result.error, result.content, reworded=result.rewritten_prompt is not None
         )

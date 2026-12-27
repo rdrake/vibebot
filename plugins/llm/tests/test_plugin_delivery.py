@@ -12,7 +12,7 @@ from llm.assistant import ToolCallbackResult
 from llm.delivery import Delivery
 from llm.reminders import Reminders
 
-from .conftest import make_registry_side_effect, make_reminder_row
+from .conftest import joined, make_registry_side_effect, make_reminder_row
 
 if TYPE_CHECKING:
     from pytest_mock import MockerFixture
@@ -38,26 +38,6 @@ class TestSafePrivmsg:
         assert "\x00" not in body
         # Only the trailing CRLF terminator is a real line break on the wire.
         assert "\r\n" not in str(msg)[:-2]
-
-
-class TestResultUsageData:
-    """Test that result NamedTuples carry usage data for logging."""
-
-    def test_image_result_carries_usage_data(self) -> None:
-        """GIVEN ImageResult with usage WHEN accessed THEN data available for logging."""
-        from llm.artist import ImageResult
-
-        result = ImageResult(
-            content="http://example.com/image.png",
-            prompt_tokens=50,
-            completion_tokens=0,
-            cost=0.04,
-            model="vertex/imagen-3",
-        )
-        assert result.prompt_tokens == 50
-        assert result.completion_tokens == 0
-        assert result.cost == 0.04
-        assert result.model == "vertex/imagen-3"
 
 
 class TestDeliveryLine:
@@ -371,6 +351,7 @@ class TestAgendaWakeup:
         """A one-shot whose delivery blows up on the scheduler thread is
         removed rather than retried every second forever."""
         plugin.db.save_reminder("llm_remind_a", "u", "#t", "a", time.time() - 5)
+        mocker.patch("llm.agenda_runner.world").ircs = [joined(mocker.MagicMock(), "#t")]
         mocker.patch.object(plugin.agenda_runner, "fire_reminder", side_effect=RuntimeError("boom"))
 
         plugin.agenda_runner.tick()

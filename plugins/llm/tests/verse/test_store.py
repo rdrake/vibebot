@@ -10,7 +10,9 @@ import time
 from pathlib import Path
 
 import pytest
-from llm.verse.store import db_path_for_channel
+from llm.identity import Identity
+from llm.verse.store import VerseStore, db_path_for_channel
+from llm.verse.stores import find_avatar
 
 from .conftest import add_alias, link_avatar
 
@@ -439,7 +441,7 @@ class TestAvatarLinkCrud:
         eid = store.add_entity("avatar", "Alice", "")
         link_avatar(store, eid, nick="Alice", account="alice@network")
         assert store.find_avatar_by_account("alice@network") == eid
-        assert store.find_avatar_by_account("Alice@Network") is None  # case-sensitive
+        assert store.find_avatar_by_account("Alice@Network") == eid
 
     def test_find_by_nick_case_insensitive(self, verse_db_dir: Path) -> None:
         from llm.verse.store import VerseStore
@@ -542,6 +544,13 @@ class TestOptInAvatar:
         # Only one avatar entity
         avatars = store.list_entities_by_kind("avatar")
         assert len(avatars) == 1
+
+    def test_an_account_keeps_its_avatar_however_it_is_spelled(self, verse_db_dir: Path) -> None:
+        store = VerseStore(verse_db_dir, "#afnet")
+        first = store.opt_in_avatar("ally", "Alice", "")
+        again = store.opt_in_avatar("ally", "alice", "")
+        assert again.entity_id == first.entity_id
+        assert find_avatar(store, Identity("ally", "ALICE")) == first.entity_id
 
     def test_re_opt_in_preserves_moved_location(self, verse_db_dir: Path) -> None:
         """GIVEN an active avatar that has moved away from its starter place

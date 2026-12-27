@@ -16,6 +16,7 @@ import supybot.log as log
 import supybot.schedule as schedule
 
 from .assistant import ToolCallbackResult
+from .json_reply import extract_json_object
 from .prompts import MEMORY_CLEANUP_PROMPT, MEMORY_EXTRACTION_PROMPT
 
 if TYPE_CHECKING:
@@ -351,13 +352,11 @@ def plan_cleanup(
             timeout=timeout,
             json_reply=True,
         )
-        content = reply.text.strip()
-        parsed = json.loads(content)
     except Exception as e:
         return CleanupResult(error=f"LLM call failed: {e}")
 
-    # Validate structure
-    if not isinstance(parsed, dict):
+    parsed = extract_json_object(reply.text)
+    if parsed is None:
         return CleanupResult(error="Response is not a JSON object")
 
     drop = parsed.get("drop", [])

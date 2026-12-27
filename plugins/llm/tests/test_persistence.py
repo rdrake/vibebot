@@ -341,6 +341,14 @@ class TestFilteredUsageSummary:
         assert summary.total_requests == 2
         assert summary.total_cost == pytest.approx(0.03)
 
+    def test_channel_name_case_does_not_matter(self, test_db: LLMDatabase) -> None:
+        """IRC names fold case: @usage #general covers rows logged as #General."""
+        test_db.log_usage("alice", "#General", "ask", "gpt-4", 100, 50, 0.01)
+
+        assert test_db.get_usage_summary_for_channel("#general").total_requests == 1
+        assert test_db.get_usage_summary_for_nick("Alice", channel="#general").total_requests == 1
+        assert test_db.get_channel_rank("#general").rank == 1
+
     def test_channel_summary_with_since_filter(self, test_db: LLMDatabase) -> None:
         """GIVEN old and new usage WHEN filtering by since THEN only recent counted."""
         conn = test_db._connect()

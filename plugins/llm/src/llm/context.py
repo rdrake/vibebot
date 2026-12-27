@@ -9,6 +9,8 @@ from threading import Lock
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from .persistence import LLMDatabase
 
 # Minimum interval between full prune sweeps (seconds).
@@ -63,16 +65,25 @@ class ConversationContext:
     per-channel configuration without having to mutate shared state.
     """
 
-    def __init__(self, config: ContextConfig, *, db: LLMDatabase | None = None) -> None:
+    def __init__(
+        self,
+        config: ContextConfig,
+        *,
+        db: LLMDatabase | None = None,
+        timeout_for: Callable[[str], int] | None = None,
+    ) -> None:
         """Initialize context manager.
 
         Args:
             config: Default context configuration (used when callers
                 do not supply a per-call override)
             db: Optional database for persistence (None = in-memory only)
+            timeout_for: The timeout in minutes for a channel, for the sweeps
+                that cover every channel at once (None = ``config``'s)
         """
         self.config = config
         self._db = db
+        self._timeout_for = timeout_for or (lambda _channel: config.timeout_minutes)
         self._log = logging.getLogger("supybot.plugins.LLM")
         self._lock = Lock()
         # Key: (nick, channel) -> Conversation
@@ -105,15 +116,14 @@ class ConversationContext:
         assert self._db is not None
         log = logging.getLogger("supybot.plugins.LLM")
         rows = self._db.load_conversations()
-        timeout_seconds = self.config.timeout_minutes * 60
-        now = time.time()
         loaded = 0
         for nick, channel, messages, last_activity in rows:
-            if now - last_activity > timeout_seconds:
+            conversation = Conversation(messages=messages, last_activity=last_activity)
+            if self._is_expired(conversation, self._timeout_for(channel)):
                 self._best_effort_db("startup delete", "delete_conversation", nick, channel)
                 continue
             key = (nick, channel)  # already lowercased by load_conversations
-            self._conversations[key] = Conversation(messages=messages, last_activity=last_activity)
+            self._conversations[key] = conversation
             loaded += 1
         if loaded:
             log.info("Loaded %i conversation(s) from database", loaded)
@@ -134,18 +144,10 @@ class ConversationContext:
         """Return the per-call config or fall back to the instance default."""
         return config if config is not None else self.config
 
-    def _is_expired(self, conversation: Conversation, cfg: ContextConfig) -> bool:
-        """Check if a conversation has expired.
-
-        Args:
-            conversation: Conversation to check
-            cfg: Configuration to use for the timeout check
-
-        Returns:
-            True if expired
-        """
-        timeout_seconds = cfg.timeout_minutes * 60
-        return time.time() - conversation.last_activity > timeout_seconds
+    @staticmethod
+    def _is_expired(conversation: Conversation, timeout_minutes: int) -> bool:
+        """True after more than ``timeout_minutes`` of quiet."""
+        return time.time() - conversation.last_activity > timeout_minutes * 60
 
     @staticmethod
     def _is_stale(conversation: Conversation, max_age_seconds: int | None) -> bool:
@@ -157,7 +159,7 @@ class ConversationContext:
             return False
         return time.time() - conversation.last_activity > max_age_seconds
 
-    def _prune_expired(self, cfg: ContextConfig, *, force: bool = False) -> None:
+    def _prune_expired(self, *, force: bool = False) -> None:
         """Remove expired conversations. Must be called with lock held.
 
         Pruning is throttled to at most once per ``_PRUNE_INTERVAL`` seconds
@@ -169,11 +171,10 @@ class ConversationContext:
             return
         self._last_prune = now
 
-        # Use instance default config for prune sweep to avoid
-        # cross-channel config mismatch (see design doc).
-        prune_cfg = self.config
         expired_keys = [
-            key for key, conv in self._conversations.items() if self._is_expired(conv, prune_cfg)
+            key
+            for key, conv in self._conversations.items()
+            if self._is_expired(conv, self._timeout_for(key[1]))
         ]
         for key in expired_keys:
             del self._conversations[key]
@@ -181,7 +182,9 @@ class ConversationContext:
 
         # Also prune expired channel contexts
         expired_channels = [
-            ch for ch, ctx in self._channel_contexts.items() if self._is_expired(ctx, prune_cfg)
+            ch
+            for ch, ctx in self._channel_contexts.items()
+            if self._is_expired(ctx, self._timeout_for(ch))
         ]
         for ch in expired_channels:
             del self._channel_contexts[ch]
@@ -208,13 +211,13 @@ class ConversationContext:
         """
         with self._lock:
             cfg = self._effective(config)
-            self._prune_expired(cfg)
+            self._prune_expired()
 
             key = self._get_key(nick, channel)
-            if key not in self._conversations:
-                self._conversations[key] = Conversation()
-
-            conv = self._conversations[key]
+            conv = self._conversations.get(key)
+            # The sweep is throttled, so an expired conversation can still be here.
+            if conv is None or self._is_expired(conv, cfg.timeout_minutes):
+                conv = self._conversations[key] = Conversation()
             conv.messages.append({"role": role, "content": content})
             conv.last_activity = time.time()
 
@@ -251,12 +254,12 @@ class ConversationContext:
         """
         with self._lock:
             cfg = self._effective(config)
-            self._prune_expired(cfg)
+            self._prune_expired()
 
             key = self._get_key(nick, channel)
             conv = self._conversations.get(key)
 
-            if conv is None or self._is_expired(conv, cfg):
+            if conv is None or self._is_expired(conv, cfg.timeout_minutes):
                 return []
 
             if self._is_stale(conv, max_age_seconds):
@@ -288,13 +291,12 @@ class ConversationContext:
         """
         with self._lock:
             cfg = self._effective(config)
-            self._prune_expired(cfg)
+            self._prune_expired()
 
             ch_key = channel.lower()
-            if ch_key not in self._channel_contexts:
-                self._channel_contexts[ch_key] = Conversation()
-
-            ctx = self._channel_contexts[ch_key]
+            ctx = self._channel_contexts.get(ch_key)
+            if ctx is None or self._is_expired(ctx, cfg.timeout_minutes):
+                ctx = self._channel_contexts[ch_key] = Conversation()
             ctx.messages.append({"nick": nick, "role": role, "content": content})
             ctx.last_activity = time.time()
 
@@ -325,12 +327,12 @@ class ConversationContext:
         """
         with self._lock:
             cfg = self._effective(config)
-            self._prune_expired(cfg)
+            self._prune_expired()
 
             ch_key = channel.lower()
             ctx = self._channel_contexts.get(ch_key)
 
-            if ctx is None or self._is_expired(ctx, cfg):
+            if ctx is None or self._is_expired(ctx, cfg.timeout_minutes):
                 return []
 
             if self._is_stale(ctx, max_age_seconds):
@@ -393,7 +395,7 @@ class ConversationContext:
             key = self._get_key(nick, channel)
             conv = self._conversations.get(key)
 
-            if conv is None or self._is_expired(conv, cfg):
+            if conv is None or self._is_expired(conv, cfg.timeout_minutes):
                 return {
                     "message_count": 0,
                     "max_messages": cfg.max_messages,
@@ -417,7 +419,7 @@ class ConversationContext:
             Dictionary with current statistics
         """
         with self._lock:
-            self._prune_expired(self.config, force=True)
+            self._prune_expired(force=True)
 
             total_messages = sum(len(conv.messages) for conv in self._conversations.values())
             channel_messages = sum(len(ctx.messages) for ctx in self._channel_contexts.values())

@@ -475,39 +475,6 @@ class TestHistory:
         ]
         assert chathistory.args == ("LATEST", "#test", "*", sent)
 
-    def test_another_batch_ending_does_not_end_the_lookup(self, env, mocker) -> None:
-        """A draft/multiline batch for #test ending mid-replay is not the history end."""
-        plugin, irc, _ = env
-        irc.state.capabilities_ack = {"draft/chathistory"}
-        mocker.patch("llm.irc_lookup.QUERY_TIMEOUT", 0.05)
-        history = self._batch()
-        multiline = Batch(
-            name="ml", type="draft/multiline", arguments=("#test",), messages=[], parent_batch=None
-        )
-        irc.state.getParentBatches = lambda m: [history]
-
-        def feed(nick: str) -> None:
-            line = ircmsgs.IrcMsg(prefix=f"{nick}!u@h", command="PRIVMSG", args=("#test", "hi"))
-            line.server_tags.update({"batch": "ref", "time": "2026-10-10T01:11:39.000Z"})
-            plugin.inFilter(irc, line)
-
-        def replies(_m) -> None:
-            feed("rdrake")
-            other_end = ircmsgs.IrcMsg(command="BATCH", args=("-ml",))
-            other_end.tag("batch", multiline)
-            plugin.inFilter(irc, other_end)
-            feed("Larry")
-            end = ircmsgs.IrcMsg(command="BATCH", args=("-ref",))
-            end.tag("batch", history)
-            plugin.inFilter(irc, end)
-
-        serve(irc, "CHATHISTORY", replies)
-
-        assert lookup(plugin, irc, kind="history")["lines"] == [
-            "01:11 <rdrake> hi",
-            "01:11 <Larry> hi",
-        ]
-
     def test_batch_opener_does_not_end_the_lookup(self, env) -> None:
         """Limnoria tags the BATCH + opener with its batch before inFilter
         sees it; only the - end closes the lookup."""

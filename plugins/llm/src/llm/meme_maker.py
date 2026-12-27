@@ -437,7 +437,7 @@ class MemeMaker:
         """Book one ``meme`` usage row. A failure here never costs the user the meme."""
         try:
             self._host.db.log_usage(
-                caller.identity.raw_nick,
+                caller.identity.key,
                 caller.reply_target,
                 "meme",
                 model,

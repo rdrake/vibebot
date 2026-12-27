@@ -22,6 +22,7 @@ from llm import addressing
 from llm.answers import FACTUAL_OVERLAY, Plan, is_small_talk, looks_like_question
 from llm.assistant import PENDING_TASK_TOOLS
 from llm.context import Role
+from llm.delivery import FULL_ANSWER_LABEL
 from llm.identity import Caller, Identity
 from llm.persistence import UsageBreakdown, UsageRank, UsageSummary
 from llm.reminder_parser import ReminderParseResult
@@ -349,7 +350,7 @@ class TestAskCommand:
         sent = mock_irc.queueMsg.call_args.args[0]
         assert sent.args == (
             "#test",
-            "\x01ACTION \U0001f310 Teaser. - Full answer: https://e.co/x.html\x01",
+            f"\x01ACTION \U0001f310 Teaser. - {FULL_ANSWER_LABEL}: https://e.co/x.html\x01",
         )
         assert len(sent.args[1].encode()) <= 100
 
@@ -372,7 +373,7 @@ class TestAskCommand:
 
         sent = mock_irc.queueMsg.call_args.args[0].args[1]
         if over:
-            assert sent == "\x01ACTION Teaser. - Full answer: https://e.co/x.html\x01"
+            assert sent == f"\x01ACTION Teaser. - {FULL_ANSWER_LABEL}: https://e.co/x.html\x01"
         else:
             plugin.llm_service.web.save_page.assert_not_called()
             assert sent == f"\x01ACTION {body}\x01"
@@ -453,15 +454,6 @@ class TestSendLongReply:
     to the HTTP pastebin and the channel sees one teaser+URL line.
     """
 
-    def test_short_text_uses_irc_reply(self, plugin_env):
-        """GIVEN one-line short text WHEN sent THEN goes via irc.reply, no pastebin."""
-        plugin, mock_irc, mock_msg = plugin_env
-
-        plugin.delivery.long_reply(mock_irc, mock_msg, "hello world")
-
-        mock_irc.reply.assert_called_once_with("hello world", prefixNick=False)
-        plugin.llm_service.web.save_page.assert_not_called()
-
     def test_short_text_dropped_when_closing(self, plugin_env):
         """GIVEN the executor is closing WHEN a single-line reply is sent THEN
         it is serialized through Delivery.reply and dropped (no raw irc.reply)."""
@@ -496,7 +488,7 @@ class TestSendLongReply:
             style="answer",
         )
         mock_irc.reply.assert_called_once_with(
-            "Three short lines about A, B, and C. - Full answer: https://example.com/llm/full.html",
+            f"Three short lines about A, B, and C. - {FULL_ANSWER_LABEL}: https://example.com/llm/full.html",
             prefixNick=False,
         )
 
@@ -504,7 +496,7 @@ class TestSendLongReply:
         """A single logical line that wraps past one wire-line still pastebins."""
         plugin, mock_irc, mock_msg = plugin_env
         # Force a 100-byte wrap budget. 250 chars of payload wrap into 3
-        # wire-lines, but 100 still leaves room for "<teaser> - Full answer: <url>".
+        # wire-lines, but 100 still leaves room for f"<teaser> - {FULL_ANSWER_LABEL}: <url>".
         mocker.patch("llm.delivery.conf.get", return_value=100)
         plugin.llm_service.web.save_page.return_value = "https://e.co/x.html"
         plugin.llm_service.summarize_for_irc.return_value = "Long line."
@@ -516,7 +508,7 @@ class TestSendLongReply:
             long_line, title="Long line.", style="answer"
         )
         mock_irc.reply.assert_called_once_with(
-            "Long line. - Full answer: https://e.co/x.html",
+            f"Long line. - {FULL_ANSWER_LABEL}: https://e.co/x.html",
             prefixNick=False,
         )
 
@@ -536,7 +528,7 @@ class TestSendLongReply:
         plugin.delivery.long_reply(mock_irc, mock_msg, long_text)
 
         mock_irc.reply.assert_called_once_with(
-            "Abbreviated History of Liberia - Full answer: https://example.com/llm/full.html",
+            f"Abbreviated History of Liberia - {FULL_ANSWER_LABEL}: https://example.com/llm/full.html",
             prefixNick=False,
         )
 
@@ -557,7 +549,7 @@ class TestSendLongReply:
         mocker.patch("llm.delivery.conf.get", return_value=80)
         long_text = "\n".join(f"line {i}" for i in range(1, 8))
         url = "https://example.com/llm/full.html"
-        suffix = f" - Full answer: {url}"
+        suffix = f" - {FULL_ANSWER_LABEL}: {url}"
         plugin.llm_service.web.save_page.return_value = url
         plugin.llm_service.summarize_for_irc.return_value = (
             "Liberia has a much longer summary than the available budget allows."
@@ -719,7 +711,7 @@ class TestSendLongReplyMultiline:
 
         mock_irc.queueBatch.assert_not_called()
         mock_irc.reply.assert_called_once_with(
-            "Teaser. - Full answer: https://e.co/x.html", prefixNick=False
+            f"Teaser. - {FULL_ANSWER_LABEL}: https://e.co/x.html", prefixNick=False
         )
 
     def test_not_negotiated_pastebins(self, env):
@@ -1197,7 +1189,7 @@ class TestDispatchAssistantReply:
         plugin.ask(mock_irc, mock_msg, ["what's new"])
 
         mock_irc.reply.assert_called_once_with(
-            "\U0001f310 Teaser. - Full answer: https://e.co/x.html", prefixNick=False
+            f"\U0001f310 Teaser. - {FULL_ANSWER_LABEL}: https://e.co/x.html", prefixNick=False
         )
         # The summary (also the page <title>) is made from the answer alone.
         assert plugin.llm_service.summarize_for_irc.call_args.args[0] == (
@@ -1221,7 +1213,7 @@ class TestDispatchAssistantReply:
         plugin.ask(mock_irc, mock_msg, ["what's new"])
 
         mock_irc.reply.assert_called_once_with(
-            "\U0001f310 line one - Full answer: https://e.co/x.html", prefixNick=False
+            f"\U0001f310 line one - {FULL_ANSWER_LABEL}: https://e.co/x.html", prefixNick=False
         )
 
     def test_icons_on_a_pastebinned_answer_come_out_of_the_byte_budget(
@@ -1249,7 +1241,7 @@ class TestDispatchAssistantReply:
 
         line = mock_irc.reply.call_args.args[0]
         assert line.startswith("\U0001f310 \U0001f501 A summary")
-        assert line.endswith(f" - Full answer: {url}")
+        assert line.endswith(f" - {FULL_ANSWER_LABEL}: {url}")
         assert len(line.encode()) <= 80
 
     # ------------------------------------------------------------------

@@ -55,8 +55,8 @@ class WebRoot:
         if not url_base:
             server = conf.supybot.servers.http
             public_url = server.publicUrl() or f"http://localhost:{server.port()}"
-            url_base = public_url.rstrip("/") + "/llm"
-        return http_root, url_base
+            url_base = f"{public_url.rstrip('/')}/llm"
+        return http_root, url_base.rstrip("/")
 
     def save_page(
         self, content: str | None, *, title: str | None = None, style: str = "answer"
@@ -69,7 +69,7 @@ class WebRoot:
         """
         if not content:
             return None
-        bases = [self.paths()[1].rstrip("/") + "/"]
+        bases = [self.paths()[1] + "/"]
         if endpoint := self._endpoint():
             parsed = urlparse(endpoint)
             bases.append(f"{parsed.scheme}://{parsed.netloc}/")

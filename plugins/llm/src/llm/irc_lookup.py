@@ -221,7 +221,9 @@ class IrcLookup:
         if batch is None:
             return False
         if batch.arguments:
-            tags = getattr(msg, "server_tags", None) or {}
+            # In a message of several lines, the batch around them has its tags.
+            opener = irc.state.getParentBatches(msg)[0].messages[:1]
+            tags = {k: v for m in (*opener, msg) for k, v in m.server_tags.items()}
             row = (tags.get("time", ""), msg.nick or "", msg.args[1], tags.get("msgid", ""))
             self.replies.feed("history", net, batch.arguments[0], row)
         return True
