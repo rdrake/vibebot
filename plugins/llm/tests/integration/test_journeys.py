@@ -1,4 +1,4 @@
-"""What people on IRC see the bot do, start to finish. See ``live_bot``."""
+"""What people on IRC see the bot do, start to finish. See ``bot``."""
 
 from __future__ import annotations
 
@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 from llm import provider
 
-from .live_bot import CHANNEL, NICK, LiveBot, setting
+from .bot import CHANNEL, NICK, LiveBot, setting
 
 MINUTE = 60
 HOUR = 60 * MINUTE
@@ -19,7 +19,7 @@ def set_reminder(bot: LiveBot, *, seconds: int, message: str, **fields: object) 
     bot.model.will_say(
         json.dumps({"action": "schedule", "seconds": seconds, "message": message, **fields})
     )
-    assert bot.hears("alice", f"@remind {message}", account="alice")
+    assert bot.hears("alice", f"@remind {message}", account="alice") == ["⏰"]
 
 
 class TestConversation:
@@ -44,10 +44,8 @@ class TestConversation:
 
     def test_a_private_question_is_answered_in_private(self, bot: LiveBot) -> None:
         bot.model.will_say("Paris.")
-        bot.hears("alice", "capital of France?", to=NICK)
-        bot.model.will_say("Rome.")
-        bot.receive(f":alice!alice@home.example PRIVMSG {NICK} :and Italy?")
-        assert [m.args for m in bot.sent() if m.args[1:] == ("Rome.",)] == [("alice", "Rome.")]
+        bot.person("alice").send(f"PRIVMSG {NICK} :capital of France?")
+        assert [(line.to, line.text) for line in bot.lines()] == [("alice", "Paris.")]
 
     def test_a_follow_up_is_asked_with_what_was_said_before(self, bot: LiveBot) -> None:
         bot.model.will_say("Paris.", "About two million.")
@@ -104,9 +102,9 @@ class TestReminders:
 
     def test_a_reminder_due_while_offline_is_said_after_the_reconnect(self, bot: LiveBot) -> None:
         set_reminder(bot, seconds=HOUR, message="check the build")
-        bot.disconnect()
+        bot.cut_off()
         bot.later(2 * HOUR)
-        bot.connect()
+        bot.reconnect()
         assert bot.later(MINUTE) == []  # registered, but not back in the channel
         bot.join(CHANNEL)
         [said] = bot.later(MINUTE)
@@ -116,9 +114,7 @@ class TestReminders:
         set_reminder(bot, seconds=HOUR, message="check the build")
         bot.stop()
         bot.later(2 * HOUR)
-        bot.start()
-        bot.later(MINUTE)
-        bot.connect(CHANNEL)
+        bot.start(CHANNEL)
         [said] = bot.later(MINUTE)
         assert "check the build" in said
 
@@ -160,19 +156,42 @@ class TestScheduledTasks:
         assert "check the news" in bot.model.asked
 
     def test_nothing_is_asked_until_the_result_can_be_said(self, bot: LiveBot) -> None:
-        bot.disconnect()
+        bot.cut_off()
         bot.later(2 * HOUR)
         bot.model.will_say("Nothing much happened.")
-        bot.connect(CHANNEL)
+        bot.reconnect(CHANNEL)
         [said] = bot.later(MINUTE)
         assert "Nothing much happened." in said
 
 
+def test_history_is_read_but_not_answered_again(bot: LiveBot) -> None:
+    bot.hears("bob", "@help tz\nplease")
+    bot.model.will_call("irc_lookup", kind="history")
+    bot.model.will_say("Bob asked for help.")
+    with setting("plugins.LLM.privacyOptInOnly", False, CHANNEL):
+        assert bot.hears("alice", f"{NICK}: what did I miss?") == ["Bob asked for help."]
+    replay = str(bot.model.requests[-1]["messages"])
+    assert "<bob> @help tz" in replay
+    assert f"<alice> {NICK}: what did I miss?" in replay  # said after a batch within the batch
+
+
+def test_a_sign_on_watch_outlives_the_connection(bot: LiveBot) -> None:
+    bot.model.will_call("notify_when_online", nick="carol")
+    bot.model.will_say("Will do.")
+    assert bot.hears("alice", f"{NICK}: tell me when carol is on") == ["Will do."]
+    bot.cut_off()
+    bot.reconnect(CHANNEL)
+    bot.person("carol")
+    [said] = bot.says()
+    assert "alice" in said and "carol" in said
+
+
 def test_names_lists_bare_nicks(bot: LiveBot) -> None:
-    bot.others["#other"] = ["carol", "dave"]
+    bot.enters("carol", "#other")
+    bot.enters("dave", "#other")
     [said] = bot.hears("alice", "@names #other")
     assert "carol" in said and "dave" in said
-    assert "home.example" not in said
+    assert "localhost" not in said
 
 
 def test_a_picture_is_billed_to_whoever_asked_for_it(

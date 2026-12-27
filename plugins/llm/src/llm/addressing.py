@@ -136,7 +136,8 @@ def strip_nick_mention(nicks: tuple[str, ...], text: str) -> str | None:
         before = text[:start].strip()
         after = text[end:].lstrip(_ADDRESS_SEPARATORS).rstrip()
         if before.strip(_ADDRESS_SEPARATORS) and after:
-            return f"{before} {after}"
+            starts_a_line = text[:start].rstrip(" \t").endswith("\n")
+            return f"{before}{'\n' if starts_a_line else ' '}{after}"
     return None
 
 

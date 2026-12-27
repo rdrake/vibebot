@@ -1,4 +1,4 @@
-"""The one clock of the test process, which ``live_bot`` moves forward.
+"""The one clock of the test process, which the integration tests move forward.
 
 ``__init__`` imports this before anything imports the plugin: a
 ``clock=time.time`` in a signature keeps whatever ``time.time`` was then.
@@ -21,6 +21,10 @@ def _now() -> float:
 def skip(seconds: float) -> None:
     global _skipped
     _skipped += seconds
+
+
+def skipped() -> float:
+    return _skipped
 
 
 def reset() -> None:

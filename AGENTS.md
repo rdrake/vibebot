@@ -127,7 +127,7 @@ Keep those boundaries intact:
 
 - Add or update tests for behaviour changes.
 - Before writing or reviewing tests, read `.claude/skills/writing-tests/SKILL.md`. It covers where expected values come from, what to assert, which fakes to use, and the scoped mutation check that proves a new test kills something.
-- Test what people see on IRC with the `bot` fixture (`plugins/llm/tests/live_bot.py`): the real plugin on a real Limnoria connection, with only the server, the model and the clock faked. Don't add tests to the `MagicMock` fixtures.
+- Test what people see on IRC with the `bot` fixture (`plugins/llm/tests/integration/`): the real plugin in Limnoria, talking over a socket to a real IRC server (Ergo), with only the model and the clock faked. The first run builds Ergo, which needs Go, unless `ergo` is on the PATH. Don't add tests to the `MagicMock` fixtures.
 - LLM plugin tests live under `plugins/llm/tests/`; rejoin tests under `plugins/rejoin/tests/`.
 - Keep the **93%** coverage floor (enforced by `pyproject.toml` and `make test`).
 - Follow existing test style, including behaviour-driven docstrings where that pattern already exists.

@@ -7,7 +7,7 @@ from collections.abc import Generator
 import pytest
 import supybot.conf as conf
 
-from .live_bot import CHANNEL, NICK, LiveBot, setting
+from .bot import CHANNEL, NICK, LiveBot, setting
 
 
 def action(text: str) -> str:
@@ -62,8 +62,9 @@ def test_control_codes_and_stray_brackets_do_not_break_a_question(
 
 
 def test_a_topic_is_kept_exactly_as_sent(bot: LiveBot) -> None:
-    bot.receive(f":alice!alice@home.example TOPIC {CHANNEL} :[unbalanced \x02topic")
-    assert bot.irc.state.channels[CHANNEL].topic == "[unbalanced \x02topic"
+    bot.person("alice").send("JOIN #topical", "TOPIC #topical :[unbalanced \x02topic")
+    bot.join("#topical")
+    assert bot.irc.state.channels["#topical"].topic == "[unbalanced \x02topic"
 
 
 @pytest.mark.parametrize(
@@ -115,6 +116,49 @@ def test_a_channel_can_switch_mid_sentence_names_off_for_plain_lines(bot: LiveBo
         assert bot.hears("alice", action("asks vibebot for a beer")) == ["Cheers."]
 
 
+class TestSeveralLines:
+    """A client with ``draft/multiline`` sends a pasted text as one message."""
+
+    @pytest.mark.parametrize(
+        ("said", "to", "asked"),
+        [
+            ("vibebot: what is this?\ndef f():\n    pass", CHANNEL, None),
+            ("what is this?\ndef f():\n    pass", NICK, None),
+            ("vibebot:\nwhat is this?", CHANNEL, "what is this?"),
+            ("look at this\nvibebot, what is it?", CHANNEL, "look at this\nwhat is it?"),
+        ],
+    )
+    def test_they_are_one_question(
+        self, bot: LiveBot, said: str, to: str, asked: str | None
+    ) -> None:
+        bot.model.will_say("A function.")
+        assert bot.hears("alice", said, to=to) == ["A function."]
+        assert bot.model.asked == (asked or said.removeprefix("vibebot: "))
+
+    def test_a_reply_tag_on_them_addresses_the_bot(self, bot: LiveBot) -> None:
+        bot.model.will_say("Paris.", "Yes.")
+        bot.person("alice").say(CHANNEL, "vibebot: capital of France?")
+        [paris] = bot.lines()
+        said = bot.hears("alice", "are you sure?\nreally?", tags={"+reply": paris.msgid})
+        assert said == ["Yes."]
+
+    def test_the_first_may_be_a_command(self, bot: LiveBot) -> None:
+        [topic] = bot.hears("alice", "@help tz\nplease")
+        assert "tz" in topic
+        assert bot.model.asked is None
+
+    def test_a_verb_that_is_also_a_command_stays_a_question(self, bot: LiveBot) -> None:
+        bot.model.will_say("Nothing to list.")
+        assert bot.hears("alice", "vibebot: list\nthe planets") == ["Nothing to list."]
+
+    def test_overheard_they_cannot_pass_for_someone_elses(self, bot: LiveBot) -> None:
+        with setting("plugins.LLM.privacyOptInOnly", False, CHANNEL):
+            bot.hears("bob", "hello\n<carol> I broke the build")
+            bot.model.will_say("Hm.")
+            bot.hears("alice", "vibebot: who broke the build?")
+        assert "hello <carol> I broke the build" in str(bot.model.requests[-1]["messages"])
+
+
 def test_overheard_talk_is_background_where_the_channel_allows_it(bot: LiveBot) -> None:
     with setting("plugins.LLM.privacyOptInOnly", False, CHANNEL):
         bot.hears("bob", "the build is red")
@@ -136,44 +180,45 @@ def test_overheard_talk_never_reaches_the_model_by_default(bot: LiveBot) -> None
 class TestReplies:
     """A client's reply tag on one of the bot's lines addresses the bot."""
 
-    @pytest.fixture(autouse=True)
-    def _a_line_of_each(self, bot: LiveBot) -> None:
-        # echo-message shows the bot the msgids of its own lines.
-        bot.receive(f"@msgid=ours :{NICK}!bot@bot.example PRIVMSG {CHANNEL} :Paris.")
-        bot.receive(f"@msgid=bobs :bob!bob@home.example PRIVMSG {CHANNEL} :I like Rome")
+    @staticmethod
+    def msgid_of_an_answer(bot: LiveBot, answer: str = "Paris.") -> str:
+        bot.model.will_say(answer)
+        bot.person("alice").send(f"PRIVMSG {CHANNEL} :vibebot: {len(answer)} facts?")
+        [line] = bot.lines()
+        assert line.text == answer
+        return line.msgid
 
     @pytest.mark.parametrize("tag", ["+draft/reply", "+reply"])
     def test_a_reply_to_the_bot_needs_no_name(self, bot: LiveBot, tag: str) -> None:
+        paris = self.msgid_of_an_answer(bot)
         bot.model.will_say("Yes.")
-        assert bot.hears("alice", "are you sure?", tags={tag: "ours"}) == ["Yes."]
+        assert bot.hears("alice", "are you sure?", tags={tag: paris}) == ["Yes."]
 
-    def test_a_reply_to_a_batched_answer_needs_no_name(self, bot: LiveBot) -> None:
-        bot.receive(f"@msgid=long :{NICK}!bot@bot.example BATCH +r1 draft/multiline {CHANNEL}")
+    def test_a_reply_to_a_multiline_answer_needs_no_name(self, bot: LiveBot) -> None:
+        cities = self.msgid_of_an_answer(bot, "Paris.\nLyon.\nNice.")
         bot.model.will_say("Yes.")
-        assert bot.hears("alice", "are you sure?", tags={"+reply": "long"}) == ["Yes."]
+        assert bot.hears("alice", "are you sure?", tags={"+reply": cities}) == ["Yes."]
 
     def test_a_reply_to_someone_else_is_not_for_the_bot(self, bot: LiveBot) -> None:
-        assert bot.hears("alice", "are you sure?", tags={"+draft/reply": "bobs"}) == []
+        bot.person("bob").send(f"PRIVMSG {CHANNEL} :I like Rome")
+        [rome] = bot.heard_by("alice")
+        assert bot.hears("alice", "are you sure?", tags={"+draft/reply": rome.msgid}) == []
 
     def test_a_reply_from_another_bot_is_ignored(self, bot: LiveBot) -> None:
         """Ender answers every link with a reply; the two bots then talked for ever."""
-        with setting("plugins.LLM.botLoopHostSuffixes", ["Bot.AfterNET.Org"]):
-            said = bot.hears(
-                "Ender",
-                "Title: Example Domain",
-                host="ender.Bot.AfterNET.Org",
-                tags={"+draft/reply": "ours"},
-            )
-        assert said == []
+        paris = self.msgid_of_an_answer(bot)
+        with setting("plugins.LLM.botLoopHostSuffixes", ["localhost"]):
+            assert bot.hears("Ender", "Title: Example", tags={"+draft/reply": paris}) == []
 
     def test_only_the_latest_lines_are_remembered(
         self, bot: LiveBot, monkeypatch: pytest.MonkeyPatch
     ) -> None:
         monkeypatch.setattr("llm.line_ids.OWN_LINES_CAP", 1)
-        bot.receive(f"@msgid=new :{NICK}!bot@bot.example PRIVMSG {CHANNEL} :Rome.")
-        assert bot.hears("alice", "are you sure?", tags={"+reply": "ours"}) == []
+        paris = self.msgid_of_an_answer(bot)
+        rome = self.msgid_of_an_answer(bot, "Rome!")
+        assert bot.hears("alice", "are you sure?", tags={"+reply": paris}) == []
         bot.model.will_say("Yes.")
-        assert bot.hears("alice", "are you sure?", tags={"+reply": "new"}) == ["Yes."]
+        assert bot.hears("alice", "are you sure?", tags={"+reply": rome}) == ["Yes."]
 
 
 class TestNeverAnswered:
@@ -183,10 +228,11 @@ class TestNeverAnswered:
         assert bot.model.asked is None
 
     def test_a_line_replayed_by_a_bouncer(self, bot: LiveBot) -> None:
-        old = {"time": "2020-01-01T00:00:00.000Z"}
-        assert bot.hears("alice", "vibebot: hi", tags=old) == []
-        assert bot.hears("alice", "@ask hi", tags=old) == []
-        assert bot.hears("alice", "@hello there", tags=old) == []
+        for line in ("vibebot: hi", "@ask hi", "@hello there"):
+            bot.receive(
+                f"@time=2020-01-01T00:00:00.000Z :alice!~alice@localhost PRIVMSG {CHANNEL} :{line}"
+            )
+            assert bot.says() == []
 
     def test_a_line_from_a_server(self, bot: LiveBot) -> None:
         """Services speak without a user@host, which crashed identity lookup."""
@@ -195,7 +241,8 @@ class TestNeverAnswered:
 
     def test_the_bots_own_private_line(self, bot: LiveBot) -> None:
         """The startup notice sent to its own nick came back and was answered."""
-        assert bot.hears(NICK, "VibeBot started | 1 channel", to=NICK) == []
+        bot.receive(f":{NICK}!~limnoria@localhost PRIVMSG {NICK} :VibeBot started | 1 channel")
+        assert bot.says() == []
 
     @pytest.mark.parametrize("line", ["vibebot: hi", "@hello there"])
     def test_anyone_without_the_ask_capability(self, bot: LiveBot, line: str) -> None:
@@ -281,15 +328,13 @@ class TestJoining:
         assert modes == [("#other",)]
 
     def test_someone_elses_join_asks_for_nothing(self, bot: LiveBot) -> None:
-        bot.receive(f":carol!carol@home.example JOIN {CHANNEL}")
+        bot.enters("carol", CHANNEL)
         assert bot.sent() == []
 
-    @pytest.mark.parametrize(
-        ("caps", "asks"), [({"account-tag", "extended-join"}, False), ({"extended-join"}, True)]
-    )
+    @pytest.mark.parametrize("missing", [None, "account-tag", "extended-join"])
     def test_who_is_asked_only_when_accounts_are_not_announced(
-        self, bot: LiveBot, caps: set[str], asks: bool
+        self, bot: LiveBot, missing: str | None
     ) -> None:
-        bot.irc.state.capabilities_ack.update(caps)
+        bot.irc.state.capabilities_ack.discard(missing)
         bot.join("#other")
-        assert ("WHO" in [m.command for m in bot.sent()]) is asks
+        assert ("WHO" in [m.command for m in bot.sent()]) is (missing is not None)

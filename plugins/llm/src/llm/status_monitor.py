@@ -430,6 +430,8 @@ class StatusAnnouncer:
         sources = list(self._pages.named().values())
         self._pages.prune(sources)
         drop_unconfigured(self.state, sources)
+        if not sources:
+            return
         start = sources.index(self.cursor) if self.cursor in sources else 0
         rotated = sources[start:] + sources[:start]
         deadline = time.monotonic() + PASS_BUDGET

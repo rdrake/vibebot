@@ -44,7 +44,7 @@ The thinning removed about 690 tests that pinned nothing. Their kinds, so you re
 
 ## 3. Use real collaborators; fake only the edges
 
-**Start with the `bot` fixture** (`tests/live_bot.py`). It is the whole plugin on a real Limnoria connection, registry, scheduler and SQLite. The test types IRC lines and reads what comes back; only the IRC server, the model and the clock are fake:
+**Start with the `bot` fixture** (`tests/integration/`). It is the whole plugin in Limnoria with its real registry, scheduler and SQLite, connected over a socket to Ergo, a small IRCv3 server. Alice, Bob and whoever else you name are clients on that server. The test says things as them and reads what they see; only the model and the clock are fake:
 
 ```python
 def test_a_reminder_is_said_at_its_time(bot):
@@ -54,9 +54,11 @@ def test_a_reminder_is_said_at_its_time(bot):
     assert "tea" in said
 ```
 
-- `bot.disconnect()`, `bot.connect()`, `bot.join()`, `bot.stop()` and `bot.start()` cover outages and restarts. `setting("plugins.LLM.x", value, CHANNEL)` changes one setting.
-- The test fails by itself when the model is asked something unscripted, or when Limnoria logs a caught exception.
-- Such a test takes about 30 ms and names nothing inside the plugin, so a refactor leaves it alone. The wiring between modules is where the bugs were: replacing the mocked addressing tests with it turned up two that the mocks had hidden.
+- `bot.cut_off()`, `bot.reconnect()`, `bot.join()`, `bot.stop()` and `bot.start()` cover outages and restarts. `bot.person("alice").send(...)` sends any IRC line as her. `setting("plugins.LLM.x", value, CHANNEL)` changes one setting.
+- Let the server produce the message. `bot.receive()` hands the bot a raw line, so what it tests is your idea of a server; keep it for lines no client can make Ergo send, such as a bouncer's replay.
+- The test fails by itself when the model is asked something unscripted, or when anything is logged as an error.
+- Such a test takes about 60 ms and names nothing inside the plugin, so a refactor leaves it alone. The bugs were where the plugin meets Limnoria and the server: moving these tests from a hand-written server to Ergo turned up four that the hand-written one had hidden.
+- AfterNET runs Nefarious, not Ergo. Where they differ, Nefarious is the contract.
 
 Test a module directly, without the plugin, when it is a calculation or a parser with many cases. `plugin_env` and the other `MagicMock` fixtures are the old way: don't add tests to them, and move a test over when a change breaks it for a reason users would not notice.
 

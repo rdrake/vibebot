@@ -47,19 +47,19 @@ def joined_channels() -> set[str]:
 
 def irc_for_channel(channel: str) -> callbacks.Irc | None:
     """The connection currently in ``channel``, if any."""
-    for irc in list(world.ircs):
-        # IrcDict's own lookup folds case; list() would yield lowered keys.
-        if channel in irc.state.channels:
-            return irc
-    return None
+    return next((irc for irc in list(world.ircs) if can_reach(irc, channel)), None)
 
 
 def can_reach(irc: callbacks.Irc, target: str) -> bool:
     """Whether ``irc`` can deliver a line to ``target`` now.
 
     A channel must be joined; a person only needs the connection to have
-    finished registering.
+    finished registering. Limnoria still lists the channels of a connection
+    that has dropped, and only when it reconnects does it forget them and
+    empty its queue, so a line sent in between is lost.
     """
+    if irc.driver is None or not irc.driver.connected:
+        return False
     if ircutils.isChannel(target):
         return target in irc.state.channels
     return bool(irc.afterConnect)
