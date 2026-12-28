@@ -16,12 +16,12 @@ from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 
 import supybot.ircdb as ircdb
 import supybot.ircutils as ircutils
-from supybot import world
 from supybot.i18n import PluginInternationalization
 
-from . import agenda, reminder_parser
+from . import agenda, delivery, reminder_parser
 from .assistant import ToolCallbackResult
 from .identity import Caller, Identity
+from .irc_lookup import network_of
 from .usertz import needs_zone
 
 if TYPE_CHECKING:
@@ -306,6 +306,7 @@ class Reminders:
                 recurrence_rrule=result.recurrence_rrule,
                 watch_mode=result.watch_mode,
                 reply_msgid=reply_msgid,
+                network=network_of(irc),
             )
         except Exception as e:
             self._host.log.error("Failed to schedule reminder: %s", e)
@@ -331,13 +332,13 @@ class Reminders:
         """
         row = self._host.db.get_reminder(event_name)
         self._host.db.delete_reminder(event_name)
-        irc = next(iter(world.ircs), None)
-        if row is None or not row.reply_msgid or irc is None:
+        if row is None or not row.reply_msgid:
             return
         # A PM reminder stores a nick as its channel; the reaction went to
         # the sender, as in _react.
         target = Caller.from_row(row.nick, row.account, row.channel).reply_target
-        self._host.llm_service.send_reaction(irc, target, row.reply_msgid, "⏰", remove=True)
+        if irc := delivery.irc_for(target, row.network):
+            self._host.llm_service.send_reaction(irc, target, row.reply_msgid, "⏰", remove=True)
 
     def _cancel_task(self, caller: Identity, task_id: str) -> bool:
         """Cancel one of ``caller``'s scheduled tasks. True when it went.

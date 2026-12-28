@@ -15,9 +15,8 @@ from typing import TYPE_CHECKING, Protocol
 
 import supybot.ircmsgs as ircmsgs
 import supybot.schedule as schedule
-from supybot import world
 
-from . import agenda, delivery, scheduled_tasks
+from . import agenda, delivery
 from .delivery import irc_has_caps
 from .identity import Caller
 from .persistence import ReminderRow
@@ -143,14 +142,12 @@ class AgendaRunner:
         """
         if isinstance(row, ReminderRow):
             return self._reminder_irc(row) is not None
-        irc = self._host.scheduled_tasks.connection(row)
-        return irc is not None and delivery.can_reach(irc, scheduled_tasks.target_of(row))
+        return self._host.scheduled_tasks.connection(row) is not None
 
     @staticmethod
     def _reminder_irc(row: ReminderRow) -> callbacks.Irc | None:
-        """The connection that can deliver a reminder, if any is up."""
-        target = _target_of(row)
-        return next((irc for irc in list(world.ircs) if delivery.can_reach(irc, target)), None)
+        """The connection that can deliver a reminder, if it is up."""
+        return delivery.irc_for(_target_of(row), row.network)
 
     def finish(self, kind: agenda.Kind, event_name: str, fired_at: float) -> None:
         """Settle a fired entry (reschedule it in place, or remove it) and re-arm.

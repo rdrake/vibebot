@@ -1327,9 +1327,9 @@ class TestAgendaRestart:
             mocker.patch.object(LLM, "registryValue", side_effect=make_registry_side_effect())
             mocks = plugin_init_patches(mocker, mock_database=False)
             mocks["LLMService"].return_value.sanitize_output.side_effect = lambda x: x
+            mock_irc.network = "afternet"
             joined(mock_irc, "#test", "#ops")
-            mocker.patch("llm.agenda_runner.world").ircs = [mock_irc]
-            mocker.patch("llm.scheduled_tasks.world.ircs", [mock_irc])
+            mocker.patch("llm.delivery.world").ircs = [mock_irc]
             plugin = LLM(mock_irc)
             return plugin, mocks["addEvent"]
 

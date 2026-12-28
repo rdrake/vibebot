@@ -3740,7 +3740,7 @@ class TestOverlayReadsViaProfiles:
         stub_model_calls(plugin, mocker)
         plugin.llm_service.sanitize_output.side_effect = lambda x: x
 
-        mock_world = mocker.patch("llm.agenda_runner.world")
+        mock_world = mocker.patch("llm.delivery.world")
         active_irc = mocker.MagicMock()
         active_irc.nick = "testbot"
         mock_world.ircs = [joined(active_irc, "#test", "#chan", "#ops")]
@@ -3792,7 +3792,7 @@ class TestReminderActionFireDepth:
         stub_model_calls(plugin, mocker)
         plugin.llm_service.sanitize_output.side_effect = lambda x: x
 
-        mock_world = mocker.patch("llm.agenda_runner.world")
+        mock_world = mocker.patch("llm.delivery.world")
         active_irc = mocker.MagicMock()
         active_irc.nick = "testbot"
         mock_world.ircs = [joined(active_irc, "#test", "#chan", "#ops")]

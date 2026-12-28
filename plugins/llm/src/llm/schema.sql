@@ -16,7 +16,9 @@ CREATE TABLE IF NOT EXISTS reminders (
     recurrence_rrule   TEXT,
     watch_mode         INTEGER NOT NULL DEFAULT 0,
     -- The message that set the reminder, so that its reply can be threaded.
-    reply_msgid        TEXT NOT NULL DEFAULT ''
+    reply_msgid        TEXT NOT NULL DEFAULT '',
+    -- Where to say it. '' in reminders set before this was stored.
+    network            TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_reminders_fire_at ON reminders(fire_at);
 

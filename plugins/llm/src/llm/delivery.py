@@ -45,9 +45,18 @@ def joined_channels() -> set[str]:
     return seen
 
 
-def irc_for_channel(channel: str) -> callbacks.Irc | None:
-    """The connection currently in ``channel``, if any."""
-    return next((irc for irc in list(world.ircs) if can_reach(irc, channel)), None)
+def irc_for(target: str, network: str = "") -> callbacks.Irc | None:
+    """The connection that can deliver to ``target`` now, if any.
+
+    With ``network``, only that network's: a channel or nick of the same name
+    elsewhere is a different place.
+    """
+    for irc in list(world.ircs):
+        if network and irc.network.lower() != network.lower():
+            continue
+        if can_reach(irc, target):
+            return irc
+    return None
 
 
 def can_reach(irc: callbacks.Irc, target: str) -> bool:
