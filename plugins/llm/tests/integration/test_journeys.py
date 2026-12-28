@@ -136,17 +136,75 @@ class TestReminders:
         assert "It is green." in said
 
 
+class TestTwoNetworks:
+    """Both networks have a #chan and an alice, and neither is the other's."""
+
+    def test_a_reminder_is_said_on_the_network_it_was_set_on(
+        self, bot: LiveBot, elsewhere: LiveBot
+    ) -> None:
+        set_reminder(elsewhere, seconds=HOUR, message="check the build")
+        [said] = elsewhere.later(HOUR + MINUTE)
+        assert "check the build" in said
+        assert bot.says() == []
+
+    def test_a_private_reminder_does_not_reach_a_namesake(
+        self, bot: LiveBot, elsewhere: LiveBot
+    ) -> None:
+        elsewhere.model.will_say(
+            json.dumps({"action": "schedule", "seconds": HOUR, "message": "see the doctor"})
+        )
+        elsewhere.hears("alice", "@remind see the doctor", to=NICK)
+        [said] = elsewhere.later(HOUR + MINUTE)
+        assert "see the doctor" in said
+        assert bot.says() == []
+
+    def test_a_reminder_waits_for_its_own_network(self, bot: LiveBot, elsewhere: LiveBot) -> None:
+        set_reminder(elsewhere, seconds=HOUR, message="check the build")
+        elsewhere.cut_off()
+        assert bot.later(2 * HOUR) == []
+        elsewhere.reconnect(CHANNEL)
+        [said] = elsewhere.later(MINUTE)
+        assert "check the build" in said
+
+    def test_a_scheduled_task_waits_for_its_own_network(
+        self, bot: LiveBot, elsewhere: LiveBot
+    ) -> None:
+        """Leaving a network for good used to move its tasks to another one."""
+        schedule_task(elsewhere)
+        elsewhere.stop()
+        assert bot.later(2 * HOUR) == []
+        elsewhere.start_beside(bot, CHANNEL)
+        bot.model.will_say("Nothing much happened.")
+        [said] = elsewhere.later(MINUTE)
+        assert "Nothing much happened." in said
+
+    def test_cancelling_takes_the_clock_back_where_it_was_put(
+        self, bot: LiveBot, elsewhere: LiveBot
+    ) -> None:
+        set_reminder(elsewhere, seconds=HOUR, message="check the build")
+        bot.sent()
+        elsewhere.sent()
+        elsewhere.hears("alice", "@remind clear", account="alice")
+        assert "+draft/unreact" in str(elsewhere.sent())
+        assert bot.sent() == []
+
+
+def schedule_task(bot: LiveBot) -> None:
+    """``alice`` asks for the news in an hour and the model schedules it."""
+    bot.model.will_call("schedule_llm_task", when_natural="in an hour", prompt="check the news")
+    bot.model.will_say(
+        json.dumps({"action": "schedule", "seconds": HOUR, "message": "check the news"}),
+        "I will look in an hour.",
+    )
+    bot.hears("alice", f"{NICK}: check the news in an hour", account="alice")
+
+
 class TestScheduledTasks:
     """Work the model takes on for later: asked in chat, done in the channel."""
 
     @pytest.fixture(autouse=True)
     def _a_task_in_an_hour(self, bot: LiveBot) -> None:
-        bot.model.will_call("schedule_llm_task", when_natural="in an hour", prompt="check the news")
-        bot.model.will_say(
-            json.dumps({"action": "schedule", "seconds": HOUR, "message": "check the news"}),
-            "I will look in an hour.",
-        )
-        bot.hears("alice", f"{NICK}: check the news in an hour", account="alice")
+        schedule_task(bot)
 
     def test_the_result_is_said_when_it_is_due(self, bot: LiveBot) -> None:
         assert bot.later(HOUR - MINUTE) == []

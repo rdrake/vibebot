@@ -46,6 +46,7 @@ from .person import Line, Person
 NICK = "vibebot"
 CHANNEL = "#chan"
 NETWORK = "testnet"
+SECOND_NETWORK = "othernet"
 BUSY_SECONDS = 10.0
 SupyThread = world.SupyThread  # conftest swaps in an inline one for the mock-based tests
 ONE_PIXEL_PNG = base64.b64decode(
@@ -109,11 +110,12 @@ class Errors(logging.Handler):
 
 
 class LiveBot:
-    """The bot, and the people it shares a server with."""
+    """The bot on one network, and the people it shares a server with."""
 
-    def __init__(self, port: int) -> None:
+    def __init__(self, port: int, network: str = NETWORK) -> None:
         self.model = FakeModel()
         self._port = port
+        self._network = network
         self._people: dict[str, Person] = {}
         self._sent: list[ircmsgs.IrcMsg] = []  # by the bot, onto its socket
         self._syncs = 0
@@ -122,13 +124,22 @@ class LiveBot:
 
     def start(self, *channels: str) -> None:
         """Start the process: load the plugins, connect, and join ``channels``."""
-        conf.supybot.networks.get(NETWORK).channels.setValue(set(channels))
-        self.irc = irclib.Irc(NETWORK)
-        self._record_what_it_sends()
+        self.irc = irclib.Irc(self._network)
         for name in ("Misc", "Owner", "Config"):
             supybot_plugin.loadPluginClass(self.irc, supybot_plugin.loadPluginModule(name))
         self.plugin = llm_plugin.LLM(self.irc)
         self.irc.addCallback(self.plugin)
+        self._connect(*channels)
+
+    def start_beside(self, first: LiveBot, *channels: str) -> None:
+        """Connect the running bot ``first`` to this network too."""
+        self.model, self.plugin = first.model, first.plugin
+        self.irc = irclib.Irc(self._network)  # Limnoria shares the plugins between them
+        self._connect(*channels)
+
+    def _connect(self, *channels: str) -> None:
+        conf.supybot.networks.get(self._network).channels.setValue(set(channels))
+        self._record_what_it_sends()
         self.driver = drivers.newDriver(self.irc)
         self.wait_until_online()
 
@@ -150,14 +161,13 @@ class LiveBot:
 
     def reconnect(self, *channels: str) -> None:
         """Let an attempt to reconnect succeed, and join ``channels``."""
-        conf.supybot.networks.get(NETWORK).channels.setValue(set(channels))
+        conf.supybot.networks.get(self._network).channels.setValue(set(channels))
         self._reach(self._port)
         self.driver.reconnect()
         self.wait_until_online()
 
-    @staticmethod
-    def _reach(port: int) -> None:
-        servers = conf.supybot.networks.get(NETWORK).servers
+    def _reach(self, port: int) -> None:
+        servers = conf.supybot.networks.get(self._network).servers
         servers.set(f"127.0.0.1:{port}")
 
     def wait_until_online(self) -> None:
@@ -376,3 +386,29 @@ def running_bot(data: Path) -> Generator[LiveBot]:
                 schedule.schedule.reset()
                 clock.reset()
                 logging.getLogger("supybot").removeHandler(errors)
+
+
+@contextmanager
+def second_network(bot: LiveBot, data: Path) -> Generator[LiveBot]:
+    """``bot`` on another network as well, in a #chan with another alice and bob.
+
+    What it yields hears and says things there; ``bot`` still does so on the
+    first network.
+    """
+    conf.registerNetwork(SECOND_NETWORK)
+    (server_files := data / "second-ircd").mkdir()
+    server = nefarious if nefarious.chosen() else ergo
+    with (
+        server.running(server_files) as port,
+        setting(f"networks.{SECOND_NETWORK}.servers", [f"127.0.0.1:{port}"]),
+        setting(f"networks.{SECOND_NETWORK}.ssl", False),
+    ):
+        there = LiveBot(port, SECOND_NETWORK)
+        try:
+            there.start_beside(bot, CHANNEL)
+            there.person("alice")
+            there.person("bob")
+            there.sent()
+            yield there
+        finally:
+            there.stop()

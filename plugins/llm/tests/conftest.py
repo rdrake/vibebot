@@ -990,7 +990,7 @@ class StatusHarness:
             mocker.Mock(time=lambda: self.now, monotonic=lambda: self.mono),
         )
         mocker.patch("llm.delivery.joined_channels", side_effect=lambda: set(self.channels))
-        self.irc_for_channel = mocker.patch("llm.delivery.irc_for_channel")
+        self.irc_for = mocker.patch("llm.delivery.irc_for")
 
         self.pages = StatusPages(self.host)
         self.real_fetch = self.pages.fetch

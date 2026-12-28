@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import NamedTuple
 
 # Stored in the database as ``PRAGMA user_version``.
-SCHEMA_VERSION = 24
+SCHEMA_VERSION = 25
 _SCHEMA_SQL = (Path(__file__).parent / "schema.sql").read_text(encoding="utf-8")
 
 # Reminders older than 24 hours past their fire_at are considered expired
@@ -42,6 +42,7 @@ class ReminderRow(NamedTuple):
     recurrence_rrule: str | None
     watch_mode: bool
     reply_msgid: str = ""
+    network: str = ""  # "" when set before the network was stored
 
 
 class ScheduledLlmTaskRow(NamedTuple):
@@ -211,6 +212,12 @@ class LLMDatabase:
         """
         conn = self._connect()
         version = conn.execute("PRAGMA user_version").fetchone()[0]
+        if version == 24:
+            with self._write_txn():
+                conn.execute("BEGIN")
+                conn.execute("ALTER TABLE reminders ADD COLUMN network TEXT NOT NULL DEFAULT ''")
+                conn.execute("PRAGMA user_version = 25")
+            version = 25
         if 0 < version < SCHEMA_VERSION:
             raise RuntimeError(
                 f"{self.db_path} has schema version {version}; this version of the "
@@ -333,6 +340,7 @@ class LLMDatabase:
         recurrence_rrule: str | None = None,
         watch_mode: bool = False,
         reply_msgid: str = "",
+        network: str = "",
     ) -> int:
         """Save a reminder to the database.
 
@@ -354,6 +362,8 @@ class LLMDatabase:
             reply_msgid: msgid of the message that set the reminder, used to
                 thread the fire under it. Empty when the server never
                 negotiated message-tags or the setter was synthetic.
+            network: Name of the network it was set on, the only one it is
+                said on.
 
         Returns:
             The row ID of the inserted reminder.
@@ -371,8 +381,8 @@ class LLMDatabase:
                 "INSERT INTO reminders "
                 "(event_name, nick, channel, message, action_prompt, account, "
                 "fire_at, created_at, chain_position, "
-                "recurrence_seconds, recurrence_rrule, watch_mode, reply_msgid) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                "recurrence_seconds, recurrence_rrule, watch_mode, reply_msgid, network) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (
                     event_name,
                     nick,
@@ -387,6 +397,7 @@ class LLMDatabase:
                     recurrence_rrule,
                     int(watch_mode),
                     reply_msgid,
+                    network,
                 ),
             )
             assert cursor.lastrowid is not None, "INSERT must produce a lastrowid"
@@ -411,7 +422,7 @@ class LLMDatabase:
     _REMINDER_COLUMNS = (
         "id, event_name, nick, channel, message, action_prompt, account, "
         "fire_at, created_at, chain_position, "
-        "recurrence_seconds, recurrence_rrule, watch_mode, reply_msgid"
+        "recurrence_seconds, recurrence_rrule, watch_mode, reply_msgid, network"
     )
 
     # A row is still live while it is less than a day overdue, or recurring.
@@ -437,6 +448,7 @@ class LLMDatabase:
             recurrence_rrule=row[11],
             watch_mode=bool(row[12]),
             reply_msgid=row[13],
+            network=row[14],
         )
 
     def load_pending_reminders(self) -> list[ReminderRow]:

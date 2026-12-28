@@ -577,7 +577,7 @@ class StatusAnnouncer:
         the result passes ``rewrite_ok``.
         """
         # Before spending a completion: the bot may have left the channel.
-        reachable = [(irc, ch) for ch in channels if (irc := delivery.irc_for_channel(ch))]
+        reachable = [(irc, ch) for ch in channels if (irc := delivery.irc_for(ch))]
         if not reachable:
             return False
         text = template

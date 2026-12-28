@@ -617,7 +617,7 @@ class TestReminderHelperMethods:
 
         plugin._MetaSynchronized_rlock = threading.RLock()
         self._stub_parse_for_schedule(plugin)
-        mocker.patch("llm.agenda_runner.world").ircs = [
+        mocker.patch("llm.delivery.world").ircs = [
             joined(mocker.MagicMock(), "#chan", "#test", "#ops", "#vibe")
         ]
         now = time.time()
@@ -1319,8 +1319,8 @@ class TestReminderDeliveryClosure:
         return plugin
 
     def test_cancel_takes_back_the_clock(self, plugin: MagicMock, mocker: MockerFixture) -> None:
-        mock_world = mocker.patch("llm.reminders.world")
-        mock_irc = mocker.MagicMock()
+        mock_world = mocker.patch("llm.delivery.world")
+        mock_irc = joined(mocker.MagicMock(), "#chan")
         mock_world.ircs = [mock_irc]
         put_reminder(
             plugin,
@@ -1338,8 +1338,8 @@ class TestReminderDeliveryClosure:
     def test_cancel_in_pm_unreacts_to_the_sender(
         self, plugin: MagicMock, mocker: MockerFixture
     ) -> None:
-        mock_world = mocker.patch("llm.reminders.world")
-        mock_irc = mocker.MagicMock()
+        mock_world = mocker.patch("llm.delivery.world")
+        mock_irc = joined(mocker.MagicMock(), "#chan")
         mock_world.ircs = [mock_irc]
         put_reminder(
             plugin,
@@ -1355,7 +1355,7 @@ class TestReminderDeliveryClosure:
     def test_cancel_without_msgid_sends_nothing(
         self, plugin: MagicMock, mocker: MockerFixture
     ) -> None:
-        mocker.patch("llm.reminders.world").ircs = [mocker.MagicMock()]
+        mocker.patch("llm.delivery.world").ircs = [mocker.MagicMock()]
         put_reminder(
             plugin, make_reminder_row(event_name="llm_remind_a", nick="Rubin", channel="#chan")
         )
@@ -1366,7 +1366,7 @@ class TestReminderDeliveryClosure:
 
     def test_delivery_cleans_up_on_success(self, plugin: MagicMock, mocker: MockerFixture) -> None:
         """GIVEN delivery closure WHEN queueMsg succeeds THEN cleans up reminder."""
-        mock_world = mocker.patch("llm.agenda_runner.world")
+        mock_world = mocker.patch("llm.delivery.world")
         mock_irc = mocker.MagicMock()
         mock_world.ircs = [joined(mock_irc, "#chan", "#test", "#ops", "#vibe")]
 
@@ -1392,7 +1392,7 @@ class TestReminderDeliveryClosure:
         self, plugin: MagicMock, mocker: MockerFixture
     ) -> None:
         """GIVEN reminder set via PM WHEN delivered THEN sends to user nick, not bot nick."""
-        mock_world = mocker.patch("llm.agenda_runner.world")
+        mock_world = mocker.patch("llm.delivery.world")
         mock_irc = mocker.MagicMock()
         mock_world.ircs = [joined(mock_irc, "#chan", "#test", "#ops", "#vibe")]
         plugin.llm_service.sanitize_output.side_effect = lambda x: x
@@ -1421,7 +1421,7 @@ class TestReminderDeliveryClosure:
         self, plugin: MagicMock, mocker: MockerFixture
     ) -> None:
         """GIVEN reminder set in channel WHEN delivered THEN sends to channel."""
-        mock_world = mocker.patch("llm.agenda_runner.world")
+        mock_world = mocker.patch("llm.delivery.world")
         mock_irc = mocker.MagicMock()
         mock_world.ircs = [joined(mock_irc, "#chan", "#test", "#ops", "#vibe")]
         plugin.llm_service.sanitize_output.side_effect = lambda x: x
@@ -1447,7 +1447,7 @@ class TestReminderDeliveryClosure:
         self, plugin: MagicMock, mocker: MockerFixture
     ) -> None:
         """GIVEN a fire WHEN queueMsg raises THEN the reminder is still settled."""
-        mock_world = mocker.patch("llm.agenda_runner.world")
+        mock_world = mocker.patch("llm.delivery.world")
         mock_irc = mocker.MagicMock()
         mock_irc.queueMsg.side_effect = RuntimeError("send failed")
         mock_world.ircs = [joined(mock_irc, "#chan", "#test", "#ops", "#vibe")]
@@ -1496,7 +1496,7 @@ class TestReminderActionDelivery:
         """GIVEN an action reminder set without an account WHEN it fires THEN
         the nick-keyed memories and @instruct are not loaded: the nick may be
         someone else's account."""
-        mock_world = mocker.patch("llm.agenda_runner.world")
+        mock_world = mocker.patch("llm.delivery.world")
         active_irc = mocker.MagicMock()
         active_irc.nick = "testbot"
         mock_world.ircs = [joined(active_irc, "#chan", "#test", "#ops", "#vibe")]
@@ -1533,7 +1533,7 @@ class TestReminderActionDelivery:
         self, plugin: MagicMock, mocker: MockerFixture
     ) -> None:
         """GIVEN action reminder WHEN delivered THEN assistant_completion receives full callback set."""
-        mock_world = mocker.patch("llm.agenda_runner.world")
+        mock_world = mocker.patch("llm.delivery.world")
         active_irc = mocker.MagicMock()
         active_irc.nick = "testbot"
         mock_world.ircs = [joined(active_irc, "#chan", "#test", "#ops", "#vibe")]
@@ -1620,7 +1620,7 @@ class TestReminderActionDelivery:
         self, plugin: MagicMock, mocker: MockerFixture
     ) -> None:
         """GIVEN over-limit action reminder WHEN delivered THEN falls back to echo text."""
-        mock_world = mocker.patch("llm.agenda_runner.world")
+        mock_world = mocker.patch("llm.delivery.world")
         active_irc = mocker.MagicMock()
         active_irc.nick = "testbot"
         mock_world.ircs = [joined(active_irc, "#chan", "#test", "#ops", "#vibe")]
@@ -1659,7 +1659,7 @@ class TestReminderActionDelivery:
         self, plugin: MagicMock, mocker: MockerFixture
     ) -> None:
         """GIVEN assistant error WHEN action reminder fires THEN sends generic retry fallback."""
-        mock_world = mocker.patch("llm.agenda_runner.world")
+        mock_world = mocker.patch("llm.delivery.world")
         active_irc = mocker.MagicMock()
         active_irc.nick = "testbot"
         mock_world.ircs = [joined(active_irc, "#chan", "#test", "#ops", "#vibe")]
@@ -1702,7 +1702,7 @@ class TestReminderActionDelivery:
         self, plugin: MagicMock, mocker: MockerFixture
     ) -> None:
         """GIVEN a msgid and message-tags WHEN an action reminder fires THEN it replies to the request instead of restating it."""
-        mock_world = mocker.patch("llm.agenda_runner.world")
+        mock_world = mocker.patch("llm.delivery.world")
         active_irc = mocker.MagicMock()
         active_irc.nick = "testbot"
         active_irc.state.capabilities_ack = {"message-tags"}
@@ -1733,7 +1733,7 @@ class TestReminderActionDelivery:
         self, plugin: MagicMock, mocker: MockerFixture
     ) -> None:
         """GIVEN no message-tags WHEN an action reminder fires THEN the labelled text is kept and no tag is sent."""
-        mock_world = mocker.patch("llm.agenda_runner.world")
+        mock_world = mocker.patch("llm.delivery.world")
         active_irc = mocker.MagicMock()
         active_irc.nick = "testbot"
         active_irc.state.capabilities_ack = set()
@@ -1765,7 +1765,7 @@ class TestReminderActionDelivery:
     ) -> None:
         """GIVEN a ~900-char action result WHEN the reminder fires THEN it goes
         out as a teaser + URL instead of one PRIVMSG the server cuts off."""
-        mock_world = mocker.patch("llm.agenda_runner.world")
+        mock_world = mocker.patch("llm.delivery.world")
         active_irc = mocker.MagicMock()
         active_irc.nick = "testbot"
         active_irc.state.capabilities_ack = set()
@@ -1804,7 +1804,7 @@ class TestReminderActionDelivery:
         let history/registry/IrcMsg/rate-limit failures silently lose the
         reminder. The handler must wrap the whole per-irc action body.
         """
-        mock_world = mocker.patch("llm.agenda_runner.world")
+        mock_world = mocker.patch("llm.delivery.world")
         active_irc = mocker.MagicMock()
         active_irc.nick = "testbot"
         mock_world.ircs = [joined(active_irc, "#chan", "#test", "#ops", "#vibe")]
@@ -1849,7 +1849,7 @@ class TestReminderActionDelivery:
 
     def test_echo_delivery_unchanged(self, plugin: MagicMock, mocker: MockerFixture) -> None:
         """GIVEN non-action reminder WHEN delivered THEN legacy echo path is unchanged."""
-        mock_world = mocker.patch("llm.agenda_runner.world")
+        mock_world = mocker.patch("llm.delivery.world")
         active_irc = mocker.MagicMock()
         active_irc.nick = "testbot"
         mock_world.ircs = [joined(active_irc, "#chan", "#test", "#ops", "#vibe")]
@@ -1885,7 +1885,7 @@ class TestReminderActionDelivery:
         self, plugin: MagicMock, mocker: MockerFixture
     ) -> None:
         """GIVEN successful action fire WHEN delivered THEN log_usage is called under account."""
-        mock_world = mocker.patch("llm.agenda_runner.world")
+        mock_world = mocker.patch("llm.delivery.world")
         active_irc = mocker.MagicMock()
         active_irc.nick = "testbot"
         mock_world.ircs = [joined(active_irc, "#chan", "#test", "#ops", "#vibe")]
@@ -1934,7 +1934,7 @@ class TestReminderActionDelivery:
         self, plugin: MagicMock, mocker: MockerFixture
     ) -> None:
         """GIVEN [silent] response WHEN delivered THEN no IRC msg sent but usage still logged."""
-        mock_world = mocker.patch("llm.agenda_runner.world")
+        mock_world = mocker.patch("llm.delivery.world")
         active_irc = mocker.MagicMock()
         active_irc.nick = "testbot"
         mock_world.ircs = [joined(active_irc, "#chan", "#test", "#ops", "#vibe")]
@@ -1996,7 +1996,7 @@ class TestRoutingGateAndMechanicalReschedule:
         return plugin
 
     def _wire_active_irc(self, plugin: MagicMock, mocker: MockerFixture) -> MagicMock:
-        mock_world = mocker.patch("llm.agenda_runner.world")
+        mock_world = mocker.patch("llm.delivery.world")
         active_irc = mocker.MagicMock()
         active_irc.nick = "testbot"
         mock_world.ircs = [joined(active_irc, "#chan", "#test", "#ops", "#vibe")]
@@ -2140,7 +2140,7 @@ class TestRoutingGateAndMechanicalReschedule:
         """The row keeps the setter's msgid across fires, so a later fire
         still threads under the request and a cancel still takes back the ⏰."""
         active_irc = self._wire_active_irc(plugin, mocker)
-        mocker.patch("llm.reminders.world").ircs = [active_irc]
+        mocker.patch("llm.delivery.world").ircs = [active_irc]
         plugin.llm_service.assistant_completion.return_value = AssistantResult(
             content="ok", spend=Spend.ZERO
         )

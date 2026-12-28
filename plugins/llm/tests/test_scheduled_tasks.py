@@ -12,6 +12,8 @@ from llm.scheduled_tasks import ScheduledTasks
 from llm.service import LLMService
 from llm.unattended import UnattendedTurns
 
+from .conftest import joined
+
 if TYPE_CHECKING:
     from pytest_mock import MockerFixture
 
@@ -453,9 +455,8 @@ def test_fired_task_cannot_schedule_a_nested_task(llm_service, db, mocker: Mocke
 
     fire_callable = _stored_fire(llm_service)
 
-    fake_world = mocker.patch("llm.scheduled_tasks.world", autospec=False, create=True)
-    fake_world.getIrc.return_value = irc
-    fake_world.ircs = [irc]
+    fake_world = mocker.patch("llm.delivery.world", autospec=False, create=True)
+    fake_world.ircs = [joined(irc, "#t", "#test", "#deliver")]
 
     mocker.patch("llm.scheduled_tasks.ircdb.checkCapability", return_value=True)
 
@@ -742,9 +743,8 @@ def test_reply_target_overrides_dispatch_target(llm_service, db, mocker: MockerF
     assert res.status == "ok"
 
     fire_callable = _stored_fire(llm_service)
-    fake_world = mocker.patch("llm.scheduled_tasks.world", autospec=False, create=True)
-    fake_world.getIrc.return_value = irc
-    fake_world.ircs = [irc]
+    fake_world = mocker.patch("llm.delivery.world", autospec=False, create=True)
+    fake_world.ircs = [joined(irc, "#t", "#test", "#deliver")]
     mocker.patch("llm.scheduled_tasks.ircdb.checkCapability", return_value=True)
 
     plugin = llm_service.plugin
@@ -814,9 +814,8 @@ def _fire_with_answer(
         prompt="say hi",
     )
     assert res.status == "ok"
-    fake_world = mocker.patch("llm.scheduled_tasks.world", autospec=False, create=True)
-    fake_world.getIrc.return_value = irc
-    fake_world.ircs = [irc]
+    fake_world = mocker.patch("llm.delivery.world", autospec=False, create=True)
+    fake_world.ircs = [joined(irc, "#t", "#test", "#deliver")]
     mocker.patch("llm.scheduled_tasks.ircdb.checkCapability", return_value=True)
     plugin = llm_service.plugin
     plugin.rate_limits.is_over.return_value = False
@@ -911,9 +910,8 @@ def test_fire_auto_cancels_when_creator_lost_llm_ask(llm_service, db, mocker: Mo
     event_name = res.event_name
 
     fire_callable = _stored_fire(llm_service)
-    fake_world = mocker.patch("llm.scheduled_tasks.world", autospec=False, create=True)
-    fake_world.getIrc.return_value = irc
-    fake_world.ircs = [irc]
+    fake_world = mocker.patch("llm.delivery.world", autospec=False, create=True)
+    fake_world.ircs = [joined(irc, "#t", "#test", "#deliver")]
     mocker.patch("llm.scheduled_tasks.ircdb.checkCapability", return_value=False)
 
     assistant = mocker.patch.object(llm_service, "assistant_completion")
@@ -1045,8 +1043,8 @@ def test_scheduled_fire_settles_with_the_agenda_after_the_turn(
     from llm.agenda import Kind
 
     row = _stored_task(db)
-    fake_world = mocker.patch("llm.scheduled_tasks.world")
-    fake_world.getIrc.return_value = _irc_mock(mocker)
+    fake_world = mocker.patch("llm.delivery.world")
+    fake_world.ircs = [joined(_irc_mock(mocker), "#t")]
     mocker.patch.object(
         llm_service.plugin.scheduled_tasks, "_dispatch", side_effect=RuntimeError("boom")
     )
@@ -1064,8 +1062,7 @@ def test_scheduled_fire_without_irc_settles_without_a_worker(
     from llm.agenda import Kind
 
     row = _stored_task(db)
-    fake_world = mocker.patch("llm.scheduled_tasks.world")
-    fake_world.getIrc.return_value = None
+    fake_world = mocker.patch("llm.delivery.world")
     fake_world.ircs = []
 
     llm_service.plugin.scheduled_tasks.fire(row, 123.0)
@@ -1171,33 +1168,6 @@ def test_a_watch_delivers_its_positive_result(llm_service, mocker: MockerFixture
 
     [call] = irc.queueMsg.call_args_list
     assert call.args[0].args == ("#t", "rdrake: Ubuntu 24.04 is now patched.")
-
-
-def test_fire_uses_the_connection_for_the_stored_network(
-    llm_service, db, mocker: MockerFixture
-) -> None:
-    irc_a, irc_b = _irc_mock(mocker), _irc_mock(mocker)
-    fake_world = mocker.patch("llm.scheduled_tasks.world")
-    fake_world.getIrc.return_value = irc_a
-    fake_world.ircs = [irc_b]
-    dispatch = mocker.patch.object(llm_service.plugin.scheduled_tasks, "_dispatch")
-
-    llm_service.plugin.scheduled_tasks.fire(_stored_task(db), 123.0)
-
-    fake_world.getIrc.assert_called_once_with("afternet")
-    assert dispatch.call_args.args[0] is irc_a
-
-
-def test_fire_falls_back_to_the_first_connection(llm_service, db, mocker: MockerFixture) -> None:
-    irc_b = _irc_mock(mocker)
-    fake_world = mocker.patch("llm.scheduled_tasks.world")
-    fake_world.getIrc.return_value = None
-    fake_world.ircs = [irc_b]
-    dispatch = mocker.patch.object(llm_service.plugin.scheduled_tasks, "_dispatch")
-
-    llm_service.plugin.scheduled_tasks.fire(_stored_task(db), 123.0)
-
-    assert dispatch.call_args.args[0] is irc_b
 
 
 def test_a_recurring_task_fires_exactly_five_times(llm_service, db, mocker: MockerFixture) -> None:

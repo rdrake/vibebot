@@ -525,7 +525,7 @@ class TestSkipBeforeSpend:
     or an hourly-budget slot is spent on it."""
 
     def test_parted_channel_never_reaches_the_budget_or_the_rewrite(self, status):
-        status.irc_for_channel.return_value = None
+        status.irc_for.return_value = None
         status.announcer.announce(
             "https://status.claude.com",
             statuspage.Delta(opened=(incident(),)),
@@ -539,7 +539,7 @@ class TestSkipBeforeSpend:
     def test_a_live_channel_alongside_a_parted_one_still_gets_announced(self, status):
         status.channels = {"#live": True, "#gone": True}
         live_irc = MagicMock()
-        status.irc_for_channel.side_effect = lambda ch: live_irc if ch == "#live" else None
+        status.irc_for.side_effect = lambda ch: live_irc if ch == "#live" else None
         status.announcer.announce(
             "https://status.claude.com",
             statuspage.Delta(opened=(incident(),)),
@@ -590,7 +590,7 @@ class TestOverlaySharing:
 class TestIrcForChannel:
     def test_returns_none_when_no_connection_holds_the_channel(self, mocker):
         mocker.patch("llm.delivery.world").ircs = []
-        assert delivery.irc_for_channel("#nowhere") is None
+        assert delivery.irc_for("#nowhere") is None
 
     def test_a_connection_without_the_channel_is_not_it(self, mocker):
         """The bot parted #b: no connection is returned for it, so the
@@ -600,7 +600,7 @@ class TestIrcForChannel:
         conn = mocker.MagicMock()
         conn.state.channels = ircutils.IrcDict({"#a": object()})
         mocker.patch("llm.delivery.world").ircs = [conn]
-        find = delivery.irc_for_channel
+        find = delivery.irc_for
 
         assert find("#b") is None
         assert find("#a") is conn
@@ -611,7 +611,7 @@ class TestIrcForChannel:
         conn = mocker.MagicMock()
         conn.state.channels = ircutils.IrcDict({"#Linux": object()})
         mocker.patch("llm.delivery.world").ircs = [conn]
-        assert delivery.irc_for_channel("#Linux") is conn
+        assert delivery.irc_for("#Linux") is conn
 
 
 class TestStatusAnnounceCompletion:

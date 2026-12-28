@@ -13,7 +13,7 @@ import time
 import uuid
 from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 
-from supybot import ircdb, ircutils, world
+from supybot import ircdb, ircutils
 
 from . import agenda, delivery, reminder_parser
 from .identity import Caller
@@ -225,8 +225,8 @@ class ScheduledTasks:
 
     @staticmethod
     def connection(row: ScheduledLlmTaskRow) -> Irc | None:
-        """The task's own network, or the first one when that is gone."""
-        return world.getIrc(row.network) or (world.ircs[0] if world.ircs else None)
+        """The connection that can deliver the task's reply, if it is up."""
+        return delivery.irc_for(target_of(row), row.network)
 
     def fire(self, row: ScheduledLlmTaskRow, fired_at: float) -> None:
         """Fire a due task: runs on the scheduler thread, from the agenda wakeup.

@@ -73,7 +73,7 @@ class Storms:
         self.host = mocker.MagicMock()
         self.host.registryValue = lambda key, _channel=None: self.registry[key]
         mocker.patch("llm.delivery.joined_channels", side_effect=lambda: set(self.channels))
-        self.irc_for_channel = mocker.patch("llm.delivery.irc_for_channel")
+        self.irc_for = mocker.patch("llm.delivery.irc_for")
         self.host._llm_executor.closing = False
         self.host.delivery.queue = self._queue
         self.log = self.host.log
@@ -483,7 +483,7 @@ def test_unexpected_error_is_logged_not_raised(sw) -> None:
 
 
 def test_deliver_without_irc_returns_false(sw) -> None:
-    sw.irc_for_channel.return_value = None
+    sw.irc_for.return_value = None
     assert sw.announcer._send("#a", "x") is False
     assert sw.sent == []
 

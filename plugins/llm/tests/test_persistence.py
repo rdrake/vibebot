@@ -74,12 +74,31 @@ class TestSchema:
         conn.execute("PRAGMA user_version = 23")
         conn.commit()
 
-        with pytest.raises(RuntimeError, match=r"schema version 23; .* needs 24"):
+        with pytest.raises(RuntimeError, match=r"schema version 23; .* needs 25"):
             LLMDatabase(db_path)
 
         assert conn.execute("PRAGMA user_version").fetchone()[0] == 23
         assert _columns(conn) == {"usage": {"id"}}
         conn.close()
+
+    def test_reminders_from_before_networks_were_stored_are_kept(self, tmp_path: Path) -> None:
+        """GIVEN a version 24 database WHEN opened THEN its reminders are still
+        pending, on no known network, and new ones keep theirs."""
+        db_path = str(tmp_path / "test.db")
+        db = LLMDatabase(db_path)
+        db.save_reminder("old", "nick", "#chan", "msg", time.time() + 60)
+        db._connect().executescript(
+            "ALTER TABLE reminders DROP COLUMN network; PRAGMA user_version = 24"
+        )
+        db.close()
+
+        LLMDatabase(db_path).close()
+        db = LLMDatabase(db_path)  # and the step runs only once
+        db.save_reminder("new", "nick", "#chan", "msg", time.time() + 90, network="afternet")
+
+        rows = db.load_pending_reminders()
+        assert [(r.event_name, r.network) for r in rows] == [("old", ""), ("new", "afternet")]
+        db.close()
 
     def test_the_old_retry_queue_is_dropped(self, tmp_path: Path) -> None:
         """GIVEN a current database that still has ``pending_tasks`` WHEN opened

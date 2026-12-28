@@ -619,7 +619,7 @@ class StormAnnouncer:
                 state.episode_acked[ch] = episode.start
 
     def _send(self, channel: str, line: str) -> bool:
-        irc_conn = delivery.irc_for_channel(channel)
+        irc_conn = delivery.irc_for(channel)
         if irc_conn is None:
             return False
         return self._host.delivery.queue(irc_conn, delivery.privmsg(channel, line))
