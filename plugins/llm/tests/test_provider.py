@@ -29,6 +29,8 @@ HAIKU = "anthropic/claude-haiku-5-5"
 OPUS = "anthropic/claude-opus-5-5"
 FABLE = "anthropic/claude-fable-5-1"
 FABLE_52 = "anthropic/claude-fable-5-2"
+OPUS_56 = "anthropic/claude-opus-5-6"
+UNRELEASED = "anthropic/claude-opus-9"
 GROK = "xai/grok-4-1-fast-non-reasoning"
 
 SYSTEM = [{"role": "system", "content": "You are vibebot."}]
@@ -143,15 +145,17 @@ class TestAnthropicRequest:
         expected["max_tokens"] = provider.DEFAULT_MAX_TOKENS  # litellm: the 128K ceiling
         assert post.body == expected
 
-    @pytest.mark.parametrize("model", [OPUS, FABLE, FABLE_52])
+    @pytest.mark.parametrize("model", [OPUS, OPUS_56, FABLE, FABLE_52, UNRELEASED])
     @pytest.mark.parametrize(
         "choice", ["required", {"type": "function", "function": {"name": "search_web"}}]
     )
-    def test_forced_tool_choice_is_sent_as_auto_where_the_model_rejects_it(
+    def test_forced_tool_choice_is_sent_as_auto_unless_the_model_is_known_to_take_it(
         self, post: FakePost, model: str, choice: str | dict[str, Any]
     ) -> None:
         # Opus 5.5 and Fable 5.1/5.2 answer tool_choice "any" or "tool" with a
-        # 400; Fable 5.2 did so in prod on every forced search (2026-11-23).
+        # 400; Fable 5.2 did so in prod on every forced search (2026-11-23), and
+        # Opus 5.6 on every search and reminder request (2026-12-31). A model
+        # released after this code must not do it a third time.
         provider.chat(
             model,
             SYSTEM + [{"role": "user", "content": "search cats"}],
@@ -376,6 +380,8 @@ class TestAnthropicReply:
         [
             # 100 fresh, 1000 cache-written, 4000 cache-read, 50 output.
             ("anthropic/claude-sonnet-5-5", 100 * 2.00 + 1000 * 2.50 + 4000 * 0.10 + 50 * 10.00),
+            ("anthropic/claude-sonnet-5-6", 100 * 2.00 + 1000 * 2.50 + 4000 * 0.10 + 50 * 10.00),
+            (OPUS_56, 100 * 4.00 + 1000 * 5.00 + 4000 * 0.20 + 50 * 20.00),
             (OPUS, 100 * 4.00 + 1000 * 5.00 + 4000 * 0.20 + 50 * 20.00),
             (FABLE, 100 * 10.00 + 1000 * 12.50 + 4000 * 0.25 + 50 * 50.00),
             (FABLE_52, 100 * 8.00 + 1000 * 10.00 + 4000 * 0.20 + 50 * 40.00),

@@ -139,6 +139,25 @@ def test_an_advisor_weaker_than_the_executor_is_skipped_with_a_warning(run) -> N
     assert f"advisorModel {SONNET} cannot advise {OPUS}; consulting nobody" in warnings
 
 
+@pytest.mark.parametrize(
+    ("executor", "advisor", "allowed"),
+    [
+        ("opus-5-6", "opus-5-5", True),
+        ("opus-5-5", "opus-5-6", True),
+        ("opus-5-6", "fable-5-1", True),
+        ("opus-5-6", "sonnet-5-6", False),
+        ("sonnet-5-5", "sonnet-5-6", True),
+        ("sonnet-5-6", "sonnet-5-5", False),
+    ],
+)
+def test_advisor_pairs_follow_the_table_anthropic_publishes(
+    executor: str, advisor: str, allowed: bool
+) -> None:
+    """Any other pair is a 400, which would cost the user their answer."""
+    pair = (f"anthropic/claude-{executor}", f"anthropic/claude-{advisor}")
+    assert provider.advisor_pairs(*pair) is allowed
+
+
 def test_an_advisor_mismatch_is_warned_about_once_per_pair(
     make_service, mocker: MockerFixture, monkeypatch: pytest.MonkeyPatch
 ) -> None:

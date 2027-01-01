@@ -60,9 +60,11 @@ ADVISOR_MAX_TOKENS = 2048
 _ADVISOR_RANK = {
     "anthropic/claude-haiku-5-5": 1,
     "anthropic/claude-sonnet-5-5": 2,
-    "anthropic/claude-opus-5-5": 3,
-    "anthropic/claude-fable-5-1": 4,
-    "anthropic/claude-fable-5-2": 5,
+    "anthropic/claude-sonnet-5-6": 3,
+    "anthropic/claude-opus-5-5": 4,
+    "anthropic/claude-opus-5-6": 4,  # the API lets either Opus advise the other
+    "anthropic/claude-fable-5-1": 5,
+    "anthropic/claude-fable-5-2": 6,
 }
 
 # Keys on an assistant message that only Anthropic reads back.
@@ -103,7 +105,11 @@ PRICES: dict[str, Price] = {
     "anthropic/claude-sonnet-5-5": Price(
         input=2.00, output=10.00, cache_read=0.10, cache_write=2.50
     ),
+    "anthropic/claude-sonnet-5-6": Price(
+        input=2.00, output=10.00, cache_read=0.10, cache_write=2.50
+    ),
     "anthropic/claude-opus-5-5": Price(input=4.00, output=20.00, cache_read=0.20, cache_write=5.00),
+    "anthropic/claude-opus-5-6": Price(input=4.00, output=20.00, cache_read=0.20, cache_write=5.00),
     "anthropic/claude-fable-5-1": Price(
         input=10.00, output=50.00, cache_read=0.25, cache_write=12.50
     ),
@@ -633,20 +639,13 @@ def _anthropic_tool(tool: dict[str, Any]) -> dict[str, Any]:
     return spec
 
 
-# Models that answer a forced tool_choice ("any" or "tool") with a 400. Haiku
-# 5.5 still accepts it. Every forcing caller fires on a message that asks for
-# the tool (an explicit search or reminder request, or the image retry nudge),
-# so "auto" leaves the call to the model instead of failing.
-_NO_FORCED_TOOL_CHOICE = frozenset(
-    {
-        "claude-opus-5-5",
-        "claude-sonnet-5-5",
-        "claude-fable-5-1",
-        "claude-mythos-5-1",
-        "claude-fable-5-2",
-        "claude-mythos-5-2",
-    }
-)
+# Models that accept a forced tool_choice ("any" or "tool"). Newer ones answer it
+# with a 400, so a model not listed here gets "auto": a list of the models that
+# refuse failed every search and reminder request whenever a newer model was
+# configured. Every forcing caller fires on a message that asks for the tool (an
+# explicit search or reminder request, or the image retry nudge), so "auto"
+# leaves the call to the model instead of failing.
+_TAKES_FORCED_TOOL_CHOICE = frozenset({"claude-haiku-5-5"})
 
 
 def _anthropic_tool_choice(
@@ -659,7 +658,7 @@ def _anthropic_tool_choice(
         forced = {"type": "tool", "name": name} if name else None
     else:
         forced = {"required": {"type": "any"}, "none": {"type": "none"}}.get(choice)
-    if forced and forced["type"] in ("any", "tool") and model in _NO_FORCED_TOOL_CHOICE:
+    if forced and forced["type"] in ("any", "tool") and model not in _TAKES_FORCED_TOOL_CHOICE:
         return {"type": "auto"}
     return forced
 
