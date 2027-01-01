@@ -26,6 +26,19 @@ The service runs `docker compose pull` and `docker compose up -d` in `/srv/vibeb
 
 The source code never needs to live on the server. The Docker image has everything; the server holds only configuration and data.
 
+### Telling what was deployed
+
+Each time the bot connects, it sends its owner a private message that ends with the commit it runs. The first one after a deploy also lists what changed since the commit it last reported, however many merges that covers:
+
+```
+VibeBot started | 9 channels | 2027-01-01 02:30:00 UTC | fea4d89
+Updated from dc13f5b to fea4d89: https://github.com/rdrake/vibebot/compare/dc13f5b...fea4d89
+- feat: show who owns a plane and find a company's planes (#182)
+- feat: add live flight lookups and landing alerts (#181)
+```
+
+It names up to eight changes, and the link has the rest. After a rollback there is only the link.
+
 ### Setting up push deploy
 
 The deploy step runs only when all three repository secrets are set. With any of them missing it is skipped, the workflow still succeeds and the image is still published, and the update timer deploys it within 15 minutes.

@@ -17,6 +17,9 @@ env/
 .env
 *.db
 
+# Written by `make commits` for the Docker image
+plugins/llm/src/llm/commits.txt
+
 # Limnoria generated
 conf/
 /data/

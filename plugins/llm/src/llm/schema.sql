@@ -174,5 +174,12 @@ CREATE TABLE IF NOT EXISTS flight_watches (
     ended       INTEGER NOT NULL DEFAULT 0
 );
 
+-- One row: the commit the owner was last told the bot runs, so that the notice
+-- after a deploy can list what changed since.
+CREATE TABLE IF NOT EXISTS announced_commit (
+    id  INTEGER PRIMARY KEY CHECK (id = 1),
+    sha TEXT NOT NULL
+);
+
 -- The retry queue that ADR 0012 removed.
 DROP TABLE IF EXISTS pending_tasks;

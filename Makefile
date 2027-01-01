@@ -1,5 +1,5 @@
 .PHONY: install run test test-all test-nefarious lint format format-check typecheck check check-fast preflight ci clean clean-logs clean-runtime deep-clean setup-http help \
-       docker-build docker-run install-hooks pre-commit \
+       commits docker-build docker-run install-hooks pre-commit \
        worktree-create worktree-remove wait-ci push-and-wait deploy rebase-pr docs docs-serve changelog
 
 install:
@@ -197,6 +197,7 @@ help:
 	@echo "  setup-http      - Create HTTP directory for code/image output"
 	@echo "  docs            - Build MkDocs site"
 	@echo "  docs-serve      - Serve docs locally with live reload"
+	@echo "  commits         - Write the recent commits into the plugin, for the Docker image"
 	@echo "  docker-build    - Build Docker image locally"
 	@echo "  docker-run      - Run Docker container locally"
 
@@ -217,7 +218,11 @@ changelog:
 IMAGE_NAME ?= ghcr.io/rdrake/vibebot
 IMAGE_TAG ?= latest
 
-docker-build:
+# The image has no git history, so the bot reads what it runs from this file.
+commits:
+	git log --first-parent -100 --format='%H %s' > plugins/llm/src/llm/commits.txt
+
+docker-build: commits
 	docker build -t $(IMAGE_NAME):$(IMAGE_TAG) .
 
 docker-run:

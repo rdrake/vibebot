@@ -1513,6 +1513,18 @@ class LLMDatabase:
         return cur.rowcount > 0
 
     # ------------------------------------------------------------------
+    # The commit last announced to the owner
+    # ------------------------------------------------------------------
+
+    def announced_commit(self) -> str | None:
+        row = self._connect().execute("SELECT sha FROM announced_commit").fetchone()
+        return row[0] if row else None
+
+    def set_announced_commit(self, sha: str) -> None:
+        with self._write_txn() as conn:
+            conn.execute("INSERT OR REPLACE INTO announced_commit (id, sha) VALUES (1, ?)", (sha,))
+
+    # ------------------------------------------------------------------
     # Avatar persona operations (verse-only, separate from user_instructions)
     # ------------------------------------------------------------------
 

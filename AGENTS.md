@@ -48,7 +48,7 @@ For `plugins/llm/src/llm/`:
 - `plugin.py`: the Limnoria plugin: its commands, who may use them, and which lines are meant for the bot
 - `personal_commands.py`: `PersonalCommands` — `@forget`, `@memories`, `@instruct` and `@tz`, mixed into the plugin
 - `usage_report.py`: `UsageReport` — what `@usage` answers
-- `startup.py`: the notice to the owner on connecting, loading Rejoin, and the build info
+- `startup.py`: the notice to the owner on connecting, with the commit and what a deploy changed, loading Rejoin, and the build info
 - `limnoria_patches.py`: the two changes made to Limnoria's `Irc` class: fewer queries on joining, more capabilities requested
 - `file_server.py`: `FileServer` — serves the bot's pages through Limnoria's web server when `httpRoot` is unset
 - `answers.py`: `Answers` — from a request to its reply: what kind of turn it is (chat, chat beside a story, a scene, a picture), the prompt and tools for it, sending the answer
