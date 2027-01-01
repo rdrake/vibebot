@@ -18,7 +18,7 @@ import threading
 import time
 import urllib.error
 import urllib.parse
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -36,6 +36,8 @@ MAX_BYTES = 1024 * 1024
 
 # adsb.fi allows one request a second and blocks an address that exceeds it.
 ADSB_FI_SPACING = 1.1
+# adsb.fi fails on a request for 1,900 and answers one for 1,100.
+HEXES_PER_REQUEST = 500
 POSITION_TTL = 30.0
 ROUTE_TTL = 6 * 3600.0
 AIRPORT_TTL = 24 * 3600.0
@@ -157,6 +159,7 @@ class Plane:
     track: float | None
     climb_fpm: float | None
     seen_at: float
+    owner: str = ""  # as registered: may be a bank, a lessor or a trust
 
 
 def _airport_from(row: Any) -> Airport | None:
@@ -183,11 +186,15 @@ def parse_route(data: Any) -> tuple[str, Route | None]:
 
 def parse_plane(data: Any, *, now: float) -> Plane | None:
     """The most recently heard plane with a position in an ADS-B answer."""
+    return max(parse_planes(data, now=now), key=lambda p: p.seen_at, default=None)
+
+
+def parse_planes(data: Any, *, now: float) -> list[Plane]:
+    """Every plane with a position in an ADS-B answer."""
     rows = data.get("ac") if isinstance(data, dict) else None
     if not isinstance(rows, list):
         raise FetchError("no aircraft list in the answer")
-    planes = [p for p in (_plane_from(r, now) for r in rows) if p is not None]
-    return max(planes, key=lambda p: p.seen_at, default=None)
+    return [p for p in (_plane_from(r, now) for r in rows) if p is not None]
 
 
 def _plane_from(row: Any, now: float) -> Plane | None:
@@ -210,6 +217,7 @@ def _plane_from(row: Any, now: float) -> Plane | None:
         track=_num(row.get("track")),
         climb_fpm=_num(row.get("baro_rate")),
         seen_at=now - (_num(row.get("seen_pos")) or 0.0),
+        owner=_text(row.get("ownOp"), 80),
     )
 
 
@@ -283,6 +291,21 @@ class Flights:
                 return plane
         return None
 
+    def find_all(self, hexes: Sequence[str]) -> list[Plane]:
+        """Every plane of these hex codes that is heard now."""
+        planes: list[Plane] = []
+        for start in range(0, len(hexes), HEXES_PER_REQUEST):
+            path = "hex/" + ",".join(hexes[start : start + HEXES_PER_REQUEST])
+            planes += self._cache.get(path, POSITION_TTL, lambda p=path: self._ask_all(p))
+        return planes
+
+    def _ask_all(self, path: str) -> list[Plane]:
+        try:
+            self._wait_for_turn()
+            return parse_planes(self._fetch(f"{ADSB_FI}/{path}"), now=self._clock())
+        except FetchError:
+            return parse_planes(self._fetch(f"{ADSB_LOL}/{path}"), now=self._clock())
+
     def airport_near(self, plane: Plane) -> Airport | None:
         """The nearest airport within ``NEAR_AIRPORT_NM``; None also on an outage."""
         lat, lon = round(plane.lat, 1), round(plane.lon, 1)
@@ -343,6 +366,7 @@ def describe(plane: Plane, flight: Flight, near: Airport | None, *, now: float) 
         "callsign": plane.callsign,
         "tail_number": plane.tail,
         "aircraft": plane.kind,
+        "registered_owner": plane.owner,
         "on_ground": plane.on_ground,
         "altitude_ft": None if plane.on_ground else plane.altitude_ft,
         "ground_speed_kt": round(plane.speed_kt) if plane.speed_kt is not None else None,

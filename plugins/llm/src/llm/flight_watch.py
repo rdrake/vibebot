@@ -1,4 +1,5 @@
-"""Flights: the ``flight_status`` and ``watch_flight`` tools, and the alerts.
+"""Flights: the ``flight_status``, ``watch_flight`` and ``company_aircraft`` tools,
+and the alerts.
 
 ``flights`` reads the feeds. A watch is a row in the database, so it survives a
 restart; one poller checks them all. A watch says when the plane is in the air
@@ -11,14 +12,16 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from collections import Counter
 from typing import TYPE_CHECKING, Any, Protocol
 
-from . import delivery, flights
+from . import delivery, fleets, flights
 from .assistant import ExtraTools, ToolResult
 from .identity import Identity
 from .irc_lookup import network_of
 from .persistence import FlightWatch
 from .polling import Poller
+from .weather import distance_nm
 
 if TYPE_CHECKING:
     from supybot import callbacks
@@ -26,6 +29,7 @@ if TYPE_CHECKING:
     from .executor import LLMExecutor
     from .identity import Caller
     from .persistence import LLMDatabase
+    from .weather import Weather
 
 WATCHES_PER_PERSON = 2
 WATCHES_IN_ALL = 10
@@ -60,7 +64,8 @@ _STATUS_SCHEMA: dict[str, Any] = {
         "description": (
             "Where a flight or aircraft is right now, private planes included: "
             "position, height, speed, nearest airport, and for an airline flight its "
-            "usual route and a rough time to arrival. Live ADS-B, so use it instead of "
+            "usual route and a rough time to arrival, and the registered owner when known, "
+            "which can be a bank or a trust and says nothing about who is aboard. Live ADS-B, so use it instead of "
             "a web search or memory. It has no schedules, delays, gates or history: say "
             "so if asked. The arrival time is distance over speed: call it an estimate. "
             "Work out from lat and lon what the plane is over."
@@ -88,6 +93,45 @@ _WATCH_SCHEMA: dict[str, Any] = {
     },
 }
 
+_COMPANY_SCHEMA: dict[str, Any] = {
+    "type": "function",
+    "function": {
+        "name": "company_aircraft",
+        "description": (
+            "The planes a company, airline, agency or other organization has registered "
+            "in its name, and where the ones heard now are. Use the name as registered, "
+            "from its start: FedEx is 'Federal Express'. It cannot search for a person, "
+            "so never pass one's name. Planes leased or held in a trust are not under "
+            "the company's name, and the register keeps reserved and retired tail numbers, "
+            "so never give the number registered as the size of the fleet. Hundreds can be "
+            "in the air: answer with totals and a few examples, and set near or aircraft "
+            "when the question names a place or a type."
+        ),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "company": {"type": "string", "description": "e.g. 'NetJets', 'Air Canada'."},
+                "near": {
+                    "type": "string",
+                    "description": (
+                        "Only planes within 200 nm of this city, closest first: 'Atlanta', "
+                        "'Portland, Maine'."
+                    ),
+                },
+                "aircraft": {
+                    "type": "string",
+                    "description": "Only this model, by its number: 'A350', '737', 'CRJ'.",
+                },
+            },
+            "required": ["company"],
+        },
+    },
+}
+# Four requests to adsb.fi; only drone makers and the largest airlines have more.
+MOST_PLANES_ASKED = 2000
+PLANES_LISTED = 10
+NEAR_NM = 200
+
 _BAD_IDENT = {"error": "give a flight number like AC772 or a tail number like C-FHBT"}
 _OUTAGE = {"error": "live flight data can't be reached right now"}
 _NOT_HEARD = (
@@ -104,6 +148,7 @@ class Host(Protocol):
     log: logging.Logger
     delivery: delivery.Delivery
     _llm_executor: LLMExecutor
+    _weather: Weather
 
 
 def _place(lat: float, lon: float) -> str:
@@ -111,9 +156,10 @@ def _place(lat: float, lon: float) -> str:
 
 
 class FlightWatches:
-    def __init__(self, host: Host, source: flights.Flights | None = None) -> None:
+    def __init__(self, host: Host) -> None:
         self._host = host
-        self._flights = source or flights.Flights()
+        self._flights = flights.Flights()
+        self._fleets = fleets.Fleets()
         self._adding = threading.Lock()
         self.poller = Poller(host._llm_executor, "flight_poll", POLL_INTERVAL, self.run)
 
@@ -128,7 +174,15 @@ class FlightWatches:
             ident = str(arguments.get("ident") or "")
             return ToolResult.of(self._watch(network_of(irc), caller, action, ident))
 
-        return [_STATUS_SCHEMA, _WATCH_SCHEMA], {
+        def company_aircraft(arguments: dict[str, Any]) -> ToolResult:
+            return ToolResult.of(
+                self._company(
+                    *(str(arguments.get(k) or "") for k in ("company", "near", "aircraft"))
+                )
+            )
+
+        return [_STATUS_SCHEMA, _WATCH_SCHEMA, _COMPANY_SCHEMA], {
+            "company_aircraft": company_aircraft,
             "flight_status": flight_status,
             "watch_flight": watch_flight,
         }
@@ -151,6 +205,64 @@ class FlightWatches:
                 answer["usual_route"] = f"{route.origin.label} to {route.destination.label}"
             return answer
         return flights.describe(plane, flight, self._flights.airport_near(plane), now=now)
+
+    def _company(self, name: str, near: str, kind: str) -> dict[str, Any]:
+        try:
+            fleet = self._fleets.find(name, kind)
+            if fleet is None:
+                return {
+                    "error": "no company or organization with several planes is registered under "
+                    "that name; try its legal name. People can't be searched for."
+                }
+            place = self._host._weather.place(near) if near.strip() else None
+            if near.strip() and place is None:
+                return {"error": f"couldn't find a place called {near}"}
+            asked = fleet.hexes[:MOST_PLANES_ASKED]
+            planes = self._flights.find_all(asked)
+        except fleets.TooBroadError:
+            return {"error": "too many companies start with that; give more of the name"}
+        except flights.FetchError as exc:
+            self._host.log.warning("company_aircraft: %r failed: %s", name, exc)
+            return _OUTAGE
+
+        def miles(plane: flights.Plane) -> float:
+            if place is None:
+                return 0.0
+            return distance_nm((place.lat, place.lon), (plane.lat, plane.lon))
+
+        planes = [p for p in planes if miles(p) <= NEAR_NM]
+        flying = sorted(
+            (p for p in planes if not p.on_ground), key=lambda p: (miles(p), p.callsign or p.tail)
+        )
+        listed = []
+        for p in flying[:PLANES_LISTED]:
+            row = {
+                "callsign": p.callsign,
+                "tail_number": p.tail,
+                "aircraft": p.kind,
+                "altitude_ft": p.altitude_ft,
+                "lat": round(p.lat, 1),
+                "lon": round(p.lon, 1),
+            }
+            listed.append(row | ({"nm_away": round(miles(p))} if place is not None else {}))
+        answer: dict[str, Any] = {
+            "registered_to": [
+                f"{owner}: {count} tail numbers" for owner, count in fleet.owners[:5]
+            ],
+            "in_the_air": len(flying),
+            "heard_on_the_ground": len(planes) - len(flying),
+            "flying_by_type": dict(Counter(p.kind for p in flying).most_common(5)),
+            "flying": listed,
+        }
+        if place is not None:
+            answer["within_200_nm_of"] = place.name
+        if kind.strip():
+            answer["only_aircraft"] = kind.strip()
+        if len(flying) > PLANES_LISTED:
+            answer["note"] = f"flying lists {PLANES_LISTED} of {len(flying)}"
+        if len(asked) < len(fleet.hexes):
+            answer["note_partial"] = f"only {len(asked)} of {len(fleet.hexes)} planes were checked"
+        return answer
 
     def _watch(self, network: str, caller: Caller, action: str, raw: str) -> dict[str, Any]:
         mine = [

@@ -91,7 +91,7 @@ Everything is in `plugins/llm/src/llm/`.
 | Later and repeated work | `agenda.py`, `agenda_runner.py`, `reminders.py`, `reminder_parser.py`, `scheduled_tasks.py`, `unattended.py`, `client_clock.py`, `usertz.py` |
 | Memory | `persistence.py`, `context.py`, `memories.py` |
 | Pictures and memes | `artist.py`, `pictures.py`, `subject_research.py`, `meme_maker.py`, `meme_picker.py`, `meme.py`, `meme_render.py`, `meme_topics.py` |
-| Feeds | `weather.py`, `spaceweather.py`, `flights.py`, `statuspage.py`, `polling.py` |
+| Feeds | `weather.py`, `spaceweather.py`, `flights.py`, `fleets.py`, `statuspage.py`, `polling.py` |
 | Safe fetching | `safe_fetch.py`, `redirects.py` |
 | Shared story | `verse/`; start at `verse/engine.py` |
 

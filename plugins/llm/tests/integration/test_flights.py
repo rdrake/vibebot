@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import gzip
 import json
 import urllib.error
 from email.message import Message
@@ -10,7 +11,7 @@ from typing import Any
 from uuid import uuid4
 
 import pytest
-from llm import flights
+from llm import fleets, flights, spaceweather
 
 from .bot import CHANNEL, NICK, LiveBot, running_bot
 
@@ -36,6 +37,7 @@ class Sky:
 
     def __init__(self) -> None:
         self.planes: dict[str, dict[str, Any]] = {}  # by what it is looked up as
+        self.fleet: dict[str, dict[str, Any]] = {}  # by hex code
         self.down: set[str] = set()  # hosts that do not answer
         self.asked: list[str] = []
 
@@ -68,6 +70,9 @@ class Sky:
                 {"iataId": "YYZ", "site": "Toronto/Pearson Intl", "siteType": ["METAR"], **TORONTO},
                 {"iataId": "EWR", "site": "Newark/Liberty Intl", "siteType": ["METAR"], **NEWARK},
             ]
+        if "/hex/" in path:
+            found = [self.fleet[h] for h in path.rsplit("/", 1)[1].split(",") if h in self.fleet]
+            return {"ac": found}
         plane = self.planes.get(path.rsplit("/", 1)[1])
         return {"ac": [plane] if plane else []}
 
@@ -293,3 +298,74 @@ def test_background_checks_spare_the_feed_with_a_daily_limit(bot: LiveBot, sky: 
     bot.later(6 * MINUTE)
     assert any("adsb.fi" in url for url in sky.asked)
     assert not any("adsb.lol" in url for url in sky.asked)
+
+
+REGISTER = """\
+a00001;N101QS;E55P;00;;2019;NETJETS SALES INC;
+a00002;N102QS;E55P;00;;2019;NETJETS SALES INC;
+a00003;N103QS;B738;00;BOEING 737-800;2019;NETJETS SALES INC;
+a00004;N1PP;C172;00;;1980;PILOT PAT;
+"""
+
+
+@pytest.fixture
+def register(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(fleets, "default_fetch", lambda _url: gzip.compress(REGISTER.encode()))
+
+
+@pytest.mark.usefixtures("register")
+def test_a_companys_planes_in_the_air_are_listed(bot: LiveBot, sky: Sky) -> None:
+    sky.fleet = {
+        "a00001": {"flight": "EJA101", "r": "N101QS", "alt_baro": 41000, **OVER_LAKE_ONTARIO},
+        "a00002": {"flight": "EJA102", "r": "N102QS", "alt_baro": "ground", **NEWARK},
+    }
+    told = ask(bot, "company_aircraft", company="NetJets")
+    assert told["registered_to"] == ["NETJETS SALES INC: 3 tail numbers"]
+    assert told["in_the_air"] == 1
+    assert told["heard_on_the_ground"] == 1
+    assert [p["tail_number"] for p in told["flying"]] == ["N101QS"]
+
+
+@pytest.mark.usefixtures("register")
+def test_a_person_cannot_be_looked_up_by_name(bot: LiveBot, sky: Sky) -> None:
+    sky.fleet = {"a00004": {"r": "N1PP", "alt_baro": 4000, **NEWARK}}
+    told = ask(bot, "company_aircraft", company="Pilot Pat")
+    assert list(told) == ["error"]
+    assert sky.asked == []
+
+
+def test_an_answer_names_the_registered_owner(bot: LiveBot, sky: Sky) -> None:
+    sky.has(alt_baro=31000, ownOp="AIR CANADA", **OVER_LAKE_ONTARIO)
+    assert ask(bot, "flight_status", ident="AC772")["registered_owner"] == "AIR CANADA"
+
+
+@pytest.mark.usefixtures("register")
+def test_a_companys_planes_can_be_narrowed_to_a_place_and_a_type(
+    bot: LiveBot, sky: Sky, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sky.fleet = {
+        "a00001": {"r": "N101QS", "alt_baro": 9000, "lat": 41.5, "lon": -74.2},
+        "a00002": {"r": "N102QS", "alt_baro": 9000, **TORONTO},
+        "a00003": {"r": "N103QS", "alt_baro": 9000, **NEWARK},
+    }
+    places = {"results": [{"name": "Newark", "latitude": 40.7, "longitude": -74.2}]}
+    monkeypatch.setattr(spaceweather, "fetch_json", lambda *_a, **_k: places)
+    near = ask(bot, "company_aircraft", company="NetJets", near="Newark")
+    assert [p["tail_number"] for p in near["flying"]] == ["N103QS", "N101QS"]  # closest first
+    only = ask(bot, "company_aircraft", company="NetJets", aircraft="737")
+    assert [p["tail_number"] for p in only["flying"]] == ["N103QS"]
+    places["results"] = []
+    assert "error" in ask(bot, "company_aircraft", company="NetJets", near="Nowhere")
+
+
+@pytest.mark.usefixtures("register")
+def test_a_large_fleet_is_counted_and_ten_planes_are_listed(
+    bot: LiveBot, sky: Sky, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    codes = [f"b{i:05x}" for i in range(40)]
+    rows = "\n".join(f"{code};N{code};A359;00;;2019;BIG AIRLINES INC;" for code in codes)
+    monkeypatch.setattr(fleets, "default_fetch", lambda _url: gzip.compress(rows.encode()))
+    sky.fleet = {code: {"r": code, "t": "A359", "alt_baro": 9000, **NEWARK} for code in codes}
+    told = ask(bot, "company_aircraft", company="Big Airlines")
+    assert (told["in_the_air"], len(told["flying"])) == (40, 10)
+    assert told["flying_by_type"] == {"A359": 40}
