@@ -8,7 +8,7 @@ You don't need commands to ask the bot questions. Mention it by name in a channe
           collide with gases in Earth's atmosphere...
 ```
 
-Plain language covers questions, web lookups, images, code, service status, [weather](weather.md) and [aurora](aurora.md) forecasts, and saving a memory ("remember that I use Debian"). Reminders and scheduled tasks join that list where an operator has enabled `pendingTasksEnabled`. Managing memories, instructions, usage and context is command-only — use the commands below.
+Plain language covers questions, web lookups, images, code, service status, [weather](weather.md) and [aurora](aurora.md) forecasts, [flights](flights.md), and saving a memory ("remember that I use Debian"). Reminders and scheduled tasks join that list where an operator has enabled `pendingTasksEnabled`. Managing memories, instructions, usage and context is command-only — use the commands below.
 
 ## Icons on a reply
 
@@ -19,7 +19,7 @@ something about how the answer was produced, and more than one can show at once.
 |------|---------|
 | ⚡ | The bot judged the question hard and consulted a stronger model before answering |
 | 🌐 | The answer used a live web lookup rather than the model's own knowledge |
-| 📡 | The answer read a live data feed directly: the [weather](weather.md) and aviation sources, or NOAA's [aurora](aurora.md) forecast |
+| 📡 | The answer read a live data feed directly: the [weather](weather.md) and aviation sources, NOAA's [aurora](aurora.md) forecast, or [flight](flights.md) positions |
 | 🔁 | A content filter refused the image, so the bot reworded the prompt and tried again. You got a picture, but the wording behind it moved, so it may read a little differently from what you asked for |
 
 ## `ask`

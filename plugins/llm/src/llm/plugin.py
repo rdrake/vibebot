@@ -48,6 +48,7 @@ from .context import ContextConfig, ConversationContext
 from .executor import LLMExecutor
 from .file_host import FileHost
 from .file_server import FileServer
+from .flight_watch import FlightWatches
 from .identity import Caller, Identity, account_from_server_tags
 from .inspection import Inspector
 from .irc_lookup import network_of
@@ -225,6 +226,9 @@ class LLM(VerseCommands, PersonalCommands, ServerReplies, callbacks.Plugin):
         self._storms = aurora.StormAnnouncer(self, feeds)
         self._storms.poller.arm()
 
+        self._flight_watches = FlightWatches(self)
+        self._flight_watches.poller.arm()
+
         self._verse_upkeep.arm()
 
     def die(self) -> None:
@@ -257,6 +261,7 @@ class LLM(VerseCommands, PersonalCommands, ServerReplies, callbacks.Plugin):
             "llm_last_msgids_flush",
             "llm_status_poll",
             "llm_spaceweather_poll",
+            "llm_flight_poll",
             startup.CHECK_EVENT,
             agenda_runner.WAKEUP_EVENT,
         ):

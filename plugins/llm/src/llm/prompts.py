@@ -220,6 +220,13 @@ NOTIFY_GUIDANCE = (
 )
 
 
+FLIGHT_WATCH_GUIDANCE = (
+    "- watch_flight: when someone asks to be told when a flight takes off or "
+    "lands, call it; never promise to tell them without it, because you cannot "
+    "otherwise notice a landing."
+)
+
+
 # Appended to the chat framework ONLY when the make_meme tool is injected
 # (addressed chat). The model's job here is transcription, not taste:
 # the user names the template and the captions, the tool resolves the name

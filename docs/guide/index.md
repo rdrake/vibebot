@@ -94,6 +94,8 @@ hide:
 
 <dt>VibeBot, any aurora tonight in Tromsø?</dt>
 <dd markdown>NOAA's forecast, the solar wind, darkness and cloud cover for one place, plus storm alerts for a channel. [Aurora](user/aurora.md)</dd>
+<dt>VibeBot, tell me when AC772 lands</dt>
+<dd markdown>Where a flight or a private plane is now, and a word when it lands. [Flights](user/flights.md)</dd>
 
 <dt>VibeBot, is GitHub having problems?</dt>
 <dd markdown>The status pages your operator watches, with a heads-up when an incident opens. [Service status](user/service-status.md)</dd>

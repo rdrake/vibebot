@@ -86,12 +86,12 @@ Everything is in `plugins/llm/src/llm/`.
 | Answering | `answers.py`, `messages.py`, `prompts.py`, `profile.py`, `turn.py`, `reply_guards.py`, `turn_log.py` |
 | Model calls | `service.py`, `provider.py`, `executor.py`, `apikeys.py`, `tracing.py` |
 | Sending | `delivery.py`, `typing_holds.py`, `webroot.py`, `file_server.py`, `pages.py`, `file_host.py` |
-| Tools the model can call | `assistant.py` (schemas and who sees them), `irc_lookup.py`, `message_tools.py`, `sign_on_watch.py`, `bot_avatar.py`, `limnoria_bridge.py`, `github.py`, `weather_tools.py`, `aurora.py`, `status_monitor.py` |
+| Tools the model can call | `assistant.py` (schemas and who sees them), `irc_lookup.py`, `message_tools.py`, `sign_on_watch.py`, `bot_avatar.py`, `limnoria_bridge.py`, `github.py`, `weather_tools.py`, `aurora.py`, `flight_watch.py`, `status_monitor.py` |
 | Server replies | `server_replies.py`, `ircquery.py` |
 | Later and repeated work | `agenda.py`, `agenda_runner.py`, `reminders.py`, `reminder_parser.py`, `scheduled_tasks.py`, `unattended.py`, `client_clock.py`, `usertz.py` |
 | Memory | `persistence.py`, `context.py`, `memories.py` |
 | Pictures and memes | `artist.py`, `pictures.py`, `subject_research.py`, `meme_maker.py`, `meme_picker.py`, `meme.py`, `meme_render.py`, `meme_topics.py` |
-| Feeds | `weather.py`, `spaceweather.py`, `statuspage.py`, `polling.py` |
+| Feeds | `weather.py`, `spaceweather.py`, `flights.py`, `statuspage.py`, `polling.py` |
 | Safe fetching | `safe_fetch.py`, `redirects.py` |
 | Shared story | `verse/`; start at `verse/engine.py` |
 

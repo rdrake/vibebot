@@ -30,6 +30,7 @@ from .messages import build_messages
 from .profile import PROFILE_CHAT, PROFILE_VERSE, PROFILES
 from .prompts import (
     BRIDGE_TOOLS_GUIDANCE,
+    FLIGHT_WATCH_GUIDANCE,
     IRC_LOOKUP_GUIDANCE,
     MEME_GUIDANCE,
     NOTIFY_GUIDANCE,
@@ -105,6 +106,15 @@ WEATHER_QUESTION_RE = re.compile(
 # from whatever page the search found instead.
 GITHUB_QUESTION_RE = re.compile(r"\bgithub\b", re.IGNORECASE)
 
+# A question about one plane has its own tool, which reads live positions;
+# forcing search_web first on "find flight AC772" would answer it from a stale
+# page. Without a number it is left alone: "find flights to Cancun" is a search.
+FLIGHT_QUESTION_RE = re.compile(
+    r"\b(?:flight|plane|aircraft|tail)\s+(?:number\s+)?#?"
+    r"(?:[a-z0-9]{2,3}\s?\d{1,4}[a-z]{0,2}|n\d{1,5}[a-z]{0,2}|[a-z0-9]{1,2}-[a-z0-9]{3,5})\b",
+    re.IGNORECASE,
+)
+
 # Any chat mention of a reminder. Unlike the regexes above this forces "some
 # tool", not a named one, so a false positive costs one list call. On
 # 2026-09-25 gemini answered "cancel my reminder" and then "list my reminders"
@@ -120,14 +130,16 @@ _INJECTED_TOOL_GUIDANCE: tuple[tuple[frozenset[str], str], ...] = (
     (frozenset({"react"}), REACT_GUIDANCE),
     (frozenset({"delete_last_reply"}), REDACT_GUIDANCE),
     (frozenset({"notify_when_online"}), NOTIFY_GUIDANCE),
+    (frozenset({"watch_flight"}), FLIGHT_WATCH_GUIDANCE),
 )
 
 # Tools that answer from an official or model data feed read directly: NOAA
 # and Open-Meteo for aurora, Open-Meteo plus NWS / Environment Canada for
-# weather, aviationweather.gov plus Open-Meteo for aviation_weather. A reply
+# weather, aviationweather.gov plus Open-Meteo for aviation_weather, ADS-B
+# receivers for flight_status. A reply
 # that used one gets the live-data icon, so a reader can tell sourced numbers
 # from the model's own guesses.
-LIVE_DATA_TOOLS = frozenset({"weather", "aviation_weather", "aurora"})
+LIVE_DATA_TOOLS = frozenset({"weather", "aviation_weather", "aurora", "flight_status"})
 
 # Tools a refusal fallback may safely run a second time: they only read. Any
 # other tool that worked this turn rules the fallback out, since the re-run
@@ -147,6 +159,7 @@ _READ_ONLY_TOOLS = frozenset(
         "aurora",
         "weather",
         "aviation_weather",
+        "flight_status",
         "search_bridge_commands",
         "verse_look",
         "verse_recall",
@@ -725,6 +738,7 @@ class AssistantTurn:
             and self._has_tool("search_web")
             and EXPLICIT_SEARCH_RE.search(prompt)
             and not (self._has_tool("weather") and WEATHER_QUESTION_RE.search(prompt))
+            and not (self._has_tool("flight_status") and FLIGHT_QUESTION_RE.search(prompt))
             and not (self._has_tool("github") and GITHUB_QUESTION_RE.search(prompt))
         ):
             return _forced("search_web")
