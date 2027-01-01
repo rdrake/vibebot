@@ -7,12 +7,19 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 import pytest
-from llm.startup import StartupNotice, build_info, ensure_rejoin_loaded
+from llm.persistence import LLMDatabase
+from llm.startup import Commit, StartupNotice, build_info, ensure_rejoin_loaded, recent_commits
 
 if TYPE_CHECKING:
+    from pathlib import Path
     from unittest.mock import MagicMock
 
     from pytest_mock import MockerFixture
+
+
+OLD = Commit("a" * 40, "feat: first (#1)")
+MIDDLE = Commit("b" * 40, "fix: reminders (#2)")
+NEW = Commit("c" * 40, "feat: planes (#3)")
 
 
 class TestStartupNotice:
@@ -46,8 +53,14 @@ class TestStartupNotice:
         return irc
 
     @pytest.fixture
-    def notice(self, mocker: MockerFixture, timers: list, owners: list) -> StartupNotice:
-        return StartupNotice(mocker.MagicMock())
+    def db(self, tmp_path: Path) -> LLMDatabase:
+        return LLMDatabase(str(tmp_path / "LLM.db"))
+
+    @pytest.fixture
+    def notice(
+        self, mocker: MockerFixture, timers: list, owners: list, db: LLMDatabase
+    ) -> StartupNotice:
+        return StartupNotice(mocker.MagicMock(), db, [])
 
     @staticmethod
     def _sent_to(irc: MagicMock) -> list[str]:
@@ -105,6 +118,52 @@ class TestStartupNotice:
         notice.on_connected(irc)
         timers[0]()
         assert self._sent_to(irc) == []
+
+    @pytest.fixture
+    def deploy(self, mocker: MockerFixture, irc, timers, owners, db):
+        """Start the bot with this history, newest first; what the owner reads."""
+
+        def start(*commits: Commit) -> list[str]:
+            irc.queueMsg.reset_mock()
+            StartupNotice(mocker.MagicMock(), db, list(commits)).on_connected(irc)
+            timers[-1]()
+            return [call.args[0].args[1] for call in irc.queueMsg.call_args_list]
+
+        return start
+
+    def test_it_lists_every_change_since_the_last_start(self, deploy) -> None:
+        """Several merges can land between two restarts."""
+        [first] = deploy(OLD)
+        assert first.endswith(" UTC | aaaaaaa")
+
+        started, updated, *changes = deploy(NEW, MIDDLE, OLD)
+        assert started.endswith(" UTC | ccccccc")
+        assert updated.endswith("https://github.com/rdrake/vibebot/compare/aaaaaaa...ccccccc")
+        assert changes == ["- feat: planes (#3)", "- fix: reminders (#2)"]
+
+    def test_a_restart_without_a_deploy_lists_nothing(self, deploy) -> None:
+        deploy(NEW, OLD)
+        assert len(deploy(NEW, OLD)) == 1
+
+    def test_a_rollback_gives_only_the_link(self, deploy) -> None:
+        deploy(NEW, MIDDLE, OLD)
+        _started, updated = deploy(MIDDLE, OLD)
+        assert updated.endswith("/compare/ccccccc...bbbbbbb")
+
+    @pytest.mark.parametrize(("count", "last"), [(8, "- change 1"), (9, "- and 1 more")])
+    def test_a_long_list_is_cut_short(self, deploy, count, last) -> None:
+        deploy(OLD)
+        new = [Commit(f"{n:040}", f"change {n}") for n in range(count, 0, -1)]
+        lines = deploy(*new, OLD)[2:]
+        assert lines[7] == f"- change {count - 7}"
+        assert lines[-1] == last
+
+    def test_changes_wait_until_there_is_an_owner_to_tell(self, deploy, owners) -> None:
+        deploy(OLD)
+        owners[:] = []
+        deploy(MIDDLE, OLD)
+        owners[:] = ["rdrake"]
+        assert len(deploy(NEW, MIDDLE, OLD)) == 4
 
 
 class TestRejoinAutoload:
@@ -178,6 +237,20 @@ class TestRejoinAutoload:
         load_class.assert_called_once_with(irc, "rejoin-module")
 
 
-def test_the_build_info_does_without_git(mocker: MockerFixture) -> None:
-    mocker.patch("subprocess.check_output", side_effect=FileNotFoundError("git"))
-    assert re.fullmatch(r"v[^ ()]+", build_info())
+class TestWithoutGit:
+    """The Docker image has no git, only the file its build wrote."""
+
+    @pytest.fixture(autouse=True)
+    def commits_file(self, mocker: MockerFixture, tmp_path: Path) -> Path:
+        mocker.patch("subprocess.check_output", side_effect=FileNotFoundError("git"))
+        file = tmp_path / "commits.txt"
+        mocker.patch("llm.startup.COMMITS_FILE", file)
+        return file
+
+    def test_the_commits_come_from_the_file(self, commits_file: Path) -> None:
+        commits_file.write_text(f"{NEW.sha} {NEW.subject}\n{OLD.sha} {OLD.subject}\n")
+        assert recent_commits() == [NEW, OLD]
+        assert build_info(recent_commits()).endswith(" (ccccccc)")
+
+    def test_the_build_info_does_without_either(self) -> None:
+        assert re.fullmatch(r"v[^ ()]+", build_info(recent_commits()))

@@ -138,7 +138,8 @@ class LLM(VerseCommands, PersonalCommands, ServerReplies, callbacks.Plugin):
         )
 
         self.startup_time = time.time()  # Track startup for ZNC playback filtering
-        self.build_info = startup.build_info()
+        commits = startup.recent_commits()
+        self.build_info = startup.build_info(commits)
 
         # Initialize database for persistence (before context, which loads from DB)
         self.db = LLMDatabase(str(Path(conf.supybot.directories.data()) / "LLM.db"))
@@ -189,7 +190,7 @@ class LLM(VerseCommands, PersonalCommands, ServerReplies, callbacks.Plugin):
         # and tasks come due on its first tick, never inside __init__.
         self.agenda_runner.arm()
 
-        self._startup_notice = startup.StartupNotice(self.log)
+        self._startup_notice = startup.StartupNotice(self.log, self.db, commits)
 
         # Only register HTTP callback if using Limnoria's built-in web directory
         # (i.e., httpRoot is not configured). When httpRoot is set, an external

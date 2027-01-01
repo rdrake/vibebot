@@ -5,7 +5,8 @@ from __future__ import annotations
 import subprocess
 import time
 from datetime import UTC, datetime
-from typing import TYPE_CHECKING
+from pathlib import Path
+from typing import TYPE_CHECKING, NamedTuple
 
 import supybot.conf as conf
 import supybot.ircdb as ircdb
@@ -23,16 +24,36 @@ if TYPE_CHECKING:
 
     from supybot import callbacks
 
+    from .persistence import LLMDatabase
+
 CHECK_EVENT = "llm_startup_check"
 # Long enough for the joins that follow the MOTD to have been sent.
 _JOIN_GRACE_SECONDS = 2
+COMMITS_FILE = Path(__file__).parent / "commits.txt"
+_COMPARE_URL = "https://github.com/rdrake/vibebot/compare"
+_MAX_CHANGES = 8  # listed by name; the link has the rest
+
+
+class Commit(NamedTuple):
+    sha: str
+    subject: str
+
+    @property
+    def short(self) -> str:
+        return self.sha[:7]
 
 
 class StartupNotice:
-    """One PM to the owner per connection, when the channels have been joined."""
+    """A PM to the owner per connection, when the channels have been joined.
 
-    def __init__(self, log: logging.Logger) -> None:
+    It names the commit the bot runs. The first one after a deploy also lists
+    what changed since the commit the owner last heard of.
+    """
+
+    def __init__(self, log: logging.Logger, db: LLMDatabase, commits: list[Commit]) -> None:
         self._log = log
+        self._db = db
+        self._commits = commits
         self._joining: set[str] = set()
         self._sent = False
 
@@ -67,7 +88,7 @@ class StartupNotice:
     def _send(self, irc: callbacks.Irc) -> None:
         """Send startup notification PM to bot owner.
 
-        Message format: VibeBot started | N channel(s) | YYYY-MM-DD HH:MM:SS UTC
+        Message format: VibeBot started | N channel(s) | YYYY-MM-DD HH:MM:SS UTC | commit
         """
         # Remove the scheduled check event if it exists
         drop_event("llm_startup_check")
@@ -92,9 +113,30 @@ class StartupNotice:
         timestamp = datetime.now(UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
         plural = "s" if channel_count != 1 else ""
         message = f"VibeBot started | {channel_count} channel{plural} | {timestamp}"
+        if self._commits:
+            message += f" | {self._commits[0].short}"
 
-        irc.queueMsg(ircmsgs.privmsg(owner, message))
+        for line in [message, *self._what_changed()]:
+            irc.queueMsg(ircmsgs.privmsg(owner, line))
+        if self._commits:
+            self._db.set_announced_commit(self._commits[0].sha)
         self._log.info("Startup notification sent to %s", owner)
+
+    def _what_changed(self) -> list[str]:
+        """The commits since the last one announced, newest first."""
+        before = self._db.announced_commit()
+        if not self._commits or not before or before == self._commits[0].sha:
+            return []
+        now = self._commits[0].short
+        lines = [f"Updated from {before[:7]} to {now}: {_COMPARE_URL}/{before[:7]}...{now}"]
+        shas = [commit.sha for commit in self._commits]
+        if before not in shas:  # a rollback, or too long ago: only the link can tell
+            return lines
+        new = self._commits[: shas.index(before)]
+        lines += [f"- {commit.subject}" for commit in new[:_MAX_CHANGES]]
+        if len(new) > _MAX_CHANGES:
+            lines.append(f"- and {len(new) - _MAX_CHANGES} more")
+        return lines
 
 
 def ensure_rejoin_loaded(irc: callbacks.Irc, log: logging.Logger) -> None:
@@ -124,20 +166,30 @@ def ensure_rejoin_loaded(irc: callbacks.Irc, log: logging.Logger) -> None:
     log.warning("Loaded the Rejoin plugin, which bot.conf did not load.")
 
 
-def build_info() -> str:
-    """Get version and git commit SHA for context prompt.
+def recent_commits() -> list[Commit]:
+    """The commit the bot runs and those before it, newest first.
 
-    Returns:
-        Build string like "v0.1.0 (abc1234)" or just "v0.1.0" if git unavailable.
+    A checkout asks git. The Docker image has no git and no history, so its
+    build leaves ``commits.txt`` there (``make commits``). Empty when neither
+    is to be had.
     """
-    from . import __version__
-
     try:
-        sha = subprocess.check_output(  # noqa: S603
-            ["git", "rev-parse", "--short", "HEAD"],  # noqa: S607
+        text = subprocess.check_output(  # noqa: S603
+            ["git", "log", "--first-parent", "-100", "--format=%H %s"],  # noqa: S607
+            cwd=COMMITS_FILE.parent,
             stderr=subprocess.DEVNULL,
             text=True,
-        ).strip()
-        return f"v{__version__} ({sha})"
-    except subprocess.SubprocessError, FileNotFoundError, OSError:
-        return f"v{__version__}"
+        )
+    except subprocess.SubprocessError, OSError:
+        try:
+            text = COMMITS_FILE.read_text(encoding="utf-8")
+        except OSError:
+            return []
+    return [Commit(*line.split(" ", 1)) for line in text.splitlines() if " " in line]
+
+
+def build_info(commits: list[Commit]) -> str:
+    """The version and commit for the context prompt, like "v0.1.0 (abc1234)"."""
+    from . import __version__
+
+    return f"v{__version__} ({commits[0].short})" if commits else f"v{__version__}"
