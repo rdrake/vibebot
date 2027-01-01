@@ -47,8 +47,8 @@ def agenda(test_db: LLMDatabase, clock: Clock) -> Agenda:
     return Agenda(test_db, clock=clock)
 
 
-def _reminder(db: LLMDatabase, name: str, fire_at: float, **kw) -> None:
-    db.save_reminder(name, kw.pop("nick", "alice"), "#c", kw.pop("message", "m"), fire_at, **kw)
+def _reminder(db: LLMDatabase, name: str, fire_at: float, channel: str = "#c", **kw) -> None:
+    db.save_reminder(name, kw.pop("nick", "alice"), channel, kw.pop("message", "m"), fire_at, **kw)
 
 
 def _task(db: LLMDatabase, name: str, fire_at: float, **kw) -> None:
@@ -287,6 +287,17 @@ class TestClaim:
 
         claim = agenda.claim_due()
         assert [d.row.event_name for d in claim.due] == ["offline"]
+
+    def test_in_private_a_one_shot_is_kept_for_a_week(self, agenda, test_db) -> None:
+        """It may be waiting for the person to come online."""
+        week = 7 * 86400
+        _reminder(test_db, "kept", T0 - week + 60, channel="alice")
+        _reminder(test_db, "old", T0 - week - 60, channel="alice")
+        _task(test_db, "kept_task", T0 - week + 60, reply_target="alice")
+        _task(test_db, "old_task", T0 - week - 60, reply_target="alice")
+        claim = agenda.claim_due()
+        assert {d.row.event_name for d in claim.due} == {"kept", "kept_task"}
+        assert {d.row.event_name for d in claim.expired} == {"old", "old_task"}
 
     def test_a_stale_one_shot_is_dropped_even_while_undeliverable(self, agenda, test_db) -> None:
         _reminder(test_db, "old", T0 - EXPIRY_THRESHOLD_SECONDS - 1)

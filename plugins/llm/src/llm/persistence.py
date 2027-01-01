@@ -23,6 +23,8 @@ _SCHEMA_SQL = (Path(__file__).parent / "schema.sql").read_text(encoding="utf-8")
 
 # Reminders older than 24 hours past their fire_at are considered expired
 EXPIRY_THRESHOLD_SECONDS = 86400  # 24 hours
+# In private they wait for the person to come online, so they get longer.
+PRIVATE_EXPIRY_SECONDS = 7 * 86400
 
 
 class ReminderRow(NamedTuple):
@@ -69,6 +71,16 @@ class ScheduledLlmTaskRow(NamedTuple):
         from supybot.ircmsgs import IrcMsg
 
         return IrcMsg(s=self.wire_msg)
+
+
+def expiry_seconds(row: ReminderRow | ScheduledLlmTaskRow) -> int:
+    """How long after its time a one-off entry may still be delivered."""
+    place = (row.reply_target if isinstance(row, ScheduledLlmTaskRow) else None) or row.channel
+    return EXPIRY_THRESHOLD_SECONDS if _is_channel(place) else PRIVATE_EXPIRY_SECONDS
+
+
+def _is_channel(place: str) -> bool:
+    return place.startswith(("#", "&", "+", "!"))
 
 
 class FlightWatch(NamedTuple):
@@ -447,10 +459,17 @@ class LLMDatabase:
         "recurrence_seconds, recurrence_rrule, watch_mode, reply_msgid, network"
     )
 
-    # A row is still live while it is less than a day overdue, or recurring.
+    # A row is still live until ``expiry_seconds`` past its time, or recurring.
     # Recurring rows load however overdue they are, so a long outage does not
     # end a chain (see agenda.py).
-    _LIVE_WHERE = "(fire_at > ? OR recurrence_seconds IS NOT NULL OR recurrence_rrule IS NOT NULL)"
+    # The parameter is the time of the query. ``{place}`` is a column expression.
+    _LIVE = (
+        "(fire_at > ? - CASE WHEN substr({place}, 1, 1) IN ('#', '&', '+', '!') "
+        f"THEN {EXPIRY_THRESHOLD_SECONDS} ELSE {PRIVATE_EXPIRY_SECONDS} END "
+        "OR recurrence_seconds IS NOT NULL OR recurrence_rrule IS NOT NULL)"
+    )
+    _LIVE_REMINDER = _LIVE.format(place="channel")
+    _LIVE_TASK = _LIVE.format(place="COALESCE(NULLIF(reply_target, ''), channel)")
 
     @staticmethod
     def _row_to_reminder(row: tuple) -> ReminderRow:
@@ -476,20 +495,19 @@ class LLMDatabase:
     def load_pending_reminders(self) -> list[ReminderRow]:
         """Load reminders that are still pending delivery.
 
-        Returns reminders whose fire_at is within the last 24 hours or in the
-        future. This allows delivery of slightly overdue reminders (e.g., after
+        Returns reminders in the future or overdue by less than
+        ``expiry_seconds``. This allows delivery of slightly overdue reminders (e.g., after
         a bot restart) while excluding very old ones. Recurring chains load
         however overdue they are, so a long outage does not end them.
 
         Returns:
             List of ReminderRow ordered by fire_at ascending.
         """
-        cutoff = time.time() - EXPIRY_THRESHOLD_SECONDS
         conn = self._connect()
         rows = conn.execute(
             f"SELECT {self._REMINDER_COLUMNS} FROM reminders "
-            f"WHERE {self._LIVE_WHERE} ORDER BY fire_at",
-            (cutoff,),
+            f"WHERE {self._LIVE_REMINDER} ORDER BY fire_at",
+            (time.time(),),
         ).fetchall()
         return [self._row_to_reminder(row) for row in rows]
 
@@ -700,14 +718,13 @@ class LLMDatabase:
         scheduled the task or the account it was stored under,
         case-insensitively.
         """
-        cutoff = time.time() - EXPIRY_THRESHOLD_SECONDS
         conn = self._connect()
         rows = conn.execute(
             f"SELECT {self._SCHEDULED_LLM_TASK_COLUMNS} "
             "FROM scheduled_llm_tasks "
             "WHERE (lower(creator_nick) = lower(?) OR lower(account) = lower(?)) "
-            f"AND {self._LIVE_WHERE} ORDER BY fire_at",
-            (target, target, cutoff),
+            f"AND {self._LIVE_TASK} ORDER BY fire_at",
+            (target, target, time.time()),
         ).fetchall()
         return [self._row_to_scheduled_llm_task(r) for r in rows]
 
@@ -715,14 +732,13 @@ class LLMDatabase:
         self, *, account: str | None, nick: str
     ) -> list[ScheduledLlmTaskRow]:
         """Active rows owned by the caller. Case-insensitive Identity semantics."""
-        cutoff = time.time() - EXPIRY_THRESHOLD_SECONDS
         where, params = self._owner_where(account=account, nick=nick)
         conn = self._connect()
         rows = conn.execute(
             f"SELECT {self._SCHEDULED_LLM_TASK_COLUMNS} "
             "FROM scheduled_llm_tasks "
-            f"WHERE {where} AND {self._LIVE_WHERE} ORDER BY fire_at",
-            (*params, cutoff),
+            f"WHERE {where} AND {self._LIVE_TASK} ORDER BY fire_at",
+            (*params, time.time()),
         ).fetchall()
         return [self._row_to_scheduled_llm_task(r) for r in rows]
 
@@ -733,14 +749,13 @@ class LLMDatabase:
         nick. Otherwise count by raw nick. Comparisons are case-insensitive to
         match ``Identity.matches``.
         """
-        cutoff = time.time() - EXPIRY_THRESHOLD_SECONDS
         where, params = self._owner_where(account=account, nick=nick)
         row = (
             self._connect()
             .execute(
                 "SELECT COUNT(*) FROM scheduled_llm_tasks "
-                f"WHERE {where} AND channel = ? AND {self._LIVE_WHERE}",
-                (*params, channel, cutoff),
+                f"WHERE {where} AND channel = ? AND {self._LIVE_TASK}",
+                (*params, channel, time.time()),
             )
             .fetchone()
         )

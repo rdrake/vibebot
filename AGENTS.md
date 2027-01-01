@@ -92,6 +92,7 @@ For `plugins/llm/src/llm/`:
 - `reminders.py`: `Reminders` — sets, lists, amends and cancels reminders for `@remind` and the reminder tools
 - `agenda_runner.py`: `AgendaRunner` — the one scheduler wakeup; fires what `agenda.py` says is due and settles it
 - `scheduled_tasks.py`: `ScheduledTasks` — an `@ask` that runs later: sets, lists, cancels and fires them
+- `whereabouts.py`: `Whereabouts` — whether the person a private reminder or task is for is online, and under which nick; until then it waits
 - `unattended.py`: `UnattendedTurns` — a model turn with no command behind it (reminder actions, scheduled tasks): rate limit, context, usage row
 - `reply_guards.py`: what counts as a bad reply (echo, refusal, invented image link, repeat), the nudge for each, and the strips that keep them out of history
 - `safe_fetch.py`: fetches a supplied URL without reaching private addresses

@@ -11,6 +11,7 @@ from llm.reminder_parser import ReminderParseResult
 from llm.scheduled_tasks import ScheduledTasks
 from llm.service import LLMService
 from llm.unattended import UnattendedTurns
+from llm.whereabouts import Whereabouts
 
 from .conftest import joined
 
@@ -29,6 +30,7 @@ def llm_service(make_service, db):
     plugin.db = db
     plugin.llm_service = service
     plugin.scheduled_tasks = ScheduledTasks(plugin)
+    plugin.whereabouts = Whereabouts(plugin)
     return service
 
 

@@ -85,7 +85,9 @@ class ServerReplies:
         if len(args) == 9 and args[1] == irc_lookup.WHO_TOKEN:
             # irc_lookup kind=who: <me> 7 <chan> <user> <host> <nick> <flags>
             # <account> :<realname>
-            self._lookup.replies.feed("who", network_of(irc), args[2], tuple(args[3:]))
+            # Filed under the channel and the nick: either may have been asked about.
+            for asked in (args[2], args[5]):
+                self._lookup.replies.feed("who", network_of(irc), asked, tuple(args[3:]))
             return
         if len(args) != 9 or args[1] != "1":
             return

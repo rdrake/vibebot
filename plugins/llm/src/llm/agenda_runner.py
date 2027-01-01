@@ -14,6 +14,7 @@ import time
 from typing import TYPE_CHECKING, Protocol
 
 import supybot.ircmsgs as ircmsgs
+import supybot.ircutils as ircutils
 import supybot.schedule as schedule
 
 from . import agenda, delivery
@@ -30,11 +31,12 @@ if TYPE_CHECKING:
     from .scheduled_tasks import ScheduledTasks
     from .service import LLMService
     from .unattended import UnattendedTurns
+    from .whereabouts import Whereabouts
 
 WAKEUP_EVENT = "llm_agenda_wakeup"
 
 # How soon to look again for entries that are due while the bot is off the
-# network, or has not joined their channel yet.
+# network or has not joined their channel yet, or their person is away.
 WAITING_RETRY_SECONDS = 15.0
 
 
@@ -56,6 +58,7 @@ class RunnerHost(Protocol):
     llm_service: LLMService
     scheduled_tasks: ScheduledTasks
     unattended: UnattendedTurns
+    whereabouts: Whereabouts
     _llm_executor: LLMExecutor
 
 
@@ -65,7 +68,7 @@ class AgendaRunner:
         self._wakeup_at: float | None = None
         self._wakeup_lock = threading.Lock()
 
-    def arm(self) -> None:
+    def arm(self, *, retry_in: float = WAITING_RETRY_SECONDS) -> None:
         """Point the one agenda wakeup at the next reminder or task due.
 
         Called after anything that adds, fires, or settles an entry. Only
@@ -73,19 +76,20 @@ class AgendaRunner:
         entry was cancelled) finds nothing due and re-arms. Serialised,
         because request threads and fire workers both arm it, and an
         interleaved remove/add can lose the earlier wakeup or trip
-        Limnoria's duplicate-name assert.
+        Limnoria's duplicate-name assert. ``retry_in`` is when to look again
+        at entries that could not be delivered last time.
         """
         try:
             with self._wakeup_lock:
-                self._arm_locked()
+                self._arm_locked(retry_in)
         except Exception:
             # The rows are untouched, so the next arm (any new entry, any
             # settled fire, a restart) still finds them.
             self._host.log.exception("agenda_arm_failed")
 
-    def _arm_locked(self) -> None:
+    def _arm_locked(self, retry_in: float) -> None:
         now = time.time()
-        at = self._host.agenda.next_due_at(retry_at=now + WAITING_RETRY_SECONDS)
+        at = self._host.agenda.next_due_at(retry_at=now + retry_in)
         if at is None:
             return
         # Limnoria drops events in the past; an overdue entry fires next tick.
@@ -134,20 +138,19 @@ class AgendaRunner:
         self.arm()
 
     def _deliverable(self, row: agenda.AgendaRow) -> bool:
-        """Whether a connection can deliver ``row`` now.
+        """Whether ``row`` can be delivered now: connected, joined, person there.
 
         Limnoria drops its send queue on every reconnect, and at startup the
         first wakeup comes before the bot has joined anything, so an entry
         fired then would be settled and never seen.
         """
         if isinstance(row, ReminderRow):
-            return self._reminder_irc(row) is not None
+            return self._reach(row) is not None
         return self._host.scheduled_tasks.connection(row) is not None
 
-    @staticmethod
-    def _reminder_irc(row: ReminderRow) -> callbacks.Irc | None:
-        """The connection that can deliver a reminder, if it is up."""
-        return delivery.irc_for(_target_of(row), row.network)
+    def _reach(self, row: ReminderRow) -> tuple[callbacks.Irc, str] | None:
+        """The connection and target that can deliver a reminder now."""
+        return self._host.whereabouts.reach(_target_of(row), row.account, row.network)
 
     def finish(self, kind: agenda.Kind, event_name: str, fired_at: float) -> None:
         """Settle a fired entry (reschedule it in place, or remove it) and re-arm.
@@ -192,17 +195,19 @@ class AgendaRunner:
         The fire is settled with the agenda here for every branch that does
         not reach a worker; the worker settles its own.
         """
-        nick = row.nick
         account = row.account
         message = row.message
         event_name = row.event_name
         reply_msgid = row.reply_msgid
-        target = _target_of(row)
         submitted = False
         try:
-            active_irc = self._reminder_irc(row)
-            if active_irc is None:
+            reached = self._reach(row)
+            if reached is None:
                 return
+            active_irc, target = reached
+            if not ircutils.isChannel(target):
+                row = row._replace(nick=target)  # who may have changed nick since
+            nick = row.nick
 
             # Plain echo delivery.
             if not row.action_prompt:

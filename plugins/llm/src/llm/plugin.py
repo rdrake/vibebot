@@ -71,6 +71,7 @@ from .verse.commands import VerseCommands
 from .verse.engine import VerseEngine
 from .verse.stores import VerseStores
 from .verse.upkeep import VerseUpkeep
+from .whereabouts import Whereabouts
 
 if TYPE_CHECKING:
     from supybot.ircmsgs import IrcMsg
@@ -177,6 +178,7 @@ class LLM(VerseCommands, PersonalCommands, ServerReplies, callbacks.Plugin):
         # Pending LIST / NAMES queries: fed by do322/do353 et al. on the
         # driver thread, awaited by @channels/@names and the irc_lookup tool.
         self._lookup = irc_lookup.IrcLookup(self.delivery, self.log)
+        self.whereabouts = Whereabouts(self)
         self._sign_on_watches = SignOnWatches(self, self._lookup)
         self._bot_avatar = BotAvatar(self._lookup, self.log)
         self.file_host = FileHost(self._lookup, self.log)

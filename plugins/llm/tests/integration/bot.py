@@ -193,6 +193,20 @@ class LiveBot:
         self.enters(nick, CHANNEL)
         return self._people[nick]
 
+    def leaves(self, nick: str, channel: str | None = None) -> None:
+        """``nick`` leaves ``channel``, or the server."""
+        if channel:
+            self._people[nick].send(f"PART {channel}")
+        else:
+            self._people.pop(nick).quit()
+        self._settle()
+
+    def changes_nick(self, nick: str, new: str) -> None:
+        person = self._people[new] = self._people.pop(nick)
+        person.send(f"NICK {new}")
+        person.nick = new
+        self._settle()
+
     def host_of(self, nick: str) -> str:
         """The host the bot sees ``nick`` on."""
         self.person(nick)
@@ -220,10 +234,14 @@ class LiveBot:
 
     def later(self, seconds: float) -> list[str]:
         """Let ``seconds`` pass; what the bot says because of it."""
+        return [line.text for line in self.lines_later(seconds)]
+
+    def lines_later(self, seconds: float) -> list[Line]:
+        """The same with who it went to."""
         self.says()
         clock.skip(seconds)
         schedule.schedule.run()
-        return self.says()
+        return self.lines()
 
     def says(self) -> list[str]:
         """What people have read from the bot since the last look, once it is idle."""
