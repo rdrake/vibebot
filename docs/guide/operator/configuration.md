@@ -244,6 +244,10 @@ Announcements go to every channel with `auroraAnnounce` on; set `auroraAnnounceP
 
 The first check after a restart, and the first check after a channel turns announcements on, only records what is already in effect; nothing already running is announced. A channel whose send fails is retried on the next check. If no channel announces, nothing is fetched.
 
+## Flights
+
+There is nothing to set. The chat model always has `flight_status` and `watch_flight`, which read `opendata.adsb.fi`, `api.adsb.lol`, `api.adsbdb.com` and `aviationweather.gov`. No API keys are needed. adsb.fi allows personal, non-commercial use and one request a second, which the bot keeps to. adsb.lol allows 500 requests a day, so background checks use it only when adsb.fi fails. Nothing is fetched while no flight is watched. See [Flights](../user/flights.md).
+
 ## Reminders and scheduled tasks
 
 | Setting | Scope | Default | Description |

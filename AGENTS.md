@@ -98,7 +98,8 @@ For `plugins/llm/src/llm/`:
 - `client_clock.py`: `ClientClock` — a user's time zone, stored or asked of their client by CTCP TIME; `usertz.py` parses the reply
 - `spaceweather.py` and `aurora.py`: the first parses NOAA feeds and does the astronomy, free of Limnoria; the second holds the cached feeds, the `aurora` tool and the storm announcer
 - `weather.py` and `weather_tools.py`: the forecast and aviation model, and the two tools built on it
-- `polling.py`: `Poller`, the self-re-arming background poll that the status page and the storm announcer run on
+- `flights.py` and `flight_watch.py`: the first looks planes up in the ADS-B feeds, free of Limnoria; the second holds the `flight_status` and `watch_flight` tools and the landing alerts
+- `polling.py`: `Poller`, the self-re-arming background poll that the status page, the storm announcer and the flight watches run on
 - `redirects.py`: the one urllib opener that refuses redirects; every outbound fetch that carries a key or a checked URL uses it
 - `tracing.py`: per-request trace ids (`request_id` ContextVar, `generate_request_id`, and `TraceFilter`, which prefixes log lines with the id)
 - `verse/`: the shared-story subsystem. `engine.py` decides what a message means in a verse channel; `stores.py` opens each channel's `store.py` database; `avatar.py` writes the prompts and tools; `upkeep.py` runs `aging.py` and `compaction.py` daily; `operator.py` is `@versedit`, `@versedump` and `@versepurge`; `commands.py` has all the verse commands, mixed into the plugin

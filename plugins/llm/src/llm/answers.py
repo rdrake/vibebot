@@ -40,6 +40,7 @@ if TYPE_CHECKING:
     from .context import ConversationContext
     from .delivery import Delivery
     from .executor import LLMExecutor
+    from .flight_watch import FlightWatches
     from .identity import Caller
     from .irc_lookup import IrcLookup
     from .line_ids import LineIds
@@ -58,7 +59,7 @@ _ = PluginInternationalization("LLM")
 # What went into an answer, shown in front of it.
 ADVISOR_ICON = "⚡"  # the chat model consulted the stronger advisor model
 GROUNDING_ICON = "🌐"  # a web search
-LIVE_DATA_ICON = "📡"  # a live feed the bot read itself: weather, aviation, aurora
+LIVE_DATA_ICON = "📡"  # a live feed the bot read itself: weather, aviation, aurora, flights
 REWORDED_ICON = "🔁"  # the safety rewriter changed the picture's prompt
 
 # How a request arrived when someone was "just talking": the bot's nick in
@@ -164,6 +165,7 @@ class Host(Protocol):
     _aurora: AuroraTool
     _bot_avatar: BotAvatar
     _llm_executor: LLMExecutor
+    _flight_watches: FlightWatches
     _lookup: IrcLookup
     _memes: MemeMaker
     _memories: Memories
@@ -426,6 +428,7 @@ class Answers:
             host._memes.build_tool(caller),
             host._aurora.build(),
             weather_tools.build(host._weather, host.log),
+            host._flight_watches.build_tools(irc, caller),
         ):
             tools += more_tools
             handlers |= more_handlers

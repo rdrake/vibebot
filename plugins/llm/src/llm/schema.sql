@@ -152,5 +152,27 @@ CREATE TABLE IF NOT EXISTS nick_watches (
     PRIMARY KEY (network, nick, requester)
 );
 
+-- Who asked to hear when a flight lands. The last sighting is kept, because a
+-- plane out of receiver range is absent from the feed. ``outbox`` is a line not
+-- said yet: the plane may be gone from the feed before the bot is back online.
+CREATE TABLE IF NOT EXISTS flight_watches (
+    id          INTEGER PRIMARY KEY,
+    network     TEXT NOT NULL,
+    target      TEXT NOT NULL,
+    nick        TEXT NOT NULL,
+    account     TEXT,
+    ident       TEXT NOT NULL,
+    created_at  REAL NOT NULL,
+    checked_at  REAL NOT NULL DEFAULT 0,
+    flying      INTEGER NOT NULL DEFAULT 0,
+    seen_at     REAL,
+    lat         REAL,
+    lon         REAL,
+    altitude_ft INTEGER,
+    descending  INTEGER NOT NULL DEFAULT 0,
+    outbox      TEXT NOT NULL DEFAULT '',
+    ended       INTEGER NOT NULL DEFAULT 0
+);
+
 -- The retry queue that ADR 0012 removed.
 DROP TABLE IF EXISTS pending_tasks;

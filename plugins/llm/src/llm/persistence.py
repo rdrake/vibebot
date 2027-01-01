@@ -71,6 +71,28 @@ class ScheduledLlmTaskRow(NamedTuple):
         return IrcMsg(s=self.wire_msg)
 
 
+class FlightWatch(NamedTuple):
+    """Someone waiting to hear that a flight landed. The fields are the columns
+    of ``flight_watches``, in order."""
+
+    id: int
+    network: str
+    target: str
+    nick: str
+    account: str | None
+    ident: str
+    created_at: float
+    checked_at: float = 0.0
+    flying: bool = False
+    seen_at: float | None = None
+    lat: float | None = None
+    lon: float | None = None
+    altitude_ft: int | None = None
+    descending: bool = False
+    outbox: str = ""
+    ended: bool = False
+
+
 class UsageSummary(NamedTuple):
     """Aggregated usage statistics."""
 
@@ -1452,6 +1474,43 @@ class LLMDatabase:
                 (network, requester.lower()),
             ).fetchall()
         return [r[0] for r in rows]
+
+    # ------------------------------------------------------------------
+    # Flight watches
+    # ------------------------------------------------------------------
+
+    def add_flight_watch(self, watch: FlightWatch) -> None:
+        """Store a new watch; its ``id`` is ignored and the database picks one."""
+        columns = FlightWatch._fields[1:]
+        with self._write_txn() as conn:
+            conn.execute(
+                f"INSERT INTO flight_watches ({', '.join(columns)}) "  # noqa: S608
+                f"VALUES ({', '.join('?' * len(columns))})",
+                watch[1:],
+            )
+
+    def flight_watches(self) -> list[FlightWatch]:
+        """Every watch, oldest first, including one with only a line left to say."""
+        columns = ", ".join(FlightWatch._fields)
+        rows = self._connect().execute(
+            f"SELECT {columns} FROM flight_watches ORDER BY id"  # noqa: S608
+        )
+        return [FlightWatch(*row) for row in rows]
+
+    def update_flight_watch(self, watch: FlightWatch) -> None:
+        """Store what a check found. Does nothing if the watch is gone."""
+        columns = FlightWatch._fields[1:]
+        with self._write_txn() as conn:
+            conn.execute(
+                f"UPDATE flight_watches SET {', '.join(f'{c} = ?' for c in columns)} "  # noqa: S608
+                "WHERE id = ?",
+                (*watch[1:], watch.id),
+            )
+
+    def delete_flight_watch(self, watch_id: int) -> bool:
+        with self._write_txn() as conn:
+            cur = conn.execute("DELETE FROM flight_watches WHERE id = ?", (watch_id,))
+        return cur.rowcount > 0
 
     # ------------------------------------------------------------------
     # Avatar persona operations (verse-only, separate from user_instructions)

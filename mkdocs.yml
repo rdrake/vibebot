@@ -108,6 +108,7 @@ nav:
     - Service status: user/service-status.md
     - Weather: user/weather.md
     - Aurora: user/aurora.md
+    - Flights: user/flights.md
     - The verse: user/verse.md
   - Operator guide:
     - Installation and deployment: operator/installation.md
