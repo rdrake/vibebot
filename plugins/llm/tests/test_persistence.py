@@ -1196,6 +1196,28 @@ def test_load_scheduled_llm_tasks_for_target_by_nick_or_account(tmp_path: Path) 
     assert db.load_scheduled_llm_tasks_for_target("nobody") == []
 
 
+def test_private_entries_are_listed_for_a_week_past_their_time(tmp_path: Path) -> None:
+    """They may be waiting for the person, who can still list and cancel them."""
+    db = LLMDatabase(str(tmp_path / "llm.sqlite"))
+    for days in (6, 8):
+        fire_at = time.time() - days * 86400
+        db.save_reminder(f"reminder_{days}", "alice", "alice", "m", fire_at)
+        db.save_scheduled_llm_task(
+            event_name=f"task_{days}",
+            creator_nick="alice",
+            account="acct",
+            channel="#x",
+            network="afternet",
+            wire_msg=":alice!u@h PRIVMSG bot :hi",
+            prompt="p",
+            fire_at=fire_at,
+            reply_target="alice",
+        )
+    assert [r.event_name for r in db.load_pending_reminders()] == ["reminder_6"]
+    tasks = db.load_scheduled_llm_tasks_for(account="acct", nick="alice")
+    assert [t.event_name for t in tasks] == ["task_6"]
+
+
 def test_write_txn_rolls_back_on_error(tmp_path: Path) -> None:
     db = LLMDatabase(str(tmp_path / "t.db"))
     db.save_memory("alice", "fact-1", "#chan")

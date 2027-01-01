@@ -13,7 +13,7 @@ import time
 import uuid
 from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 
-from supybot import ircdb, ircutils
+from supybot import ircdb, ircmsgs, ircutils
 
 from . import agenda, delivery, reminder_parser
 from .identity import Caller
@@ -28,6 +28,7 @@ if TYPE_CHECKING:
     from .persistence import LLMDatabase, ScheduledLlmTaskRow
     from .service import LLMService
     from .unattended import UnattendedTurns
+    from .whereabouts import Whereabouts
 
 # Active tasks per creator per channel.
 SCHEDULED_TASK_LIMIT = 5
@@ -59,6 +60,7 @@ class TasksHost(Protocol):
     llm_service: LLMService
     agenda_runner: AgendaRunner
     unattended: UnattendedTurns
+    whereabouts: Whereabouts
     _llm_executor: LLMExecutor
 
     def registryValue(  # noqa: N802
@@ -223,10 +225,13 @@ class ScheduledTasks:
             return None
         return f"reply_target {reply_target}: PM delivery is only allowed to your own nick."
 
-    @staticmethod
-    def connection(row: ScheduledLlmTaskRow) -> Irc | None:
-        """The connection that can deliver the task's reply, if it is up."""
-        return delivery.irc_for(target_of(row), row.network)
+    def connection(self, row: ScheduledLlmTaskRow) -> Irc | None:
+        """The connection that can deliver the task's reply now, if any."""
+        reached = self._reach(row)
+        return reached[0] if reached else None
+
+    def _reach(self, row: ScheduledLlmTaskRow) -> tuple[Irc, str] | None:
+        return self._host.whereabouts.reach(target_of(row), row.account, row.network)
 
     def fire(self, row: ScheduledLlmTaskRow, fired_at: float) -> None:
         """Fire a due task: runs on the scheduler thread, from the agenda wakeup.
@@ -247,15 +252,21 @@ class ScheduledTasks:
         # connection may go stale if IRC reconnects between fire()
         # and worker dispatch — `Delivery.queue` will silently drop
         # writes through the dead connection rather than crash.
-        irc = self.connection(row)
-        if irc is None:
+        reached = self._reach(row)
+        if reached is None:
             self._host.log.warning(
                 "scheduled_llm_task fire: %s no irc; skipping this fire", event_name
             )
             host.agenda_runner.finish(agenda.Kind.TASK, event_name, fired_at)
             return
-
+        irc, target = reached
         msg = row.rehydrate_msg()
+        if not ircutils.isChannel(target):
+            # Whoever set it may have changed nick since.
+            row = row._replace(creator_nick=target, reply_target=target)
+            _nick, user, host_name = ircutils.splitHostmask(msg.prefix)
+            prefix = ircutils.joinHostmask(target, user, host_name)
+            msg = ircmsgs.IrcMsg(msg=msg, prefix=prefix)
         msg.tag("llm_schedule_depth", 1)
 
         def _worker() -> None:

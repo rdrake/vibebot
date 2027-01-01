@@ -118,7 +118,7 @@ Things to know:
 
 ## Delivery
 
-The bot delivers a reminder to the channel where you set it, or by private message if you set it by PM. If the bot is on more than one network, it uses only the network you set it on. If the bot was offline when a reminder came due, it delivers the reminder shortly after it comes back. A one-off reminder that came due more than 24 hours before the bot returned is dropped, not delivered. A recurring reminder is never dropped for being late: it fires once when the bot returns and carries on from there.
+The bot delivers a reminder to the channel where you set it, or by private message if you set it by PM. A private reminder waits until you are online, for up to 7 days. If you were logged in when you set it, it follows your account to whatever nick you are using, and waits until you are logged in. If the bot is on more than one network, it uses only the network you set it on. If the bot was offline when a reminder came due, it delivers the reminder shortly after it comes back. A one-off channel reminder that came due more than 24 hours before the bot returned is dropped, not delivered. A recurring reminder is never dropped for being late: it fires once when the bot returns and carries on from there.
 
 ## Owner admin
 

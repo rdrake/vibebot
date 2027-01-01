@@ -12,6 +12,7 @@ from .bot import CHANNEL, NICK, LiveBot, setting
 
 MINUTE = 60
 HOUR = 60 * MINUTE
+DAY = 24 * HOUR
 
 
 def set_reminder(bot: LiveBot, *, seconds: int, message: str, **fields: object) -> None:
@@ -189,14 +190,14 @@ class TestTwoNetworks:
         assert bot.sent() == []
 
 
-def schedule_task(bot: LiveBot) -> None:
+def schedule_task(bot: LiveBot, to: str = CHANNEL) -> None:
     """``alice`` asks for the news in an hour and the model schedules it."""
     bot.model.will_call("schedule_llm_task", when_natural="in an hour", prompt="check the news")
     bot.model.will_say(
         json.dumps({"action": "schedule", "seconds": HOUR, "message": "check the news"}),
         "I will look in an hour.",
     )
-    bot.hears("alice", f"{NICK}: check the news in an hour", account="alice")
+    bot.hears("alice", f"{NICK}: check the news in an hour", to=to, account="alice")
 
 
 class TestScheduledTasks:
@@ -284,3 +285,95 @@ def test_a_picture_is_billed_to_whoever_asked_for_it(
     assert "$0.02" in usage.partition("You:")[2]
     [usage] = bot.hears("bob", "@usage")
     assert "$0.02" not in usage.partition("You:")[2]
+
+
+class TestPrivateReminders:
+    """One set by private message was sent at its time whether or not anyone
+    was there to get it, and then forgotten."""
+
+    def remind(self, bot: LiveBot, account: str | None = "alice", **fields: object) -> None:
+        """``alice`` asks in private to be reminded in an hour."""
+        request = {"action": "schedule", "seconds": HOUR, "message": "check the build"}
+        bot.model.will_say(json.dumps(request | fields))
+        assert bot.hears("alice", "@remind check the build", to=NICK, account=account) == ["⏰"]
+
+    def told(self, bot: LiveBot, after: int = 6 * MINUTE) -> list[str]:
+        """Who is reminded ``after`` that long, or once the server has said who is on."""
+        lines = bot.lines_later(after) + bot.lines_later(1)
+        assert all("check the build" in line.text for line in lines)
+        return [line.to for line in lines]
+
+    def test_it_waits_until_they_are_back(self, bot: LiveBot) -> None:
+        self.remind(bot)
+        bot.leaves("alice")
+        assert self.told(bot, after=2 * HOUR) == []
+        assert self.told(bot, after=3 * DAY) == []
+        bot.person("alice", "alice")
+        assert self.told(bot) == ["alice"]
+        assert self.told(bot, after=HOUR) == []
+
+    def test_it_is_dropped_after_a_week(self, bot: LiveBot) -> None:
+        self.remind(bot)
+        bot.leaves("alice")
+        assert self.told(bot, after=8 * DAY) == []
+        bot.person("alice", "alice")
+        assert self.told(bot) == []
+
+    def test_it_reaches_someone_who_is_in_no_channel_with_the_bot(self, bot: LiveBot) -> None:
+        self.remind(bot)
+        bot.person("alice", "alice").send("MODE alice +i")  # hidden from a WHO of others
+        bot.leaves("alice", CHANNEL)
+        assert self.told(bot, after=2 * HOUR) == ["alice"]
+
+    def test_it_waits_for_someone_in_no_channel_to_be_back(self, bot: LiveBot) -> None:
+        self.remind(bot)
+        bot.leaves("alice")
+        assert self.told(bot, after=2 * HOUR) == []
+        bot.person("alice", "alice")
+        bot.leaves("alice", CHANNEL)
+        assert self.told(bot) == ["alice"]
+
+    def test_it_follows_their_account_to_another_nick(self, bot: LiveBot) -> None:
+        self.remind(bot)
+        bot.changes_nick("alice", "ally")
+        [line] = bot.lines_later(2 * HOUR)
+        assert line.to == "ally"
+        assert line.text.startswith("ally")
+
+    def test_it_is_not_told_to_someone_else_who_took_the_nick(self, bot: LiveBot) -> None:
+        self.remind(bot)
+        bot.leaves("alice")
+        bot.person("alice")
+        assert self.told(bot, after=2 * HOUR) == []
+        bot.leaves("alice", CHANNEL)
+        assert self.told(bot) == []
+        bot.leaves("alice")
+        bot.person("alice", "alice")
+        assert self.told(bot) == ["alice"]
+
+    def test_without_an_account_it_waits_for_the_nick(self, bot: LiveBot) -> None:
+        self.remind(bot, account=None)
+        bot.leaves("alice")
+        assert self.told(bot, after=2 * HOUR) == []
+        bot.person("alice")
+        assert self.told(bot) == ["alice"]
+
+    def test_the_model_is_not_asked_until_they_are_there(self, bot: LiveBot) -> None:
+        self.remind(bot, action_prompt="check if it is green")
+        bot.leaves("alice")
+        asked = len(bot.model.requests)
+        assert self.told(bot, after=2 * HOUR) == []
+        assert len(bot.model.requests) == asked
+        bot.person("alice", "alice")
+        bot.model.will_say("check the build: green")
+        assert self.told(bot) == ["alice"]
+
+    def test_a_scheduled_task_waits_and_follows_them_too(self, bot: LiveBot) -> None:
+        bot.person("alice", "alice")
+        schedule_task(bot, to=NICK)
+        bot.leaves("alice")
+        assert self.told(bot, after=2 * HOUR) == []
+        bot.person("alice", "alice")
+        bot.changes_nick("alice", "ally")
+        bot.model.will_say("check the build")
+        assert self.told(bot) == ["ally"]

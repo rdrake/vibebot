@@ -18,7 +18,8 @@ echoes or runs a reminder; the service dispatches a task). Everything about
   entry is still wanted. Cancelling deletes the row; a fire that finds its
   row gone when it finishes does not reschedule;
 - restart recovery: an overdue entry is simply due. A one-shot more than
-  ``EXPIRY_THRESHOLD_SECONDS`` overdue is dropped instead of fired late; a
+  ``persistence.expiry_seconds`` overdue is dropped instead of fired late (a
+  day, or a week in private, where it may be waiting for the person); a
   recurring entry is never dropped for being overdue, so an outage cannot
   end a chain;
 - what is due now, and when the next entry comes due, so the plugin can run
@@ -52,7 +53,7 @@ from datetime import time as dt_time
 from enum import StrEnum
 from typing import Protocol
 
-from .persistence import EXPIRY_THRESHOLD_SECONDS, ReminderRow, ScheduledLlmTaskRow
+from .persistence import ReminderRow, ScheduledLlmTaskRow, expiry_seconds
 
 # Floor between two fires of one recurring chain: each action fire bills an LLM turn.
 MIN_RECURRENCE_SECONDS = 60
@@ -335,12 +336,11 @@ class Agenda:
 
         Claimed entries stay hidden from :meth:`claim_due` and
         :meth:`next_due_at` until :meth:`finish` releases them, so a slow
-        fire is never started twice. One-shots more than a day overdue (the
-        bot was down) are deleted rather than delivered that late. An entry
+        fire is never started twice. One-shots too far overdue (see
+        ``expiry_seconds``) are deleted rather than delivered that late. An entry
         ``deliverable`` refuses is left untouched for a later claim.
         """
         now = self._clock()
-        stale_before = now - EXPIRY_THRESHOLD_SECONDS
         due: list[Due] = []
         expired: list[Due] = []
         with self._lock:
@@ -350,7 +350,7 @@ class Agenda:
                     key = (kind, row.event_name)
                     if key in self._firing:
                         continue
-                    if not is_recurring(row) and row.fire_at <= stale_before:
+                    if not is_recurring(row) and row.fire_at <= now - expiry_seconds(row):
                         table.delete(row.event_name)
                         expired.append(Due(kind, row))
                         continue
