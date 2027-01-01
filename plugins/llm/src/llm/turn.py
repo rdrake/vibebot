@@ -136,10 +136,12 @@ _INJECTED_TOOL_GUIDANCE: tuple[tuple[frozenset[str], str], ...] = (
 # Tools that answer from an official or model data feed read directly: NOAA
 # and Open-Meteo for aurora, Open-Meteo plus NWS / Environment Canada for
 # weather, aviationweather.gov plus Open-Meteo for aviation_weather, ADS-B
-# receivers for flight_status. A reply
+# receivers for flight_status and company_aircraft. A reply
 # that used one gets the live-data icon, so a reader can tell sourced numbers
 # from the model's own guesses.
-LIVE_DATA_TOOLS = frozenset({"weather", "aviation_weather", "aurora", "flight_status"})
+LIVE_DATA_TOOLS = frozenset(
+    {"weather", "aviation_weather", "aurora", "flight_status", "company_aircraft"}
+)
 
 # Tools a refusal fallback may safely run a second time: they only read. Any
 # other tool that worked this turn rules the fallback out, since the re-run
@@ -160,6 +162,7 @@ _READ_ONLY_TOOLS = frozenset(
         "weather",
         "aviation_weather",
         "flight_status",
+        "company_aircraft",
         "search_bridge_commands",
         "verse_look",
         "verse_recall",

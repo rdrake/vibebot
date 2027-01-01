@@ -37,6 +37,24 @@ list of the flights you are watching, or tell it to stop watching one.
   10,000 ft, so an alert can be a few minutes late.
 - A watch survives a restart of the bot.
 
+## Owners and company fleets
+
+When the register names an owner, the bot can tell you who it is. You can also
+ask what a company, airline or agency has in the air:
+
+```irc
+<you>     VibeBot, what does SkyWest have in the air?
+```
+
+- Use the company's registered name. FedEx is "Federal Express".
+- Leased planes, and planes held by a bank or a trust, are registered to
+  someone else and do not count.
+- The register also holds tail numbers that are reserved or no longer in use,
+  so it is not a count of the fleet.
+- The search is for companies and organizations with at least 3 planes. It
+  does not take a person's name, so nobody can use it to follow someone.
+- An owner is whoever is on the paperwork, not who is on board.
+
 ## What it can't tell you
 
 - **Schedules, delays and gates.** The data is only what planes broadcast.
@@ -58,4 +76,6 @@ Ask in person: a [reminder](reminders.md) or
 Positions come from [adsb.fi](https://adsb.fi/), and from
 [adsb.lol](https://www.adsb.lol/) when it has none. Flight numbers and routes come
 from [adsbdb](https://www.adsbdb.com/), and airport names from
-[aviationweather.gov](https://aviationweather.gov/).
+[aviationweather.gov](https://aviationweather.gov/). Company fleets come from
+the [aircraft database](https://github.com/wiedehopf/tar1090-db) built on
+[Mictronics'](https://www.mictronics.de/aircraft-database/).

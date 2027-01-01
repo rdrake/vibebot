@@ -98,7 +98,8 @@ For `plugins/llm/src/llm/`:
 - `client_clock.py`: `ClientClock` — a user's time zone, stored or asked of their client by CTCP TIME; `usertz.py` parses the reply
 - `spaceweather.py` and `aurora.py`: the first parses NOAA feeds and does the astronomy, free of Limnoria; the second holds the cached feeds, the `aurora` tool and the storm announcer
 - `weather.py` and `weather_tools.py`: the forecast and aviation model, and the two tools built on it
-- `flights.py` and `flight_watch.py`: the first looks planes up in the ADS-B feeds, free of Limnoria; the second holds the `flight_status` and `watch_flight` tools and the landing alerts
+- `flights.py` and `flight_watch.py`: the first looks planes up in the ADS-B feeds, free of Limnoria; the second holds the `flight_status`, `watch_flight` and `company_aircraft` tools and the landing alerts
+- `fleets.py`: `Fleets` — which planes a company has, from the public aircraft register; people are deliberately not searchable
 - `polling.py`: `Poller`, the self-re-arming background poll that the status page, the storm announcer and the flight watches run on
 - `redirects.py`: the one urllib opener that refuses redirects; every outbound fetch that carries a key or a checked URL uses it
 - `tracing.py`: per-request trace ids (`request_id` ContextVar, `generate_request_id`, and `TraceFilter`, which prefixes log lines with the id)
