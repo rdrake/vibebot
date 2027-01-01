@@ -32,6 +32,12 @@ def test_a_company_is_found_by_the_start_of_its_name(name: str) -> None:
     assert fleet.hexes[0] == "a00000"  # lower case, as the feeds need it
 
 
+@pytest.mark.parametrize(("kind", "planes"), [("C172", 4), ("c-172", 4), ("737", 0), ("", 4)])
+def test_a_fleet_can_be_narrowed_to_a_type(kind: str, planes: int) -> None:
+    fleet = fleets.Fleets(lambda _url: register(Big_Air_Inc=4)).find("Big Air", kind)
+    assert fleet is not None and len(fleet.hexes) == planes
+
+
 @pytest.mark.parametrize("owner", ["GATES_STEVEN", "GATES,_Ross_Howard", "GATES_FAMILY_TRUST"])
 def test_a_persons_planes_are_never_found_however_many_they_have(owner: str) -> None:
     assert find("Gates", **{owner: 9}) is None

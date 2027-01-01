@@ -46,6 +46,13 @@ ask what a company, airline or agency has in the air:
 <you>     VibeBot, what does SkyWest have in the air?
 ```
 
+```irc
+<you>     VibeBot, which Delta A350s are near Atlanta?
+```
+
+- The answer gives the total and up to 10 planes. Name a place to get only
+  planes within 200 nautical miles of it, closest first, or a type to get only
+  that one.
 - Use the company's registered name. FedEx is "Federal Express".
 - Leased planes, and planes held by a bank or a trust, are registered to
   someone else and do not count.

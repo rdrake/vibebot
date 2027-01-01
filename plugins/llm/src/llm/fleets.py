@@ -103,7 +103,10 @@ def default_fetch(url: str) -> bytes:
 
 @dataclass(frozen=True)
 class Fleet:
-    """The planes of every owner a name fits; ``owners`` is largest first."""
+    """The planes of every owner a name fits; ``owners`` is largest first.
+
+    ``hexes`` holds only the aircraft type asked for; ``owners`` counts them all.
+    """
 
     owners: tuple[tuple[str, int], ...]
     hexes: tuple[str, ...]
@@ -115,6 +118,11 @@ class TooBroadError(Exception):
 
 def _words(name: str) -> list[str]:
     return re.sub(r"[^A-Z0-9 ]", " ", name.upper().replace("'", "").replace(".COM", " COM")).split()
+
+
+def _squash(text: str) -> str:
+    """``"Airbus A-350"`` as ``AIRBUSA350``: types are hyphenated as the register likes."""
+    return re.sub(r"[^A-Z0-9]", "", text.upper())
 
 
 def _unpack(packed: bytes) -> str:
@@ -141,8 +149,10 @@ class Fleets:
         self._fetch: Fetch = fetch or (lambda url: default_fetch(url))
         self._cache = TTLCache(clock=clock)
 
-    def find(self, name: str) -> Fleet | None:
+    def find(self, name: str, kind: str = "") -> Fleet | None:
         """The fleet of the company ``name``; None when there is none to show.
+
+        ``kind`` keeps one type: "A350" and "737" match every variant.
 
         Raises:
             FetchError: The register can't be read.
@@ -152,7 +162,9 @@ class Fleets:
         if len("".join(wanted)) < 3:
             return None
         packed = self._cache.get("register", REGISTER_TTL, lambda: self._fetch(REGISTER_URL))
+        model = _squash(kind)
         planes: dict[str, list[str]] = defaultdict(list)
+        right_kind: set[str] = set()
         for line in _unpack(packed).splitlines():
             # hex;tail;type;flags;description;year;owner;
             if wanted[0] not in line.upper():
@@ -162,7 +174,10 @@ class Fleets:
                 continue
             owner = _words(fields[6])
             if owner[: len(wanted)] == wanted and COMPANY_WORDS.intersection(owner):
-                planes[" ".join(owner)].append(fields[0].lower())
+                code = fields[0].lower()
+                planes[" ".join(owner)].append(code)
+                if model in _squash(f"{fields[2]} {fields[4]}"):
+                    right_kind.add(code)
         fleets = {o: hexes for o, hexes in planes.items() if len(hexes) >= FEWEST_PLANES}
         if not fleets:
             return None
@@ -171,5 +186,5 @@ class Fleets:
         largest = sorted(fleets, key=lambda o: (-len(fleets[o]), o))
         return Fleet(
             owners=tuple((o, len(fleets[o])) for o in largest),
-            hexes=tuple(h for o in largest for h in fleets[o]),
+            hexes=tuple(h for o in largest for h in fleets[o] if h in right_kind),
         )
