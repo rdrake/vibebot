@@ -370,7 +370,8 @@ class LLM(VerseCommands, PersonalCommands, ServerReplies, callbacks.Plugin):
         said = multiline.whole(msg)
         if said is not None and not ircutils.strEqual(irc.nick, said.nick):
             self.line_ids.note(irc, said)
-            self._heard(irc, said)
+            # This irc replies to the BATCH line, which names no channel.
+            self._heard(callbacks.SimpleProxy(irc.getRealIrc(), said), said)
 
     def _heard(self, irc: callbacks.Irc, msg: IrcMsg) -> None:
         """Route addressed text to the assistant; observe channel chatter for context.
