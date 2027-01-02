@@ -366,9 +366,9 @@ wheels = [
 
 [[package]]
 name = "limnoria"
-version = "2026.12.4"
+version = "2026.12.19"
 source = { registry = "https://pypi.org/simple" }
-sdist = { url = "https://files.pythonhosted.org/packages/ba/88/8934355165557105978f77e21ea8434b32070d65122b977de79c0d32c483/limnoria-2026.12.4.tar.gz", hash = "sha256:4d9c4a1dcac01d0445767300d44f641cb7c15b6c8aa099e51f3977038a472d95", size = 1110197, upload-time = "2026-12-06T15:49:58.206Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/6d/ba/9d2f69cc0fd25066fff1d26a5b4e8fe352865fd3e53a29c7f88afa7ffee4/limnoria-2026.12.19.tar.gz", hash = "sha256:e98622e1780df9f71129f8e5cb61ca48f90189e504d0f820abb87c633a6841bb", size = 1110246, upload-time = "2026-12-19T19:55:13.076Z" }
 
 [[package]]
 name = "llm"
