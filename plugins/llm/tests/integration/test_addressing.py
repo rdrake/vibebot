@@ -142,6 +142,14 @@ class TestSeveralLines:
         said = bot.hears("alice", "are you sure?\nreally?", tags={"+reply": paris.msgid})
         assert said == ["Yes."]
 
+    def test_they_are_answered_in_the_channel(self, bot: LiveBot) -> None:
+        bot.model.will_say("A function.")
+        bot.person("alice").say(CHANNEL, "vibebot: what is this?\ndef f():")
+        [question] = [line for line in bot.heard_by("bob") if line.nick == "alice"]
+        [answer] = [msg for msg in bot.sent() if "A function." in msg.args]
+        assert (answer.command, answer.args[0]) == ("PRIVMSG", CHANNEL)
+        assert answer.server_tags["+draft/reply"] == question.msgid
+
     def test_the_first_may_be_a_command(self, bot: LiveBot) -> None:
         [topic] = bot.hears("alice", "@help tz\nplease")
         assert "tz" in topic
