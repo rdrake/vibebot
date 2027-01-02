@@ -8,6 +8,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, NamedTuple
 
+import supybot.callbacks as callbacks
 import supybot.conf as conf
 import supybot.ircdb as ircdb
 import supybot.ircmsgs as ircmsgs
@@ -16,13 +17,12 @@ import supybot.plugin as supybot_plugin
 import supybot.registry as registry
 import supybot.schedule as schedule
 
+from .delivery import multiline_negotiated
 from .limnoria_patches import joins_without_who
 from .polling import drop_event
 
 if TYPE_CHECKING:
     import logging
-
-    from supybot import callbacks
 
     from .persistence import LLMDatabase
 
@@ -116,8 +116,13 @@ class StartupNotice:
         if self._commits:
             message += f" | {self._commits[0].short}"
 
-        for line in [message, *self._what_changed()]:
-            irc.queueMsg(ircmsgs.privmsg(owner, line))
+        lines = [ircmsgs.privmsg(owner, line) for line in (message, *self._what_changed())]
+        if len(lines) > 1 and multiline_negotiated(irc):
+            proxy = callbacks.ReplyIrcProxy(irc, lines[0])
+            proxy.queueMultilineBatches(lines, owner, owner, concat=False)
+        else:
+            for line in lines:
+                irc.queueMsg(line)
         if self._commits:
             self._db.set_announced_commit(self._commits[0].sha)
         self._log.info("Startup notification sent to %s", owner)

@@ -6,7 +6,8 @@ import json
 from pathlib import Path
 
 import pytest
-from llm import provider
+import supybot.ircdb as ircdb
+from llm import provider, startup
 
 from .bot import CHANNEL, NICK, LiveBot, setting
 
@@ -377,3 +378,24 @@ class TestPrivateReminders:
         bot.changes_nick("alice", "ally")
         bot.model.will_say("check the build")
         assert self.told(bot) == ["ally"]
+
+
+def test_the_owner_hears_what_a_deploy_changed_in_one_message(
+    bot: LiveBot, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    owner = ircdb.users.newUser()
+    owner.name = "alice"
+    owner.addCapability("owner")
+    old, new = startup.Commit("a" * 40, "feat: old"), startup.Commit("b" * 40, "feat: new")
+    try:
+        for commits in ([old], [new, old]):
+            monkeypatch.setattr(startup, "recent_commits", lambda commits=commits: commits)
+            bot.stop()
+            bot.start(CHANNEL)
+            [said] = bot.later(3)
+    finally:
+        ircdb.users.delUser(owner.id)
+    started, updated, change = said.splitlines()
+    assert started.startswith("VibeBot started")
+    assert updated.startswith("Updated from aaaaaaa to bbbbbbb")
+    assert change == "- feat: new"
